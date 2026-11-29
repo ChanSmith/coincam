@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CoinCAM — 4th-Axis Rotary CAM for Makera Z1</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.164.1/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.164.1/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="coin-logo rotary-logo">⟳</div>
+      <div>
+        <div class="brand-title">CoinCAM <span class="badge-z1">MAKERA Z1</span><span class="badge-z1" id="runtimeModeBadge" style="display:none; margin-left:6px; opacity:0.88; font-weight:600;" title="Active CoinCAM compute backend"></span></div>
+        <div class="brand-sub">4th-Axis Rotary CAM · Cylindrical Stock &amp; Continuous A-Axis</div>
+      </div>
+    </div>
+
+    <nav class="mode-nav" aria-label="CAM Mode">
+      <a class="mode-tab" href="./" title="2.5D / 3D Circular Coin Relief CAM">◎ Coin Relief</a>
+      <a class="mode-tab active" href="./rotary.html" title="4th-Axis Rotary Cylindrical CAM (Makera Z1)">⟳ 4th-Axis Rotary</a>
+    </nav>
+
+    <div class="topbar-actions">
+      <input type="file" id="projectFileInput" accept=".json,.zip" hidden />
+      <button class="btn btn-secondary btn-sm" id="btnLoadProject" title="Open saved Rotary project (.json settings or .zip bundle)">📂 Load</button>
+      <div class="dropdown-wrap" id="saveProjectMenuWrap">
+        <button class="btn btn-secondary btn-sm" id="btnSaveProjectMenu" title="Save Rotary project (.json or .zip)">💾 Save ▾</button>
+        <div class="dropdown-menu" id="saveProjectDropdown" style="display:none;">
+          <button type="button" class="dropdown-item" id="btnSaveProjectJson">
+            <strong>Save Settings (.json)</strong>
+            <span>Lightweight settings file (keeps model filename reference)</span>
+          </button>
+          <button type="button" class="dropdown-item" id="btnSaveProjectZip">
+            <strong>Save Bundle w/ Model (.zip)</strong>
+            <span>Self-contained archive with embedded 3D model / heightmap</span>
+          </button>
+        </div>
+      </div>
+      <span class="topbar-sep"></span>
+      <button class="btn btn-secondary" id="btnRefreshModel" title="Rebuild 3D cylindrical target model">↻ Refresh Model</button>
+      <div class="dropdown-wrap split-btn-wrap" id="generateMenuWrap">
+        <button type="button" class="btn btn-primary split-btn-main" id="btnGenerate" title="Generate rotary toolpaths (reuses cached upstream passes; computes only changed &amp; downstream passes)">⚡ Generate Toolpaths</button>
+        <button type="button" class="btn btn-primary split-btn-caret" id="btnGenerateMenu" title="Toolpath generation options" aria-label="Toolpath generation options">▾</button>
+        <div class="dropdown-menu" id="generateDropdown" style="display:none;">
+          <button type="button" class="dropdown-item" id="btnGenerateSmart">
+            <strong>⚡ Generate Changed Passes</strong>
+            <span>Reuses cached upstream passes; only computes edited &amp; downstream passes</span>
+          </button>
+          <button type="button" class="dropdown-item" id="btnForceRegenerateAll">
+            <strong>↻ Force Regenerate All</strong>
+            <span>Recomputes all enabled rotary passes from scratch</span>
+          </button>
+        </div>
+      </div>
+      <div class="dropdown-wrap split-btn-wrap" id="exportMenuWrap">
+        <button type="button" class="btn btn-accent split-btn-main" id="btnExportGcode" title="Preview &amp; export Makera Z1 4-axis G-code (.NC)">⬇ Export .NC</button>
+        <button type="button" class="btn btn-accent split-btn-caret" id="btnExportMenu" title="G-code export options" aria-label="G-code export options">▾</button>
+        <div class="dropdown-menu" id="exportDropdown" style="display:none;">
+          <button type="button" class="dropdown-item" id="btnExportAllComputed">
+            <strong>⬇ Export All Paths (.NC)</strong>
+            <span>Export all enabled rotary passes</span>
+          </button>
+          <button type="button" class="dropdown-item" id="btnExportSubsetDialog">
+            <strong>☑ Export Selected Paths…</strong>
+            <span>Choose which already-computed rotary passes to include in the .NC export</span>
+          </button>
+        </div>
+      </div>
+      <a href="http://127.0.0.1:8421/monitor" target="_blank" rel="noopener" class="btn btn-secondary btn-sm" id="btnOpenMonitor" title="Open Standalone Makera Z1 Monitor (:8421)">📡 Monitor</a>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Inspector Sidebar -->
+    <aside class="sidebar">
+      <nav class="tab-nav tab-nav-3">
+        <button class="tab-btn active" data-tab="stock">Stock &amp; Model</button>
+        <button class="tab-btn" data-tab="ops">Operations</button>
+        <button class="tab-btn" data-tab="tools">Tools &amp; Post</button>
+      </nav>
+
+      <!-- TAB 1: STOCK & MODEL -->
+      <section class="tab-panel active" id="tab-stock">
+        <div class="card">
+          <div class="row-between" style="margin-bottom:8px;">
+            <div class="card-title" style="margin:0;">Cylindrical Stock Setup</div>
+            <span class="rotary-axis-pill" title="Makera Z1 4th-axis rotates around the X-axis">A ↻ X-Axis</span>
+          </div>
+          <label class="field">
+            <span>Project Name</span>
+            <input type="text" id="rotProjName" />
+          </label>
+          <div class="grid-2">
+            <label class="field">
+              <span>Stock Diameter (mm) <span class="help-tip" data-tip="Outer diameter of your cylindrical rod/stock mounted in the Makera Z1 rotary chuck.">?</span></span>
+              <input type="number" id="rotDiameter" step="0.5" min="5" max="120" />
+            </label>
+            <label class="field">
+              <span>Stock Length (mm) <span class="help-tip" data-tip="Total X length of the cylindrical stock from chuck jaw face to tailstock end.">?</span></span>
+              <input type="number" id="rotLength" step="1" min="6" max="300" />
+            </label>
+            <label class="field">
+              <span>Chuck Margin X (mm) <span class="help-tip" data-tip="Unmachined safety keep-out zone on the -X chuck end so the spindle never hits the 3-jaw chuck.">?</span></span>
+              <input type="number" id="rotChuckMargin" step="0.5" min="0" max="60" />
+            </label>
+            <label class="field">
+              <span>Tailstock Margin X (mm) <span class="help-tip" data-tip="Unmachined safety keep-out zone on the +X tailstock end to clear the live center.">?</span></span>
+              <input type="number" id="rotTailstockMargin" step="0.5" min="0" max="60" />
+            </label>
+            <label class="field">
+              <span>Min Core Radius (mm) <span class="help-tip" data-tip="Minimum solid core radius preserved at the center of the part so it never snaps off during cutting.">?</span></span>
+              <input type="number" id="rotMinCoreRadius" step="0.2" min="0.5" max="50" />
+            </label>
+            <label class="field">
+              <span>Material Preset <span class="help-tip" data-tip="Sets the 3D metallic appearance and selects matching speeds &amp; feeds from the shared Tool Library.">?</span></span>
+              <select id="rotMaterialPreset">
+                <option value="brass">Brass (360 / Coin Brass)</option>
+                <option value="copper">Pure Copper</option>
+                <option value="silver">Fine Silver</option>
+                <option value="gold">Proof Gold</option>
+                <option value="aluminum">6061 Aluminum</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Z-Origin Reference <span class="help-tip" data-tip="Centerline: Z=0 at rotary axis center (Z = radius). Surface: Z=0 at outer cylinder surface (Z = radius - R_stock).">?</span></span>
+              <select id="rotZOrigin">
+                <option value="centerline">Centerline (Z0 = Axis)</option>
+                <option value="surface">Surface (Z0 = Outer Ø)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Grid Resolution (mm) <span class="help-tip" data-tip="Cylindrical surface sampling spacing (mm). Finer values capture sharper detail; 0.10–0.15 mm is ideal for fast rotary preview &amp; CAM.">?</span></span>
+              <input type="number" id="rotGridRes" step="0.01" min="0.02" max="0.5" />
+            </label>
+            <label class="field">
+              <span>Safe Z Clearance (mm) <span class="help-tip" data-tip="Radial clearance above the outer stock radius for safe rapids and tool changes.">?</span></span>
+              <input type="number" id="rotSafeZ" step="0.5" min="1" max="40" />
+            </label>
+            <label class="field">
+              <span>Skim Clearance (mm) <span class="help-tip" data-tip="Low-altitude radial retract clearance above remaining stock for short link hops.">?</span></span>
+              <input type="number" id="rotSkimClearance" step="0.1" min="0.2" max="10" />
+            </label>
+          </div>
+          <div class="rotary-summary-pill" id="rotStockSummary"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">3D Rotary Source</div>
+          <div class="row-between" style="margin-bottom:6px; flex-wrap:wrap;">
+            <div class="source-badge" id="rotSourceBadge" style="margin-bottom:0;">Procedural: Fluted Column</div>
+          </div>
+          <div class="muted-note" id="rotSourceInfo" style="margin-top:0;"></div>
+
+          <div class="sub-heading" style="margin-bottom:6px;">Procedural 4th-Axis Presets</div>
+          <div class="preset-grid" id="rotPresetGrid">
+            <button type="button" class="preset-btn active" data-preset="fluted_column">
+              <strong>Fluted Column</strong>
+              <span>Classical axial flutes &amp; collars</span>
+            </button>
+            <button type="button" class="preset-btn" data-preset="helical_ring">
+              <strong>Helical Ring</strong>
+              <span>Spiral twisted relief bands</span>
+            </button>
+            <button type="button" class="preset-btn" data-preset="knurled_cylinder">
+              <strong>Knurled Cylinder</strong>
+              <span>Diamond-knurled grip pattern</span>
+            </button>
+            <button type="button" class="preset-btn" data-preset="chess_pawn">
+              <strong>Chess Pawn</strong>
+              <span>Turned silhouette + carved collar</span>
+            </button>
+          </div>
+
+          <div class="upload-box" style="margin-bottom:10px;">
+            <input type="file" id="rotSourceFileInput" accept=".stl,.obj,.png,.tif,.tiff,.jpg,.jpeg,.webp" hidden />
+            <button type="button" class="btn btn-secondary btn-block" id="btnUploadRotarySource">📂 Load STL / OBJ Mesh or PNG / TIFF Heightmap</button>
+          </div>
+
+          <div class="sub-heading" style="margin-bottom:6px;">Wrap, Relief &amp; Orientation</div>
+          <div class="grid-2">
+            <label class="field">
+              <span>Relief Depth (mm) <span class="help-tip" data-tip="Radial cut depth from outer stock radius down to the lowest relief valley (clamped safely above Min Core Radius).">?</span></span>
+              <input type="number" id="rotReliefDepth" step="0.1" min="0.1" max="40" />
+            </label>
+            <label class="field">
+              <span>Wrap Repeats <span class="help-tip" data-tip="Number of times a heightmap wraps around the full 360° circumference.">?</span></span>
+              <input type="number" id="rotWrapRepeats" step="1" min="1" max="24" />
+            </label>
+            <label class="field">
+              <span>Angle Offset (°) <span class="help-tip" data-tip="Rotates the relief pattern around the A-axis (0°–360°).">?</span></span>
+              <input type="number" id="rotAngleOffset" step="5" min="-360" max="360" />
+            </label>
+            <label class="field">
+              <span>X Offset (mm) <span class="help-tip" data-tip="Shifts the relief pattern along the rotary X-axis.">?</span></span>
+              <input type="number" id="rotOffsetX" step="0.5" min="-150" max="150" />
+            </label>
+            <label class="field">
+              <span>X Scale (%) <span class="help-tip" data-tip="Scales the relief span along the machinable X length.">?</span></span>
+              <input type="number" id="rotScaleX" step="5" min="10" max="300" />
+            </label>
+            <label class="field">
+              <span>Smoothing (px) <span class="help-tip" data-tip="Periodic Gaussian smoothing across 0°/360° seam to soften facets or pixel noise.">?</span></span>
+              <input type="number" id="rotSmoothing" step="0.1" min="0" max="6" />
+            </label>
+            <label class="field" id="rotMeshAxisWrap">
+              <span>STL/OBJ Rotary Axis <span class="help-tip" data-tip="Which local axis of an uploaded 3D STL/OBJ mesh aligns with the rotary X-axis.">?</span></span>
+              <select id="rotMeshAxis">
+                <option value="X">Mesh X-Axis</option>
+                <option value="Y">Mesh Y-Axis</option>
+                <option value="Z">Mesh Z-Axis</option>
+              </select>
+            </label>
+            <div class="field" style="justify-content:flex-end;">
+              <label class="check-row" style="margin-top:0; padding:6px 0;">
+                <input type="checkbox" id="rotInvert" />
+                <span>Invert Relief</span>
+              </label>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: OPERATIONS -->
+      <section class="tab-panel" id="tab-ops">
+        <div class="rotary-ops-header">
+          <div class="row-between">
+            <div class="section-heading">
+              4th-Axis Toolpath Pipeline
+              <span class="help-tip" data-tip="Operations execute sequentially while tracking cylindrical virtual stock radially around 360°.">?</span>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnAddRotaryOp">+ Add Pass</button>
+          </div>
+          <div class="ops-subbar">
+            <span class="muted-note" style="margin:0;">Stock-aware rotary roughing, spiral, axial &amp; rest detail.</span>
+            <div class="compact-btn-group" role="group" aria-label="Expand or collapse operations">
+              <button type="button" class="btn btn-ghost btn-xs" id="btnExpandAllOps">Expand All</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="btnCollapseAllOps">Collapse All</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="rotaryOpsList" class="ops-list"></div>
+      </section>
+
+      <!-- TAB 3: TOOLS & POST-PROCESSOR -->
+      <section class="tab-panel" id="tab-tools">
+        <div class="card">
+          <div class="card-title">Makera Z1 4th-Axis Post-Processor</div>
+          <label class="field">
+            <span>Multi-Tool Output Format <span class="help-tip" data-tip="Combined .NC emits T# M6 tool changes in one file; Separate Files exports one standalone .NC per operation in a .ZIP archive.">?</span></span>
+            <select id="rotPostToolMode">
+              <option value="m6_combined">Single Combined .NC (T# M6 Quick-Lever)</option>
+              <option value="separate_files">Separate .NC File per Operation (.ZIP Bundle)</option>
+            </select>
+          </label>
+          <div class="grid-2">
+            <label class="field">
+              <span>Rotary Feed Mode <span class="help-tip" data-tip="G94 Scaled: standard mm/min feedrate scaled for rotary arc length. G93 Inverse Time: per-move 1/min duration for exact constant surface speed on simultaneous X-Z-A moves.">?</span></span>
+              <select id="rotPostFeedMode">
+                <option value="g94_scaled">G94 Scaled (mm/min)</option>
+                <option value="g93_inverse_time">G93 Inverse Time (1/min)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>A-Axis Direction <span class="help-tip" data-tip="Flips positive A-axis rotation sign if your chuck wiring rotates opposite to right-hand rule.">?</span></span>
+              <select id="rotPostADir">
+                <option value="1">Standard (+A Right-Hand)</option>
+                <option value="-1">Inverted (-A Reversed)</option>
+              </select>
+            </label>
+          </div>
+          <label class="field">
+            <span>Spindle Warmup Dwell (sec)</span>
+            <input type="number" id="rotPostWarmup" step="0.5" min="0" max="10" />
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="rotPostContinuousA" checked />
+            <span>Continuous A-axis unwrap (multi-turn helical A°) <span class="help-tip" data-tip="Allows A to wind continuously past 360° (e.g. A720, A1080) without rewinding between spiral revolutions.">?</span></span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="rotPostAirAssist" />
+            <span>Enable M7 / M9 air assist</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="rotPostReturnG28" checked />
+            <span>Park with G28 at end of job</span>
+          </label>
+        </div>
+
+        <div class="card">
+          <div class="row-between">
+            <div class="card-title" style="margin:0;">
+              Shared Tool Library (1/8" Shank)
+              <span class="help-tip" data-tip="Synced live with the Coin Relief tab (/api/tools). Editing or adding tools here updates both Coin Relief and 4th-Axis Rotary.">?</span>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnAddTool">+ New Tool</button>
+          </div>
+          <div class="muted-note tool-lib-note">Shared globally with Coin Relief tab · Per-material feeds &amp; speeds</div>
+          <div class="tool-lib-toolbar">
+            <div class="compact-btn-group" role="group" aria-label="Expand or collapse tools">
+              <button type="button" class="btn btn-ghost btn-xs" id="btnExpandAllTools">Expand All</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="btnCollapseAllTools">Collapse All</button>
+            </div>
+            <button type="button" class="btn btn-ghost btn-xs tool-defaults-btn" id="btnResetMakeraTools" title="Restore official Makera metal bits without deleting custom tools">↺ Makera Defaults</button>
+          </div>
+          <div id="toolLibraryList" class="tools-list"></div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Right 3D Interactive Cylindrical Viewport -->
+    <section class="viewport-area">
+      <!-- Floating Stage Selector & Layer Toggles -->
+      <div class="viewport-toolbar">
+        <div class="stage-pills" id="stagePills">
+          <button class="pill active" data-stage="target">Target Model</button>
+          <button class="pill" data-stage="raw">Raw Cylinder</button>
+        </div>
+
+        <div class="layer-toggles">
+          <label class="toggle-chip" title="Highlight uncut radial stock remaining vs target cylindrical surface">
+            <input type="checkbox" id="chkRestHeatmap" checked />
+            <span class="dot dot-heat"></span> Rest-Stock Map
+          </label>
+          <label class="toggle-chip">
+            <input type="checkbox" id="chkShowCut" checked />
+            <span class="dot dot-cut"></span> Finish / Cut Paths
+          </label>
+          <label class="toggle-chip" title="Localized progressive pre-relief stepdown cuts">
+            <input type="checkbox" id="chkShowPreRelief" checked />
+            <span class="dot dot-pre"></span> Smart Pre-Relief
+          </label>
+          <label class="toggle-chip">
+            <input type="checkbox" id="chkShowRapids" />
+            <span class="dot dot-rapid"></span> Skim / Rapids
+          </label>
+          <label class="toggle-chip" title="Show 3-jaw rotary chuck, tailstock center, and X-axis centerline">
+            <input type="checkbox" id="chkShowChuck" checked />
+            <span class="dot dot-chuck"></span> Chuck &amp; Axis
+          </label>
+        </div>
+      </div>
+
+      <!-- Non-blocking Streaming Generation Progress Bar -->
+      <div class="gen-progress-bar" id="genProgressBar" style="display:none;">
+        <div class="gen-progress-header">
+          <span class="gen-progress-spinner"></span>
+          <span class="gen-progress-label" id="genProgressLabel">Preparing rotary toolpaths...</span>
+          <span class="gen-progress-pct" id="genProgressPct">0%</span>
+          <button type="button" class="btn btn-ghost btn-xs gen-progress-cancel" id="btnCancelGenerate" title="Cancel ongoing toolpath generation">✕ Cancel</button>
+        </div>
+        <div class="gen-progress-track">
+          <div class="gen-progress-fill" id="genProgressFill" style="width:0%"></div>
+        </div>
+        <div id="genProgressCycleTime" class="gen-progress-cycle">Computed cycle time: —</div>
+      </div>
+
+      <div id="threeContainer" class="three-container"></div>
+
+      <!-- Scrubbable Toolpath Playback Timeline -->
+      <div class="timeline-bar" id="timelineBar" style="display:none;">
+        <button type="button" class="btn btn-ghost btn-sm timeline-play-btn" id="btnTimelinePlay" title="Play / Pause toolpath simulation">▶</button>
+        <input type="range" class="timeline-slider" id="timelineSlider" min="0" max="1000" value="1000" />
+        <span class="timeline-readout" id="timelineReadout">100%</span>
+        <select class="timeline-speed-select" id="timelineSpeed" title="Playback speed">
+          <option value="1">1×</option>
+          <option value="2">2×</option>
+          <option value="4">4×</option>
+          <option value="8">8×</option>
+          <option value="16" selected>16×</option>
+          <option value="32">32×</option>
+          <option value="64">64×</option>
+          <option value="128">128×</option>
+        </select>
+      </div>
+
+      <!-- Bottom Telemetry & Camera Bar -->
+      <div class="viewport-hud">
+        <div class="hud-stats" id="hudStats">
+          <span>Stock: <strong id="hudStockDim">Ø25.0 × 60.0 mm</strong></span>
+          <span>Z-Origin: <strong id="hudZOrigin">Centerline (Z0 = Axis)</strong></span>
+          <span id="hudSummaryMetric">Click <strong>Generate Toolpaths</strong> to simulate 4th-axis rotary machining</span>
+        </div>
+        <div class="cam-buttons">
+          <button class="btn btn-ghost btn-sm" data-cam="iso">3D Iso</button>
+          <button class="btn btn-ghost btn-sm" data-cam="side">Side X-Z</button>
+          <button class="btn btn-ghost btn-sm" data-cam="end">End A-Axis</button>
+          <button class="btn btn-ghost btn-sm" data-cam="top">Top X-Y</button>
+        </div>
+      </div>
+
+      <!-- Loading Spinner Overlay -->
+      <div class="busy-overlay" id="busyOverlay" style="display:none;">
+        <div class="spinner"></div>
+        <div id="busyMessage">Building 3D cylindrical model...</div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Export Selected Paths (Subset) Modal -->
+  <div class="modal-backdrop" id="exportSubsetModal" style="display:none;">
+    <div class="modal modal-subset">
+      <div class="modal-header">
+        <div>
+          <div class="row-gap">
+            <h3>☑ Export Selected Rotary Paths</h3>
+            <span class="subset-side-pill">4TH-AXIS</span>
+          </div>
+          <div class="muted-note" style="margin:2px 0 0 0;">
+            Choose which already-computed rotary passes to include in the exported <code>.NC</code> file.
+          </div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseSubsetModalX" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="subset-toolbar">
+          <span class="subset-status-note" id="exportSubsetInfoNote"></span>
+          <div class="compact-btn-group" role="group" aria-label="Selection helpers">
+            <button type="button" class="btn btn-ghost btn-xs" id="btnSubsetSelectAll">Select All</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="btnSubsetSelectNone">Select None</button>
+          </div>
+        </div>
+        <div id="exportSubsetList" class="subset-op-list"></div>
+      </div>
+      <div class="modal-footer">
+        <span class="muted-note modal-footer-meta subset-summary-text" id="exportSubsetSummary">0 of 0 paths selected</span>
+        <div class="row-gap modal-footer-actions">
+          <label class="row-gap modal-thumb-toggle" title="Extra radial Z offset applied at export without regenerating paths (negative cuts deeper, positive shifts outward; resets to 0 after export).">
+            <span>Z Offset (mm)</span>
+            <input type="number" id="subsetExportZOffset" step="0.01" min="-10" max="10" value="0" style="width:72px;" />
+          </label>
+          <button type="button" class="btn btn-secondary" id="btnCloseSubsetModal">Cancel</button>
+          <button type="button" class="btn btn-accent" id="btnConfirmSubsetExport">Export &amp; Preview Selected (.NC)</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- G-Code Preview & Download Modal -->
+  <div class="modal-backdrop" id="gcodeModal" style="display:none;">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h3 id="gcodeModalTitle">Makera Z1 4th-Axis G-Code Export</h3>
+          <div class="muted-note" id="gcodeSummaryNote" style="margin:0;"></div>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="btnCloseModal" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="gcodeFileTabs" class="stage-pills" style="margin-bottom:8px;"></div>
+        <pre id="gcodePreviewBox" class="gcode-box"></pre>
+      </div>
+      <div class="modal-footer">
+        <span class="muted-note modal-footer-meta" id="gcodeLineCount"></span>
+        <div class="row-gap modal-footer-actions">
+          <label class="row-gap modal-thumb-toggle" title="Extra radial Z offset applied at export without regenerating paths (negative cuts deeper, positive shifts outward; resets to 0 after export).">
+            <span>Z Offset (mm)</span>
+            <input type="number" id="modalExportZOffset" step="0.01" min="-10" max="10" value="0" style="width:72px;" />
+          </label>
+          <button class="btn btn-secondary" id="btnCloseModal2">Close</button>
+          <button class="btn btn-accent" id="btnConfirmDownload">⬇ Download .NC File(s)</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="./rotary.js"></script>
+</body>
+</html>

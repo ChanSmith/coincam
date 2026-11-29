@@ -1,0 +1,1441 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CoinCAM — Stock-Aware 3D Coin CAM for Makera Z1</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.164.1/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.164.1/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="coin-logo">◎</div>
+      <div>
+        <div class="brand-title">CoinCAM <span class="badge-z1">MAKERA Z1</span><span class="badge-z1" id="runtimeModeBadge" style="display:none; margin-left:6px; opacity:0.88; font-weight:600;" title="Active CoinCAM compute backend"></span></div>
+        <div class="brand-sub">Stock-Aware 3D Relief · Probing &amp; Auto-Leveling</div>
+      </div>
+    </div>
+
+    <nav class="mode-nav" aria-label="CAM Mode">
+      <a class="mode-tab active" href="./" title="2.5D / 3D Circular Coin Relief CAM">◎ Coin Relief</a>
+      <a class="mode-tab" href="./rotary.html" title="4th-Axis Rotary Cylindrical CAM (Makera Z1)">⟳ 4th-Axis Rotary</a>
+    </nav>
+
+    <div class="side-switcher" id="sideSwitcher">
+      <button class="side-btn active" data-side="obverse">Obverse (Front)</button>
+      <button class="side-btn" data-side="reverse" id="reverseSideBtn">Reverse (Back · Flip Y)</button>
+    </div>
+
+    <div class="topbar-actions">
+      <input type="file" id="projectFileInput" accept=".json,.zip" hidden />
+      <input type="file" id="libraryBackupInput" accept=".zip" hidden />
+      <button class="btn btn-secondary btn-sm" id="btnNewProject" title="Create a new project from blank or a saved template">✨ New</button>
+      <button class="btn btn-secondary btn-sm" id="btnOpenProjects" title="Browse saved projects and templates">
+        <span>📂 Projects</span>
+        <span class="proj-status-pill is-template" id="activeTemplateBadge" style="display:none;" title="Currently editing a saved Template (auto-save paused to protect template)">TEMPLATE</span>
+      </button>
+      <div class="dropdown-wrap" id="saveProjectMenuWrap">
+        <button class="btn btn-secondary btn-sm" id="btnSaveProjectMenu" title="Save project, manage templates, or export/import files">
+          <span>💾 Save</span>
+          <span class="proj-status-pill is-unsaved" id="unsavedBadge" style="display:none;" title="You have unsaved changes (Ctrl+S to save)">Unsaved</span>
+          <span>▾</span>
+        </button>
+        <div class="dropdown-menu dropdown-menu-wide" id="saveProjectDropdown" style="display:none;">
+          <button type="button" class="dropdown-item" id="btnSaveProjectNow">
+            <strong>Save <kbd class="kbd-hint">Ctrl+S</kbd></strong>
+            <span>Persist current changes to the active library entry</span>
+          </button>
+          <button type="button" class="dropdown-item" id="btnSaveProjectAs">
+            <strong>Save As…</strong>
+            <span>Save a copy as a new regular project</span>
+          </button>
+          <button type="button" class="dropdown-item" id="btnSaveAsTemplate">
+            <strong>Save as Template…</strong>
+            <span>Save current setup &amp; operations as a reusable template</span>
+          </button>
+          <div class="dropdown-divider"></div>
+          <label class="dropdown-check-item" id="autoSaveToggleWrap">
+            <input type="checkbox" id="chkAutoSaveProjects" checked />
+            <div>
+              <strong>Auto-save regular projects</strong>
+              <span>Templates always require explicit Save</span>
+            </div>
+          </label>
+          <div class="dropdown-divider"></div>
+          <button type="button" class="dropdown-item" id="btnSaveProjectJson">
+            <strong>Export Settings (.json)</strong>
+            <span>Lightweight settings file (keeps model filename reference)</span>
+          </button>
+          <button type="button" class="dropdown-item" id="btnSaveProjectZip">
+            <strong>Export Bundle w/ Models (.zip)</strong>
+            <span>Self-contained archive with embedded 3D models / images</span>
+          </button>
+          <button type="button" class="dropdown-item" id="btnImportProjectFile">
+            <strong>Import File (.json / .zip)…</strong>
+            <span>Import a standalone project file into your library</span>
+          </button>
+        </div>
+      </div>
+      <span class="topbar-sep"></span>
+      <button class="btn btn-secondary" id="btnPreviewRelief" title="Rebuild 3D target relief">↻ Refresh Relief</button>
+      <div class="dropdown-wrap split-btn-wrap" id="generateMenuWrap">
+        <button type="button" class="btn btn-primary split-btn-main" id="btnGenerate" title="Generate toolpaths (reuses cached upstream passes; computes only changed &amp; downstream passes)">⚡ Generate Toolpaths</button>
+        <button type="button" class="btn btn-primary split-btn-caret" id="btnGenerateMenu" title="Toolpath generation options" aria-label="Toolpath generation options">▾</button>
+        <div class="dropdown-menu" id="generateDropdown" style="display:none;">
+          <button type="button" class="dropdown-item" id="btnGenerateSmart">
+            <strong>⚡ Generate Changed Passes</strong>
+            <span>Reuses cached upstream passes; only computes edited &amp; downstream passes</span>
+          </button>
+          <button type="button" class="dropdown-item" id="btnForceRegenerateAll">
+            <strong>↻ Force Regenerate All</strong>
+            <span>Recomputes all enabled passes from scratch</span>
+          </button>
+        </div>
+      </div>
+      <div class="dropdown-wrap split-btn-wrap" id="exportMenuWrap">
+        <input type="file" id="ncImportInput" accept=".nc,.gcode,.tap,.txt" style="display:none;" />
+        <button type="button" class="btn btn-accent split-btn-main" id="btnExportGcode" title="Export Makera Z1 G-code (.NC) for all enabled operations on the current side">⬇ Export .NC</button>
+        <button type="button" class="btn btn-accent split-btn-caret" id="btnExportMenu" title="G-code export options" aria-label="G-code export options">▾</button>
+        <div class="dropdown-menu" id="exportDropdown" style="display:none;">
+          <button type="button" class="dropdown-item" id="btnExportAllComputed">
+            <strong>⬇ Export All Paths (.NC)</strong>
+            <span>Export all enabled operations for the current side</span>
+          </button>
+          <button type="button" class="dropdown-item" id="btnExportSubsetDialog">
+            <strong>☑ Export Selected Paths…</strong>
+            <span>Choose which already-computed operations to include in the .NC export</span>
+          </button>
+          <button type="button" class="dropdown-item" id="btnImportNc">
+            <strong>📥 Import .NC to Cache</strong>
+            <span>Re-import a Makera Z1 .NC file into cached toolpaths &amp; 3D stock simulation</span>
+          </button>
+        </div>
+      </div>
+      <div class="z1-send-topbar-wrap" id="z1SendTopbarWrap">
+        <button type="button" class="btn btn-z1 is-offline" id="btnSendToZ1" title="Send .NC job directly to Makera Z1 via z1-monitor (click to configure or refresh when offline)">
+          <span>🚀 Send to Z1</span>
+          <span class="z1-status-pill is-offline" id="z1StatusBadge">Offline</span>
+        </button>
+      </div>
+      <a href="http://127.0.0.1:8421/monitor" target="_blank" rel="noopener" class="btn btn-secondary btn-sm" id="btnOpenMonitor" title="Open Standalone Makera Z1 Monitor (:8421)">📡 Monitor</a>
+      <button class="btn btn-icon" id="btnOpenSettings" title="Machine &amp; Global Settings" aria-label="Machine &amp; Global Settings">⚙</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Inspector Sidebar -->
+    <aside class="sidebar">
+      <nav class="tab-nav">
+        <button class="tab-btn active" data-tab="setup">Blank &amp; Model</button>
+        <button class="tab-btn" data-tab="ops">Operations</button>
+        <button class="tab-btn" data-tab="autolevel">Probing</button>
+        <button class="tab-btn" data-tab="tools">Tools &amp; Post</button>
+      </nav>
+
+      <!-- TAB 1: BLANK & MODEL -->
+      <section class="tab-panel active" id="tab-setup">
+        <div class="card">
+          <div class="card-title">Project &amp; Circular Coin Blank</div>
+          <label class="field">
+            <span>Project Name</span>
+            <input type="text" id="projName" />
+          </label>
+          <div class="grid-2">
+            <label class="field">
+              <span>Blank Diameter (mm) <span class="help-tip" data-tip="Outer diameter of your circular coin blank. Toolpaths and circular auto-leveling stay inside this boundary.">?</span></span>
+              <input type="number" id="blankDiameter" step="0.5" min="10" max="150" />
+            </label>
+            <label class="field">
+              <span>Thickness (mm) <span class="help-tip" data-tip="Total Z thickness of the coin blank. Used for 3D preview and checking remaining two-sided web thickness.">?</span></span>
+              <input type="number" id="blankThickness" step="0.1" min="0.5" max="30" />
+            </label>
+            <label class="field">
+              <span>Clamp / Rim Margin (mm) <span class="help-tip" data-tip="Unmachined outer ring left untouched at Z=0 inside the blank edge. Use to clear clamps/jaws or preserve an existing pre-struck rim; set to 0 to machine all the way to the edge.">?</span></span>
+              <input type="number" id="blankMargin" step="0.1" min="0" max="10" />
+            </label>
+            <label class="field">
+              <span>Blank Material <span class="help-tip" data-tip="Selects the coin metal appearance in the 3D preview and loads matching feeds &amp; speeds from your Tool Library.">?</span></span>
+              <select id="materialPreset">
+                <option value="brass">Brass (360 / Coin Brass)</option>
+                <option value="copper">Pure Copper</option>
+                <option value="silver">Fine Silver</option>
+                <option value="gold">Proof Gold</option>
+                <option value="aluminum">6061 Aluminum</option>
+              </select>
+            </label>
+          </div>
+          <label class="check-row">
+            <input type="checkbox" id="twoSidedCheck" checked />
+            <span>Two-sided coin (machine Obverse &amp; Reverse) <span class="help-tip" data-tip="Enables the Reverse (Back) side tab in the top bar and mirrors reverse coordinates around your Flip Axis for fixture registration.">?</span></span>
+          </label>
+        </div>
+
+        <div class="card common-rim-card" id="commonRimCard">
+          <div class="row-between" style="margin-bottom:8px;">
+            <div class="card-title" style="margin:0;">Common Rim &amp; Facing</div>
+            <div class="row-gap">
+              <button type="button" class="btn btn-ghost btn-xs swap-link-btn" id="btnSwapCommonRelief" style="display:none;" title="Apply saved Obverse settings instead">⇄</button>
+              <button type="button" class="btn btn-xs link-toggle-btn linked" id="btnToggleCommonLink" title="Link or unlink rim &amp; facing settings between Obverse and Reverse">🔗 Linked across sides</button>
+            </div>
+          </div>
+          <div class="grid-2">
+            <label class="field">
+              <span>Face Skim Depth (mm) <span class="help-tip" data-tip="Skims a thin flat layer off the top of the blank before cutting the relief, creating an even rim and reference plane. Setting above 0 automatically enables the Flat Facing Pass.">?</span></span>
+              <input type="number" id="faceDepth" step="0.001" min="0" max="5" />
+            </label>
+            <label class="field">
+              <span>Rim Proud / Top Offset (mm) <span class="help-tip" data-tip="How far the highest relief peak sits below the rim top (or faced surface). Set to 0.10 mm to keep the rim slightly proud to protect fine details, or 0 for flush.">?</span></span>
+              <input type="number" id="topOffset" step="0.001" min="0" max="5" />
+            </label>
+            <label class="field" style="grid-column: span 2; margin-bottom:2px;">
+              <span>Raised Rim Width (mm) <span class="help-tip" data-tip="Width of the raised border rim around the edge of the coin.">?</span></span>
+              <input type="number" id="rimWidth" step="0.01" min="0" max="8" />
+            </label>
+          </div>
+          <label class="check-row">
+            <input type="checkbox" id="addCoinRim" />
+            <span>Add raised protective coin rim <span class="help-tip" data-tip="Adds a raised protective border rim around the coin edge. Uncheck if your blank already has a pre-struck rim protected by Clamp Margin, or if you want a rimless medallion.">?</span></span>
+          </label>
+
+          <div class="common-chamfer-box">
+            <div class="row-between common-chamfer-head">
+              <span class="common-chamfer-title">
+                Rim Edge Chamfer
+                <span class="help-tip" data-tip="Optional conical bevel cut along the inner and/or outer top edges of the coin rim using a Chamfering Bit. Syncs directly with the Rim Chamfer pass in Operations.">?</span>
+              </span>
+              <label class="common-chamfer-width-wrap">
+                <span>Bevel Width (mm)</span>
+                <input type="number" id="commonChamferWidth" class="mini-num" step="0.01" min="0.01" max="2.0" value="0.15" />
+              </label>
+            </div>
+            <div class="common-chamfer-checks">
+              <label class="check-row" style="margin-top:0;">
+                <input type="checkbox" id="commonChamferInner" />
+                <span>Inner Edge</span>
+              </label>
+              <label class="check-row" style="margin-top:0;">
+                <input type="checkbox" id="commonChamferOuter" />
+                <span>Outer Edge</span>
+              </label>
+            </div>
+            <div class="chamfer-margin-warn" id="commonChamferMarginWarn" style="display:none;"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">3D Relief Source — <span id="reliefSideLabel">OBVERSE</span></div>
+          <div class="row-between" style="margin-bottom:6px; flex-wrap:wrap;">
+            <div class="source-badge" id="currentSourceBadge" style="margin-bottom:0;">Procedural Medallion</div>
+            <button type="button" class="btn btn-ghost btn-xs" id="btnReplaceKeepSettings" style="display:none;" title="Swap or relocate model/image file without resetting scale, position, rotation, or depth settings">📍 Replace File (Keep Settings)</button>
+          </div>
+          <div class="muted-note" id="sourceCoverageInfo" style="margin-top:0;"></div>
+
+          <input type="file" id="relocateFileInput" accept=".stl,.obj,.png,.tif,.tiff,.jpg,.jpeg,.webp" hidden />
+          <div class="missing-model-banner" id="missingModelBanner" style="display:none;">
+            <div class="missing-model-text">
+              <strong id="missingModelTitle">Missing model file: model.stl</strong>
+              <span>All placement, scale, rotation &amp; depth settings are intact — locate the file to restore 3D relief.</span>
+            </div>
+            <button type="button" class="btn btn-accent btn-sm btn-block" id="btnRelocateMissingModel">📍 Locate / Load File (Keep Settings)</button>
+          </div>
+
+          <div class="upload-box">
+            <input type="file" id="reliefFileInput" accept=".stl,.obj,.png,.tif,.tiff,.jpg,.jpeg,.webp" hidden />
+            <button class="btn btn-secondary btn-block" id="btnUploadModel">📂 Load STL / OBJ Mesh or PNG / TIFF Heightmap</button>
+            <label class="check-row small-check">
+              <input type="checkbox" id="uploadBothSides" />
+              <span>Extract both Obverse (+Z) &amp; Reverse (-Z) if 2-sided STL/OBJ</span>
+            </label>
+            <button class="btn btn-ghost btn-sm" id="btnResetProcedural">Use Built-in Test Medallion</button>
+            <button class="btn btn-ghost btn-sm" id="btnUseFunction" title="Generate the relief from a math function (Simple expression, WGSL or GLSL shader)">ƒ(x,y) Use Function Heightmap</button>
+          </div>
+
+          <!-- Function-based heightmap source -->
+          <div class="transform-box func-panel" id="funcPanel" style="display:none;">
+            <div class="row-between" style="margin-bottom:6px; flex-wrap:wrap; gap:6px;">
+              <span class="sub-heading" style="margin:0;">Function Heightmap</span>
+              <div class="func-mode-toggle" id="funcModeToggle" role="tablist">
+                <button type="button" class="pill active" data-func-mode="simple" title="Simple math expression (x, y, r, theta, params…)">Simple</button>
+                <button type="button" class="pill" data-func-mode="wgsl" title="WGSL: fn height(c: Coords) -&gt; f32">WGSL</button>
+                <button type="button" class="pill" data-func-mode="glsl" title="GLSL: float height(Coords c)">GLSL</button>
+              </div>
+            </div>
+            <div class="row-between" style="gap:6px; margin-bottom:6px;">
+              <label class="field" style="margin:0; flex:1;">
+                <span>Preset</span>
+                <select id="funcPreset">
+                  <option value="">— Load preset… —</option>
+                  <option value="rings">Rings</option>
+                  <option value="rosette">Rosette</option>
+                  <option value="ripples">Ripples</option>
+                  <option value="fbm">fBm Terrain</option>
+                  <option value="guilloche">Guilloché</option>
+                  <option value="hex">Hex Tiles</option>
+                  <option value="hammered">Hammered</option>
+                  <option value="linen">Linen</option>
+                </select>
+              </label>
+              <img id="funcThumb" class="func-thumb" alt="Function heightmap thumbnail" title="2D grayscale preview (normalized height)" />
+            </div>
+            <div class="func-editor" id="funcEditor"></div>
+            <textarea id="funcCodeFallback" class="func-code-fallback" spellcheck="false" style="display:none;"></textarea>
+            <div class="func-hint" id="funcSignatureHint"></div>
+            <div class="func-hint func-hint-warn" id="funcPowHint" style="display:none;">ⓘ In Simple mode <code>^</code> means power — it becomes <code>pow()</code> when converted to WGSL/GLSL (where <code>^</code> is XOR).</div>
+            <div class="func-errors" id="funcErrors"></div>
+            <div class="func-convert-row" id="funcConvertRow"></div>
+            <div class="func-hint" id="funcConvertMsg"></div>
+
+            <div class="sub-heading" style="margin-top:8px; margin-bottom:4px;">Parameters <span class="help-tip" data-tip="Bare variables in Simple mode; P.name in WGSL/GLSL. Moving a slider re-evaluates without recompiling.">?</span></div>
+            <table class="func-params-table" id="funcParamsTable">
+              <thead><tr><th>Name</th><th>Value</th><th>Min</th><th>Max</th><th>Step</th><th></th></tr></thead>
+              <tbody id="funcParamsBody"></tbody>
+            </table>
+            <button type="button" class="btn btn-ghost btn-xs" id="btnFuncAddParam">+ Add Parameter</button>
+            <div class="func-sliders" id="funcParamSliders"></div>
+
+            <div class="sub-heading" style="margin-top:8px; margin-bottom:4px;">Range &amp; Sampling</div>
+            <div class="func-range-badge" id="funcRangeBadge">Detected: —</div>
+            <div class="func-nan-warn" id="funcNanWarn" style="display:none;"></div>
+            <div class="grid-2" style="margin-top:4px;">
+              <label class="field" style="margin-bottom:4px;">
+                <span>Range Mapping <span class="help-tip" data-tip="Auto samples r ≤ 1: within [0,1] → [0,1]; within [-1,1] → [-1,1]; otherwise fits [min,max]. Manual ranges clamp. NaN/Inf map to the range minimum.">?</span></span>
+                <select id="funcRangeMode">
+                  <option value="auto">Auto</option>
+                  <option value="unit">[0, 1]</option>
+                  <option value="signed">[-1, 1]</option>
+                  <option value="fit">Fit (min–max)</option>
+                  <option value="custom">Custom</option>
+                </select>
+              </label>
+              <label class="field" style="margin-bottom:4px;">
+                <span>Supersample <span class="help-tip" data-tip="Box-filtered sub-samples per grid cell (anti-aliasing for fine patterns).">?</span></span>
+                <select id="funcSupersample">
+                  <option value="1">1×</option>
+                  <option value="2">2×2</option>
+                  <option value="4">4×4</option>
+                </select>
+              </label>
+            </div>
+            <div class="grid-2" id="funcCustomRangeRow" style="display:none;">
+              <label class="field" style="margin-bottom:4px;"><span>Range Min</span><input type="number" id="funcRangeMin" step="0.01" /></label>
+              <label class="field" style="margin-bottom:4px;"><span>Range Max</span><input type="number" id="funcRangeMax" step="0.01" /></label>
+            </div>
+            <div class="row-between" id="funcRasterRow" style="display:none; gap:6px;">
+              <label class="field" style="margin:0; flex:1;">
+                <span>Browser GPU Raster <span class="help-tip" data-tip="The server has no GPU: WGSL/GLSL is rendered by WebGPU in this browser and uploaded as an f32 raster (cached by code+params hash).">?</span></span>
+                <select id="funcRasterRes">
+                  <option value="2048">2048²</option>
+                  <option value="4096" selected>4096²</option>
+                  <option value="8192">8192²</option>
+                </select>
+              </label>
+            </div>
+            <div class="muted-note" id="funcBackendStatus" style="margin-top:4px;"></div>
+          </div>
+
+          <!-- Move / Scale / Rotate Controls -->
+          <div class="transform-box">
+            <div class="row-between" style="margin-bottom:6px;">
+              <span class="sub-heading">Move, Scale &amp; Rotate Input</span>
+              <div class="row-gap">
+                <button class="btn btn-ghost btn-xs" id="btnCenterModel" title="Center at X=0, Y=0">Center</button>
+                <button class="btn btn-ghost btn-xs" id="btnResetTransform" title="Reset scale, position & rotation">Reset</button>
+              </div>
+            </div>
+
+            <div class="slider-field">
+              <div class="row-between">
+                <span>Scale (% of coin) <span class="help-tip" data-tip="XY size of the imported model/image relative to the inner coin diameter (inside the raised rim).">?</span></span>
+                <input type="number" id="scalePctNum" step="1" min="5" max="400" class="mini-num" />
+              </div>
+              <input type="range" id="scalePctRange" min="15" max="200" step="1" />
+            </div>
+
+            <div class="slider-field">
+              <div class="row-between">
+                <span>Move X (mm) <span class="help-tip" data-tip="Horizontal X offset from coin center (0, 0). Tip: Hold Shift + Drag directly on the 3D coin to position interactively.">?</span></span>
+                <input type="number" id="offsetXNum" step="0.1" min="-100" max="100" class="mini-num" />
+              </div>
+              <input type="range" id="offsetXRange" min="-20" max="20" step="0.1" />
+            </div>
+
+            <div class="slider-field">
+              <div class="row-between">
+                <span>Move Y (mm) <span class="help-tip" data-tip="Vertical Y offset from coin center (0, 0).">?</span></span>
+                <input type="number" id="offsetYNum" step="0.1" min="-100" max="100" class="mini-num" />
+              </div>
+              <input type="range" id="offsetYRange" min="-20" max="20" step="0.1" />
+            </div>
+
+            <div class="slider-field">
+              <div class="row-between">
+                <span>Rotate (°) <span class="help-tip" data-tip="In-plane rotation angle around the coin center.">?</span></span>
+                <div class="row-gap">
+                  <button class="btn btn-ghost btn-xs" id="btnRotMinus90">-90°</button>
+                  <button class="btn btn-ghost btn-xs" id="btnRotPlus90">+90°</button>
+                  <input type="number" id="rotateDegNum" step="1" min="-360" max="360" class="mini-num" />
+                </div>
+              </div>
+              <input type="range" id="rotateDegRange" min="-180" max="180" step="1" />
+            </div>
+
+            <div class="grid-2" style="margin-top:4px; align-items:center;">
+              <label class="field" style="margin-bottom:0;">
+                <span>X Width Ratio <span class="help-tip" data-tip="Horizontal stretch multiplier (1.0 = preserve original proportions; &lt;1 narrows, &gt;1 widens X).">?</span></span>
+                <input type="number" id="aspectRatioX" step="0.01" min="0.2" max="5.0" />
+              </label>
+              <div class="drag-hint">Hold <strong>Shift+Drag</strong> on coin to move · <strong>Alt+Scroll</strong> to scale</div>
+            </div>
+          </div>
+
+          <!-- 3D STL / OBJ Orientation Box -->
+          <div class="transform-box" id="meshOrientationBox" style="display:none;">
+            <div class="sub-heading" style="margin-bottom:6px;">3D Mesh Orientation</div>
+            <label class="field">
+              <span>Facing Direction (Up Axis) <span class="help-tip" data-tip="Which local axis of your STL/OBJ faces outward (+Z) toward the spindle. Use -Y for upright Blender/sculpt models.">?</span></span>
+              <select id="meshUpAxis">
+                <option value="auto">Auto-Detect Relief Axis</option>
+                <option value="+Z">+Z (Standard Top View)</option>
+                <option value="-Z">-Z (Bottom View)</option>
+                <option value="-Y">-Y (Front View — Blender/Sculpt)</option>
+                <option value="+Y">+Y (Back View)</option>
+                <option value="+X">+X (Right View)</option>
+                <option value="-X">-X (Left View)</option>
+              </select>
+            </label>
+            <div class="grid-2">
+              <label class="field" style="margin-bottom:0;">
+                <span>3D Pitch X (°) <span class="help-tip" data-tip="Tilt the 3D mesh forward/backward around X before projecting onto the coin face.">?</span></span>
+                <input type="number" id="meshTiltX" step="2" min="-90" max="90" />
+              </label>
+              <label class="field" style="margin-bottom:0;">
+                <span>3D Roll Y (°) <span class="help-tip" data-tip="Tilt the 3D mesh left/right around Y before projecting onto the coin face.">?</span></span>
+                <input type="number" id="meshTiltY" step="2" min="-90" max="90" />
+              </label>
+            </div>
+          </div>
+
+          <div class="sub-heading" style="margin-top:10px; margin-bottom:6px;">Per-Side Relief Depth &amp; Detail</div>
+          <div class="grid-2">
+            <label class="field">
+              <span>Relief Depth (mm) <span class="help-tip" data-tip="Vertical height of this side's 3D relief from its highest peak down to the flat coin background.">?</span></span>
+              <input type="number" id="reliefDepth" step="0.01" min="0.05" max="10" />
+            </label>
+            <label class="field">
+              <span>Smoothing (px) <span class="help-tip" data-tip="Light smoothing applied to the relief surface to soften mesh facets or image pixelation while keeping the raised rim crisp. Set to 0 for sharp lettering, or 0.2–0.5 for organic sculpts.">?</span></span>
+              <input type="number" id="smoothingSigma" step="0.1" min="0" max="4" />
+            </label>
+          </div>
+          <div class="slider-field" id="zFloorClipField" style="display:none; margin-bottom:8px;">
+            <div class="row-between">
+              <span>Z Cutoff / Floor Clip (%) <span class="help-tip" data-tip="Clips values below this % into the flat coin field and rescales remaining height to full relief depth (works for 3D meshes, image heightmaps, and functions).">?</span></span>
+              <input type="number" id="zFloorPctNum" step="1" min="0" max="95" class="mini-num" />
+            </div>
+            <input type="range" id="zFloorPctRange" min="0" max="95" step="1" />
+          </div>
+          <div class="check-group" style="margin-bottom:8px;">
+            <label class="check-row">
+              <input type="checkbox" id="invertZ" />
+              <span>Invert relief Z (intaglio / die mode) <span class="help-tip" data-tip="Flips relief height upside-down so raised features become recessed cavities (for minting dies or intaglio).">?</span></span>
+            </label>
+            <label class="check-row" title="Repeat the relief image or 3D mesh across the entire coin face when scaled down (ideal for textures)"><input type="checkbox" id="tileInput" /> <span>Tile Input Across Coin</span></label>
+            <label class="check-row" id="tileMirrorRow" style="display:none;" title="Mirror alternating tiles for seamless transitions on non-seamless textures"><input type="checkbox" id="tileMirror" /> <span>Mirror Alternate Tiles</span></label>
+          </div>
+
+          <!-- Texture / Function Overlays (multi-layer stack; works on top of any base relief source) -->
+          <div class="transform-box func-overlay-box" id="funcOverlayBox">
+            <div class="func-overlay-header">
+              <button type="button" class="func-overlay-toggle" id="btnToggleFuncOverlay" aria-expanded="false" aria-controls="funcOverlayBody" title="Expand or collapse Texture / Function Overlays stack">
+                <span class="func-overlay-chevron" id="funcOverlayChevron">▸</span>
+                <span class="sub-heading" style="margin:0;">Texture / Function Overlays</span>
+                <span class="func-overlay-badge" id="funcOverlayBadge">Off</span>
+              </button>
+              <button type="button" class="btn btn-secondary btn-xs" id="btnAddOverlayLayer" title="Add a new texture or function overlay layer">+ Add Overlay</button>
+            </div>
+
+            <div class="func-overlay-body" id="funcOverlayBody" style="display:none;">
+              <!-- Compact Layer Stack List -->
+              <div class="func-overlay-layer-list" id="funcOverlayLayerList"></div>
+              <div class="func-overlay-empty" id="funcOverlayEmptyState">
+                No overlays yet — click <strong>+ Add Overlay</strong> to layer patterns or textures on the background or model.
+              </div>
+
+              <!-- Shared Selected-Layer Editor -->
+              <div class="func-overlay-layer-editor" id="funcOverlayLayerEditor" style="display:none;">
+              <div class="overlay-src-row">
+                <span class="sub-heading" style="margin:0;">Overlay Source</span>
+                <div class="func-mode-toggle" id="funcOverlaySourceToggle" role="tablist">
+                  <button type="button" class="pill active" id="btnOverlaySrcFunc" data-overlay-src="function" title="Procedural math expression or WGSL/GLSL shader (supports x, y, r, theta, z, z_mm)">ƒ(x,y,z) Function</button>
+                  <button type="button" class="pill" id="btnOverlaySrcImage" data-overlay-src="image" title="Blend an uploaded texture image onto the coin relief">🖼 Texture Image</button>
+                </div>
+              </div>
+
+              <div class="grid-2" style="margin-top:6px;">
+                <label class="field" style="margin-bottom:4px;">
+                  <span>Blend Mode <span class="help-tip" data-tip="How the overlay combines with the base relief: Add embosses/debosses, Max fills low background without altering tall peaks, Subtract carves, Multiply modulates height.">?</span></span>
+                  <select id="funcOverlayBlend">
+                    <option value="add">Add (Emboss/Deboss)</option>
+                    <option value="max">Max (Background Fill)</option>
+                    <option value="subtract">Subtract (Carve)</option>
+                    <option value="multiply">Multiply</option>
+                  </select>
+                </label>
+                <label class="field" style="margin-bottom:4px;">
+                  <span>Overlay Depth (mm) <span class="help-tip" data-tip="Amplitude of the overlay texture in mm relative to the relief depth.">?</span></span>
+                  <input type="number" id="funcOverlayDepthMm" step="0.01" min="0" max="20" value="0.15" />
+                </label>
+                <label class="field" style="margin-bottom:4px;">
+                  <span>Output Fit <span class="help-tip" data-tip="Clamp [0,1] keeps base relief heights exact and clips overflow; Auto-fit rescales the combined result to fill [0,1].">?</span></span>
+                  <select id="funcOverlayClampMode">
+                    <option value="clamp">Clamp [0,1]</option>
+                    <option value="autofit">Auto-fit</option>
+                  </select>
+                </label>
+                <label class="field" style="margin-bottom:4px;">
+                  <span>Scale (% of coin) <span class="help-tip" data-tip="Independent coin-centered XY scale for the overlay pattern (100% = full inner coin diameter).">?</span></span>
+                  <input type="number" id="funcOverlayScalePct" step="1" min="5" max="400" value="100" />
+                </label>
+              </div>
+
+              <div class="grid-3" style="margin-bottom:4px;">
+                <label class="field" style="margin-bottom:4px;">
+                  <span>Offset X (mm) <span class="help-tip" data-tip="Horizontal X offset for this overlay layer from coin center (0, 0).">?</span></span>
+                  <input type="number" id="funcOverlayOffsetX" step="0.5" min="-150" max="150" value="0" />
+                </label>
+                <label class="field" style="margin-bottom:4px;">
+                  <span>Offset Y (mm) <span class="help-tip" data-tip="Vertical Y offset for this overlay layer from coin center (0, 0).">?</span></span>
+                  <input type="number" id="funcOverlayOffsetY" step="0.5" min="-150" max="150" value="0" />
+                </label>
+                <label class="field" style="margin-bottom:4px;">
+                  <span>Rotate (°) <span class="help-tip" data-tip="In-plane rotation angle for this overlay layer around its center.">?</span></span>
+                  <input type="number" id="funcOverlayRotateDeg" step="1" min="-360" max="360" value="0" />
+                </label>
+              </div>
+
+              <label class="field" style="margin-bottom:4px;">
+                <span>Mask Mode <span class="help-tip" data-tip="Where the overlay applies: Everywhere across the coin, Flat Field Only (base height below Threshold), or Model / Relief Only (base height above Threshold).">?</span></span>
+                <select id="funcOverlayMaskMode">
+                  <option value="all">Everywhere</option>
+                  <option value="field_only">Flat Field Only</option>
+                  <option value="model_only">Model / Relief Only</option>
+                </select>
+              </label>
+              <div class="grid-2" id="funcOverlayFieldRow" style="display:none; margin-bottom:4px;">
+                <label class="field" style="margin-bottom:4px;">
+                  <span>Mask Threshold <span class="help-tip" data-tip="Normalized base relief height (0–1) separating flat field from raised model.">?</span></span>
+                  <input type="number" id="funcOverlayFieldThreshold" step="0.01" min="0" max="1" value="0.08" />
+                </label>
+                <label class="field" style="margin-bottom:4px;">
+                  <span>Feather <span class="help-tip" data-tip="Smoothstep transition width around the threshold.">?</span></span>
+                  <input type="number" id="funcOverlayFieldFeather" step="0.01" min="0" max="0.5" value="0.05" />
+                </label>
+              </div>
+
+              <div class="check-group" style="margin-bottom:6px;">
+                <label class="check-row" title="Tile/repeat the overlay pattern across the coin face when scaled down">
+                  <input type="checkbox" id="funcOverlayTileInput" />
+                  <span>Tile Overlay</span>
+                </label>
+                <label class="check-row" id="funcOverlayTileMirrorRow" style="display:none;" title="Mirror alternating overlay tiles for seamless continuity">
+                  <input type="checkbox" id="funcOverlayTileMirror" />
+                  <span>Mirror Alternate Tiles</span>
+                </label>
+              </div>
+
+              <!-- Texture Image Overlay Panel (shown when Overlay Source = Image) -->
+              <div class="overlay-image-panel" id="funcOverlayImagePanel" style="display:none;">
+                <input type="file" id="funcOverlayImageFile" accept=".png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,image/*" style="display:none;" />
+                <div class="overlay-img-dropzone" id="funcOverlayImageDropzone" title="Drop a PNG/JPG/WebP/BMP/TIFF texture image or click Upload">
+                  <img id="funcOverlayImageThumb" class="func-thumb overlay-img-thumb" alt="Overlay texture thumbnail" title="Grayscale preview of uploaded overlay texture" />
+                  <div class="overlay-img-controls">
+                    <div class="overlay-img-filename" id="funcOverlayImageFilename">No texture image loaded</div>
+                    <div class="muted-note" id="funcOverlayImageInfo">PNG, JPG, WebP, BMP, or TIFF (grayscale height)</div>
+                    <div class="overlay-img-btn-row">
+                      <button type="button" class="btn btn-primary btn-xs" id="btnUploadOverlayImage">Upload Texture</button>
+                      <button type="button" class="btn btn-ghost btn-xs" id="btnClearOverlayImage" style="display:none;">Clear</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="check-group" style="margin-top:6px;">
+                  <label class="check-row" title="Invert light and dark values of the overlay texture (1 − value)">
+                    <input type="checkbox" id="funcOverlayImageInvert" />
+                    <span>Invert Texture</span>
+                  </label>
+                </div>
+              </div>
+
+              <!-- Second Function Editor instance (overlay) -->
+              <div class="func-panel func-overlay-editor-wrap" id="funcOverlayPanel">
+                <div class="row-between" style="margin-bottom:6px; flex-wrap:wrap; gap:6px;">
+                  <span class="sub-heading" style="margin:0;">Overlay Function</span>
+                  <div class="func-mode-toggle" id="funcOverlayModeToggle" role="tablist">
+                    <button type="button" class="pill active" data-func-mode="simple" title="Simple math expression (x, y, r, theta, z, z_mm, params…)">Simple</button>
+                    <button type="button" class="pill" data-func-mode="wgsl" title="WGSL: fn height(c: Coords) -&gt; f32">WGSL</button>
+                    <button type="button" class="pill" data-func-mode="glsl" title="GLSL: float height(Coords c)">GLSL</button>
+                  </div>
+                </div>
+                <div class="row-between" style="gap:6px; margin-bottom:6px;">
+                  <label class="field" style="margin:0; flex:1;">
+                    <span>Preset</span>
+                    <select id="funcOverlayPreset">
+                      <option value="">— Load preset… —</option>
+                      <option value="contours">Contours (z)</option>
+                      <option value="hammered">Hammered</option>
+                      <option value="linen">Linen</option>
+                      <option value="fbm">fBm Terrain</option>
+                      <option value="guilloche">Guilloché</option>
+                      <option value="hex">Hex Tiles</option>
+                      <option value="rings">Rings</option>
+                      <option value="rosette">Rosette</option>
+                      <option value="ripples">Ripples</option>
+                    </select>
+                  </label>
+                  <img id="funcOverlayThumb" class="func-thumb" alt="Overlay function thumbnail" title="2D grayscale preview of overlay pattern" />
+                </div>
+                <div class="func-editor" id="funcOverlayEditor"></div>
+                <textarea id="funcOverlayCodeFallback" class="func-code-fallback" spellcheck="false" style="display:none;"></textarea>
+                <div class="func-hint" id="funcOverlaySignatureHint"></div>
+                <div class="func-hint func-overlay-z-hint" id="funcOverlayZHint">ⓘ Base relief height available as <code>z</code> (<code>0..1</code>) and <code>z_mm</code> (mm) — e.g. <code>0.5 + 0.5 * sin(freq * tau * z)</code>.</div>
+                <div class="func-hint func-hint-warn" id="funcOverlayPowHint" style="display:none;">ⓘ In Simple mode <code>^</code> means power — it becomes <code>pow()</code> when converted to WGSL/GLSL (where <code>^</code> is XOR).</div>
+                <div class="func-errors" id="funcOverlayErrors"></div>
+                <div class="func-convert-row" id="funcOverlayConvertRow"></div>
+                <div class="func-hint" id="funcOverlayConvertMsg"></div>
+
+                <div class="sub-heading" style="margin-top:8px; margin-bottom:4px;">Parameters <span class="help-tip" data-tip="Bare variables in Simple mode; P.name in WGSL/GLSL. Moving a slider re-evaluates without recompiling.">?</span></div>
+                <table class="func-params-table" id="funcOverlayParamsTable">
+                  <thead><tr><th>Name</th><th>Value</th><th>Min</th><th>Max</th><th>Step</th><th></th></tr></thead>
+                  <tbody id="funcOverlayParamsBody"></tbody>
+                </table>
+                <button type="button" class="btn btn-ghost btn-xs" id="btnFuncOverlayAddParam">+ Add Parameter</button>
+                <div class="func-sliders" id="funcOverlayParamSliders"></div>
+
+                <div class="sub-heading" style="margin-top:8px; margin-bottom:4px;">Range &amp; Sampling</div>
+                <div class="func-range-badge" id="funcOverlayRangeBadge">Detected: —</div>
+                <div class="func-nan-warn" id="funcOverlayNanWarn" style="display:none;"></div>
+                <div class="grid-2" style="margin-top:4px;">
+                  <label class="field" style="margin-bottom:4px;">
+                    <span>Range Mapping <span class="help-tip" data-tip="Auto samples r ≤ 1: within [0,1] → [0,1]; within [-1,1] → [-1,1] (centered emboss/deboss in Add mode); otherwise fits [min,max].">?</span></span>
+                    <select id="funcOverlayRangeMode">
+                      <option value="auto">Auto</option>
+                      <option value="unit">[0, 1]</option>
+                      <option value="signed">[-1, 1]</option>
+                      <option value="fit">Fit (min–max)</option>
+                      <option value="custom">Custom</option>
+                    </select>
+                  </label>
+                  <label class="field" style="margin-bottom:4px;">
+                    <span>Supersample <span class="help-tip" data-tip="Box-filtered sub-samples per grid cell (anti-aliasing for fine overlay patterns).">?</span></span>
+                    <select id="funcOverlaySupersample">
+                      <option value="1">1×</option>
+                      <option value="2">2×2</option>
+                      <option value="4">4×4</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="grid-2" id="funcOverlayCustomRangeRow" style="display:none;">
+                  <label class="field" style="margin-bottom:4px;"><span>Range Min</span><input type="number" id="funcOverlayRangeMin" step="0.01" /></label>
+                  <label class="field" style="margin-bottom:4px;"><span>Range Max</span><input type="number" id="funcOverlayRangeMax" step="0.01" /></label>
+                </div>
+                <div class="row-between" id="funcOverlayRasterRow" style="display:none; gap:6px;">
+                  <label class="field" style="margin:0; flex:1;">
+                    <span>Browser GPU Raster <span class="help-tip" data-tip="The server has no GPU: WGSL/GLSL overlay is rendered by WebGPU in this browser and uploaded as an f32 raster.">?</span></span>
+                    <select id="funcOverlayRasterRes">
+                      <option value="2048">2048²</option>
+                      <option value="4096" selected>4096²</option>
+                      <option value="8192">8192²</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="muted-note" id="funcOverlayBackendStatus" style="margin-top:4px;"></div>
+              </div>
+              </div><!-- /#funcOverlayLayerEditor -->
+            </div>
+          </div>
+
+          <div class="zstack-pill" id="zStackSummary"></div>
+        </div>
+      </section>
+
+      <!-- TAB 2: OPERATIONS & REST-MACHINING -->
+      <section class="tab-panel" id="tab-ops">
+        <div class="ops-header" id="opsHeader">
+          <div class="row-between">
+            <div class="section-heading">
+              Stock-Aware Toolpath Pipeline
+              <span class="help-tip" data-tip="Machining operations run in order while tracking 3D virtual stock. When linked across sides, adding, reordering, or editing passes mirrors automatically between Obverse and Reverse; unlink to customize passes per side independently.">?</span>
+            </div>
+            <div class="row-gap" style="gap:4px;">
+              <button type="button" class="btn btn-secondary btn-sm" id="btnAddParametricOp" title="Add a Parametric Curve (f(t)) toolpath operation">+ Parametric</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btnAddOp">+ Add Pass</button>
+            </div>
+          </div>
+          <div class="ops-link-row row-between">
+            <span class="ops-link-hint" id="opsLinkHint">Synced across Obverse &amp; Reverse</span>
+            <div class="row-gap">
+              <button type="button" class="btn btn-ghost btn-xs swap-link-btn link-swap-btn" id="btnSwapSyncedOps" style="display:none;" title="Apply saved Obverse operations instead">⇄</button>
+              <button type="button" class="btn btn-ghost btn-xs link-toggle-btn linked" id="btnToggleOpsLink" title="Operations are synced across Obverse and Reverse when linked. Click to unlink so each side can customize passes independently.">🔗 Linked across sides</button>
+            </div>
+          </div>
+          <div class="ops-subbar">
+            <span class="muted-note" style="margin:0;">Tracks 3D stock left by prior passes.</span>
+            <div class="compact-btn-group" role="group" aria-label="Expand or collapse operations">
+              <button type="button" class="btn btn-ghost btn-xs" id="btnExpandAllOps" title="Expand all operation cards">Expand All</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="btnCollapseAllOps" title="Collapse all operations to single-line headers for fast reordering">Collapse All</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="operationsList" class="ops-list"></div>
+      </section>
+
+      <!-- TAB 3: PROBING & CIRCULAR STOCK AUTO-LEVELING -->
+      <section class="tab-panel" id="tab-autolevel">
+        <div class="card zprobe-card" id="zProbeCard">
+          <div class="row-between" style="margin-bottom:6px;">
+            <div class="card-title" style="margin:0;">
+              Z-Height Origin Probe (<code>Z = 0</code>)
+              <span class="help-tip" data-tip="When off, exported .NC files expect Z=0 to be set manually beforehand in Makera Controller. When enabled, exported .NC files calibrate Tool 1 (T# M6) and automatically probe Z=0 on the coin surface before any auto-leveling or cutting — works with or without Surface Auto-Leveling.">?</span>
+            </div>
+            <span class="zprobe-badge" id="zProbeStateBadge">Manual Z0</span>
+          </div>
+          <p class="muted-note" id="zProbeModeNote">
+            Off = set <code>Z = 0</code> manually in Makera Controller before starting. Enable below to probe <code>Z = 0</code> automatically on the coin at job start (after calibrating <code>T# M6</code>).
+          </p>
+
+          <label class="check-row zprobe-enable-row">
+            <input type="checkbox" id="zProbeEnabled" />
+            <span><strong>Probe <code>Z = 0</code> height at start of exported G-code</strong></span>
+          </label>
+
+          <div class="zprobe-config-body" id="zProbeConfigBody" style="display:none;">
+            <label class="field">
+              <span>Probe Target XY <span class="help-tip" data-tip="Choose where on the circular coin top to touch Z=0. Raised Rim Top (+X Mid-Rim) is ideal when coin blanks already have a slight raised rim or when center stock is recessed.">?</span></span>
+              <select id="zProbeLocation">
+                <option value="center">Coin Center (X0, Y0)</option>
+                <option value="rim">Raised Rim Top (+X Mid-Rim)</option>
+                <option value="custom">Custom X / Y Coordinates</option>
+              </select>
+            </label>
+
+            <div class="grid-2" id="zProbeCustomXYRow" style="display:none;">
+              <label class="field">
+                <span>Probe X (mm) <span class="help-tip" data-tip="Custom X coordinate relative to coin center (0, 0) for Z=0 probing.">?</span></span>
+                <input type="number" id="zProbeX" step="0.5" min="-100" max="100" value="0" />
+              </label>
+              <label class="field">
+                <span>Probe Y (mm) <span class="help-tip" data-tip="Custom Y coordinate relative to coin center (0, 0) for Z=0 probing.">?</span></span>
+                <input type="number" id="zProbeY" step="0.5" min="-100" max="100" value="0" />
+              </label>
+            </div>
+
+            <div class="grid-2 zprobe-offset-row">
+              <label class="field">
+                <span>Probe Puck / Plate Thickness (mm) <span class="help-tip" data-tip="Set to 0.00 mm when probing bare conductive metal coin blanks directly with the bit/clip, or enter your Z-probe puck thickness in mm.">?</span></span>
+                <input type="number" id="zProbeOffset" step="0.01" min="0" max="50" value="0.00" placeholder="0 = bare metal touch" />
+              </label>
+              <div class="field">
+                <span>Quick Touch Preset</span>
+                <div class="zprobe-preset-wrap">
+                  <button type="button" class="btn btn-ghost btn-sm btn-block" id="btnZProbeBareCoin" title="Set thickness to 0.00 mm for direct conductive bit-to-coin touch">0 = Bare Metal Touch</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <label class="field">
+                <span>Fast Search F (mm/m) <span class="help-tip" data-tip="Initial downward G38.2 search feedrate (mm/min) to locate the coin or probe puck.">?</span></span>
+                <input type="number" id="zProbeFastFeed" step="10" min="10" max="500" value="100" />
+              </label>
+              <label class="field">
+                <span>Slow Latch F (mm/m) <span class="help-tip" data-tip="Two-touch probing retracts 1 mm and re-touches slowly at this feedrate for high Z repeatability.">?</span></span>
+                <input type="number" id="zProbeSlowFeed" step="5" min="5" max="200" value="25" />
+              </label>
+            </div>
+
+            <label class="check-row">
+              <input type="checkbox" id="zProbePausePrompt" checked />
+              <span>Pause (<code>M0</code>) to attach &amp; remove probe lead before spindle start <span class="help-tip" data-tip="Pauses the machine so you can clip on the Z-probe before probing and safely remove it before the spindle starts spinning.">?</span></span>
+            </label>
+
+            <div class="code-pill zprobe-preview-pill" id="zProbePreviewPill">Z=0 Probe @ (X0.00, Y0.00) · G38.2 two-touch</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Surface Auto-Leveling (Optional Tilt / Warp)</div>
+          <p class="muted-note">
+            Optionally compensates multi-point surface tilt or warp across the round blank (works with or without <code>Z = 0</code> origin probing above). Makera Studio's rectangular <code>G32</code> probes off the corners of round blanks — choose a circular-safe mode:
+          </p>
+
+          <div class="mode-selector" id="autolevelModeCards">
+            <label class="mode-card">
+              <input type="radio" name="alMode" value="inscribed_g32" />
+              <div>
+                <strong>1. Safe Inscribed-Square G32</strong>
+                <span>Single <code>.nc</code> file — fits Makera firmware <code>G32</code> strictly inside circle</span>
+              </div>
+            </label>
+            <label class="mode-card">
+              <input type="radio" name="alMode" value="offline_circular" />
+              <div>
+                <strong>2. Two-Step Offline Circular Probe</strong>
+                <span>Export polar probe <code>.nc</code> → paste <code>[PRB:...]</code> log → 3D TPS Z-warp</span>
+              </div>
+            </label>
+            <label class="mode-card" id="alModeCardLive">
+              <input type="radio" name="alMode" value="live_z1_probe" />
+              <div>
+                <strong>3. Direct Makera Z1 Live Probe</strong>
+                <span>USB / Wi-Fi / Sim connection probes full circle &amp; warps G-code</span>
+              </div>
+            </label>
+            <label class="mode-card">
+              <input type="radio" name="alMode" value="none" />
+              <div>
+                <strong>Disabled (Flat Nominal Z)</strong>
+                <span>No surface height compensation</span>
+              </div>
+            </label>
+          </div>
+
+          <div class="grid-2" style="margin-top:10px;">
+            <label class="field">
+              <span>Edge Safety Inset (mm) <span class="help-tip" data-tip="Distance kept inward from the blank edge when probing so the probe/tool never drops off the circular perimeter.">?</span></span>
+              <input type="number" id="alEdgeMargin" step="0.1" min="0.3" max="10" />
+            </label>
+            <label class="field">
+              <span>Probe Clearance Z (mm) <span class="help-tip" data-tip="Safe Z height above stock Z=0 when moving between circular probe points.">?</span></span>
+              <input type="number" id="alClearanceZ" step="0.5" min="1" max="15" />
+            </label>
+          </div>
+        </div>
+
+        <!-- Panel for Mode 1: Inscribed G32 -->
+        <div class="card al-subpanel" id="alPanelG32">
+          <div class="card-title">Inscribed-Square G32 Geometry</div>
+          <label class="field">
+            <span>Grid Points (I × J) <span class="help-tip" data-tip="Number of probe points along X and Y inside the largest square that fits within the circular blank.">?</span></span>
+            <input type="number" id="alG32Points" step="1" min="2" max="11" />
+          </label>
+          <div class="code-pill" id="g32CommandPreview">G32 R1 ...</div>
+          <div class="muted-note" id="g32CoverageNote"></div>
+        </div>
+
+        <!-- Shared Polar Ring Geometry for Modes 2 & 3 -->
+        <div class="card al-subpanel" id="alPanelPolarCfg">
+          <div class="card-title">Concentric Circular Probe Pattern</div>
+          <div class="grid-2">
+            <label class="field">
+              <span>Concentric Rings <span class="help-tip" data-tip="Number of polar measurement rings around the center point (0, 0). 2 rings covers tilt + dish/warp cleanly on 25–60 mm coins.">?</span></span>
+              <input type="number" id="alProbeRings" step="1" min="1" max="4" />
+            </label>
+            <label class="field">
+              <span>Outer Ring Points <span class="help-tip" data-tip="Number of evenly spaced angular probe points around the outermost safe circle (inner rings scale proportionally).">?</span></span>
+              <input type="number" id="alOuterPoints" step="2" min="6" max="24" />
+            </label>
+            <label class="field">
+              <span>Probe Feed (mm/min) <span class="help-tip" data-tip="Vertical Z feedrate during G38.2 touch probing. Slower feeds (40–80 mm/min) give sub-micron repeatability.">?</span></span>
+              <input type="number" id="alProbeFeed" step="10" min="10" max="300" />
+            </label>
+            <label class="field">
+              <span>Max Probe Depth (mm) <span class="help-tip" data-tip="Lowest Z travel allowed when searching for the coin surface during G38.2 before alarming out if no contact occurs.">?</span></span>
+              <input type="number" id="alProbeDepth" step="0.5" min="-15" max="-0.5" />
+            </label>
+          </div>
+        </div>
+
+        <!-- Panel for Mode 2: Two-Step Offline Circular Probe -->
+        <div class="card al-subpanel" id="alPanelOffline">
+          <div class="card-title">Two-Step Offline Circular Probe</div>
+          <button class="btn btn-secondary btn-block" id="btnDownloadProbeNc">1. ⬇ Download Circular Probe .NC</button>
+          <label class="field" style="margin-top:8px;">
+            <span>2. Paste Console <code>[PRB:x,y,z:1]</code> Output or CSV <span class="help-tip" data-tip="Run the probe .NC on your Makera Z1, copy the console log containing [PRB:...] lines (machine MPos offsets are auto-subtracted relative to center point #1), and click Apply Probe Log.">?</span></span>
+            <textarea id="probeLogInput" rows="4" placeholder="[PRB:120.000,-85.000,-25.000:1]&#10;[PRB:129.250,-85.000,-24.978:1]..."></textarea>
+          </label>
+          <div class="row-gap">
+            <button class="btn btn-primary btn-sm" id="btnParseProbeLog">Apply Probe Log</button>
+            <button class="btn btn-ghost btn-sm" id="btnSampleProbeLog">Load Sample Tilted Coin</button>
+          </div>
+          <div class="status-pill" id="offlineProbeStatus">No circular measurements loaded yet.</div>
+        </div>
+
+        <!-- Panel for Mode 3: Direct Makera Z1 Connection -->
+        <div class="card al-subpanel" id="alPanelLive">
+          <div class="card-title">Direct Makera Z1 Probe Connection</div>
+          <label class="field">
+            <span>Connection Interface <span class="help-tip" data-tip="Connect directly to Makera Z1 over USB Serial, Wi-Fi TCP (port 2222), or test workflow using the built-in hardware simulator.">?</span></span>
+            <select id="z1ConnType">
+              <option value="serial">USB Serial Port (COM)</option>
+              <option value="wifi">Makera Wi-Fi TCP (IP:2222)</option>
+              <option value="simulator">Virtual Z1 Hardware Simulator</option>
+            </select>
+          </label>
+
+          <div id="z1SerialRow" class="row-gap">
+            <select id="z1SerialPort" style="flex:1;"></select>
+            <button class="btn btn-ghost btn-sm" id="btnRefreshPorts" title="Refresh USB Serial Ports">↻</button>
+          </div>
+
+          <div id="z1WifiRow" class="grid-2" style="display:none;">
+            <label class="field">
+              <span>Z1 IP Address <span class="help-tip" data-tip="Local LAN IP address shown in Makera Studio / Z1 Wi-Fi settings.">?</span></span>
+              <input type="text" id="z1WifiHost" value="192.168.1.100" />
+            </label>
+            <label class="field">
+              <span>TCP Port <span class="help-tip" data-tip="Makera Z1 raw G-code TCP socket port (default 2222).">?</span></span>
+              <input type="number" id="z1WifiPort" value="2222" />
+            </label>
+          </div>
+
+          <div class="row-gap" style="margin-top:8px;">
+            <button class="btn btn-secondary btn-sm" id="btnZ1Connect">Connect Z1</button>
+            <button class="btn btn-ghost btn-sm" id="btnZ1Disconnect">Disconnect</button>
+          </div>
+
+          <div class="status-pill" id="z1LiveProbeStatusBadge">Disconnected</div>
+
+          <div class="row-gap" style="margin-top:8px;">
+            <button class="btn btn-primary" style="flex:1;" id="btnStartLiveProbe">▶ Probe Circular Blank Now</button>
+            <button class="btn btn-danger btn-sm" id="btnAbortLiveProbe">Stop</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: TOOLS & POST-PROCESSOR -->
+      <section class="tab-panel" id="tab-tools">
+        <div class="card">
+          <div class="card-title">Makera Z1 Post-Processor</div>
+          <label class="field">
+            <span>Multi-Tool Output Format <span class="help-tip" data-tip="Combined .NC emits Makera T# M6 manual quick-lever tool change prompts with automatic tool-length setter measurement; Separate Files bundles one standalone .NC per pass inside a .ZIP.">?</span></span>
+            <select id="postToolMode">
+              <option value="m6_combined">Single Combined .NC (T# M6 Quick-Lever + Auto Tool Setter)</option>
+              <option value="separate_files">Separate .NC File per Operation (.ZIP Bundle)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Spindle Warmup Dwell (sec) <span class="help-tip" data-tip="Inserts a G4 dwell pause right after starting the spindle (M3) so RPM stabilizes before entering metal.">?</span></span>
+            <input type="number" id="postWarmup" step="0.5" min="0" max="10" />
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="postAirAssist" />
+            <span>Enable M7 / M9 air assist <span class="help-tip" data-tip="Emits M7 mist/air blast ON before cutting and M9 OFF at tool changes and program end to clear brass/silver chips.">?</span></span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="postReturnG28" checked />
+            <span>Park with G28 at end of job <span class="help-tip" data-tip="Retracts to Safe Z and moves to G28 machine park position when machining completes.">?</span></span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="postIncludeThumbnail" checked />
+            <span>Include preview thumbnail in .NC file <span class="help-tip" data-tip="Appends an 800×600 PNG preview image at the end of exported .nc files so Makera Studio and the Makera app display a thumbnail of your coin.">?</span></span>
+          </label>
+        </div>
+
+        <div class="card">
+          <div class="row-between">
+            <div class="card-title" style="margin:0;">
+              Tool Library (1/8" Shank)
+              <span class="help-tip" data-tip="Saved globally across all CoinCAM projects. Each tool stores geometry plus per-material feeds &amp; speeds for Aluminum, Brass, Copper, Silver, and Gold.">?</span>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnAddTool">+ New Tool</button>
+          </div>
+          <div class="muted-note tool-lib-note">Saved globally across projects · Per-material speeds &amp; feeds</div>
+          <div class="tool-lib-toolbar">
+            <div class="compact-btn-group" role="group" aria-label="Expand or collapse tools">
+              <button type="button" class="btn btn-ghost btn-xs" id="btnExpandAllTools" title="Expand all tool cards">Expand All</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="btnCollapseAllTools" title="Collapse all tool cards to compact summary rows">Collapse All</button>
+            </div>
+            <button type="button" class="btn btn-ghost btn-xs tool-defaults-btn" id="btnResetMakeraTools" title="Restore official Makera metal bits &amp; presets without deleting your custom tools">↺ Makera Defaults</button>
+          </div>
+          <div id="toolLibraryList" class="tools-list"></div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Right 3D Interactive Viewport -->
+    <section class="viewport-area">
+      <!-- Floating Surface Stage Selector -->
+      <div class="viewport-toolbar">
+        <div class="stage-pills" id="stagePills">
+          <button class="pill active" data-stage="target">Target Relief</button>
+          <button class="pill" data-stage="blank">Raw Blank</button>
+        </div>
+
+        <div class="layer-toggles">
+          <label class="toggle-chip" title="Highlight uncut stock remaining vs target surface">
+            <input type="checkbox" id="chkRestHeatmap" checked />
+            <span class="dot dot-heat"></span> Rest-Stock Map
+          </label>
+          <label class="toggle-chip">
+            <input type="checkbox" id="chkShowCut" checked />
+            <span class="dot dot-cut"></span> Finish / Cut Paths
+          </label>
+          <label class="toggle-chip" title="Localized progressive stepdown cuts in un-roughed pockets">
+            <input type="checkbox" id="chkShowPreRelief" checked />
+            <span class="dot dot-pre"></span> Smart Pre-Relief
+          </label>
+          <label class="toggle-chip">
+            <input type="checkbox" id="chkShowRapids" />
+            <span class="dot dot-rapid"></span> Skim / Rapids
+          </label>
+          <label class="toggle-chip" title="Show Z=0 origin probe target and circular auto-leveling overlay">
+            <input type="checkbox" id="chkShowProbe" checked />
+            <span class="dot dot-probe"></span> Probe Overlay
+          </label>
+          <label class="toggle-chip" title="Visually amplify shallow relief height in 3D preview (does not affect G-code)">
+            <span>Z View:</span>
+            <select id="visualZExag" class="z-exag-select">
+              <option value="1">1× True</option>
+              <option value="2">2× Relief</option>
+              <option value="4">4× Relief</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      <!-- Non-blocking Streaming Generation Progress Bar -->
+      <div class="gen-progress-bar" id="genProgressBar" style="display:none;">
+        <div class="gen-progress-header">
+          <span class="gen-progress-spinner"></span>
+          <span class="gen-progress-label" id="genProgressLabel">Preparing toolpaths...</span>
+          <span class="gen-progress-pct" id="genProgressPct">0%</span>
+          <button type="button" class="btn btn-ghost btn-xs gen-progress-cancel" id="btnCancelGenerate" title="Cancel ongoing toolpath generation">✕ Cancel</button>
+        </div>
+        <div class="gen-progress-track">
+          <div class="gen-progress-fill" id="genProgressFill" style="width:0%"></div>
+        </div>
+        <div id="genProgressCycleTime" class="gen-progress-cycle">Computed cycle time: —</div>
+      </div>
+
+      <!-- Interactive Area Mask Drag-to-Select Banner -->
+      <div class="area-select-banner" id="areaSelectBanner" style="display:none;">
+        <span class="area-select-icon">⬚</span>
+        <span class="area-select-text" id="areaSelectBannerText">Drag on the coin to select Cartesian X/Y region</span>
+        <button type="button" class="btn btn-ghost btn-xs" id="btnCancelAreaSelect">Cancel (Esc)</button>
+      </div>
+
+      <div id="threeContainer" class="three-container"></div>
+
+      <!-- Scrubbable Toolpath Playback Timeline -->
+      <div class="timeline-bar" id="timelineBar" style="display:none;">
+        <button type="button" class="btn btn-ghost btn-sm timeline-play-btn" id="btnTimelinePlay" title="Play / Pause toolpath simulation">▶</button>
+        <input type="range" class="timeline-slider" id="timelineSlider" min="0" max="1000" value="1000" />
+        <span class="timeline-readout" id="timelineReadout">100%</span>
+        <select class="timeline-speed-select" id="timelineSpeed" title="Playback speed">
+          <option value="1">1×</option>
+          <option value="2">2×</option>
+          <option value="4">4×</option>
+          <option value="8">8×</option>
+          <option value="16" selected>16×</option>
+          <option value="32">32×</option>
+          <option value="64">64×</option>
+          <option value="128">128×</option>
+        </select>
+      </div>
+
+      <!-- Bottom Telemetry & Camera Bar -->
+      <div class="viewport-hud">
+        <div class="hud-stats" id="hudStats">
+          <span>Blank: <strong>Ø40.0 × 3.0 mm</strong></span>
+          <span>Origin: <strong>Center Top (X0, Y0, Z0)</strong></span>
+          <span id="hudSummaryMetric">Click <strong>Generate Toolpaths</strong> to simulate 3D rest-machining</span>
+        </div>
+        <div class="cam-buttons">
+          <button class="btn btn-ghost btn-sm" data-cam="iso">3D Iso</button>
+          <button class="btn btn-ghost btn-sm" data-cam="top">Top XY</button>
+          <button class="btn btn-ghost btn-sm" data-cam="side">Side Z</button>
+        </div>
+      </div>
+
+      <!-- Loading Spinner Overlay -->
+      <div class="busy-overlay" id="busyOverlay" style="display:none;">
+        <div class="spinner"></div>
+        <div id="busyMessage">Computing 3D virtual stock &amp; rest-machining paths...</div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Export Selected Paths (Subset) Modal -->
+  <div class="modal-backdrop" id="exportSubsetModal" style="display:none;">
+    <div class="modal modal-subset">
+      <div class="modal-header">
+        <div>
+          <div class="row-gap">
+            <h3>☑ Export Selected Paths</h3>
+            <span class="subset-side-pill" id="exportSubsetSideBadge">OBVERSE</span>
+          </div>
+          <div class="muted-note" style="margin:2px 0 0 0;">
+            Choose which already-computed passes to include in the exported <code>.NC</code> file (independent of pipeline enable/disable checkboxes).
+          </div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseSubsetModalX" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="subset-toolbar">
+          <span class="subset-status-note" id="exportSubsetInfoNote"></span>
+          <div class="compact-btn-group" role="group" aria-label="Selection helpers">
+            <button type="button" class="btn btn-ghost btn-xs" id="btnSubsetSelectAll">Select All</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="btnSubsetSelectNone">Select None</button>
+          </div>
+        </div>
+        <div id="exportSubsetList" class="subset-op-list"></div>
+      </div>
+      <div class="modal-footer">
+        <span class="muted-note modal-footer-meta subset-summary-text" id="exportSubsetSummary">0 of 0 paths selected</span>
+        <div class="row-gap modal-footer-actions">
+          <label class="check-row modal-thumb-toggle" title="Shift all exported Z heights up by this side's Face Skim Depth so Z=0 sits on the machined rim instead of un-faced stock (off by default).">
+            <input type="checkbox" id="subsetZeroAtPostFacingRim" />
+            <span>Z=0 at post-facing rim <span id="subsetZeroAtPostFacingRimHint" class="muted-note"></span></span>
+          </label>
+          <label class="row-gap modal-thumb-toggle" title="Extra Z offset applied at export without regenerating paths (negative shifts cuts deeper/down, positive shifts higher/up; resets to 0 after export).">
+            <span>Z Offset (mm)</span>
+            <input type="number" id="subsetExportZOffset" step="0.01" min="-10" max="10" value="0" style="width:72px;" />
+          </label>
+          <button type="button" class="btn btn-secondary" id="btnCloseSubsetModal">Cancel</button>
+          <button type="button" class="btn btn-accent" id="btnConfirmSubsetExport">Export &amp; Preview Selected (.NC)</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Subset .NC Import Missing Prior Ops Prompt Modal -->
+  <div class="modal-backdrop" id="importNcPriorModal" style="display:none;">
+    <div class="modal modal-subset" style="max-width:540px;">
+      <div class="modal-header">
+        <div>
+          <h3>⚠ Missing Prior Operations</h3>
+          <div class="muted-note" id="importNcPriorSummary" style="margin:2px 0 0 0;">
+            This <code>.NC</code> file starts mid-pipeline. Prior enabled passes are not cached yet.
+          </div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseImportNcPriorX" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="muted-note" style="margin-bottom:8px;">
+          The following enabled pass(es) precede the imported operations:
+        </div>
+        <ul id="importNcPriorList" class="import-nc-prior-list"></ul>
+        <div class="muted-note" style="margin-top:10px;">
+          Generating missing prior ops first ensures accurate rest-stock simulation and lets downstream passes chain seamlessly.
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" id="btnImportNcCancel">Cancel</button>
+        <div class="row-gap modal-footer-actions">
+          <button type="button" class="btn btn-secondary" id="btnImportNcRawBlank">Import on raw blank only</button>
+          <button type="button" class="btn btn-accent" id="btnImportNcGenMissing">Generate missing prior ops &amp; import</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- G-Code Preview & Download Modal -->
+  <div class="modal-backdrop" id="gcodeModal" style="display:none;">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h3 id="gcodeModalTitle">Makera Z1 G-Code Export</h3>
+          <div class="muted-note" id="gcodeAutoLevelSummary"></div>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="btnCloseModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="gcodeFileTabs" class="stage-pills" style="margin-bottom:8px;"></div>
+        <pre id="gcodePreviewBox" class="gcode-box"></pre>
+      </div>
+      <div class="modal-footer">
+        <span class="muted-note modal-footer-meta" id="gcodeLineCount"></span>
+        <div class="row-gap modal-footer-actions">
+          <label class="check-row modal-thumb-toggle" title="Shift all exported Z heights up by this side's Face Skim Depth so Z=0 sits on the machined rim instead of un-faced stock (off by default).">
+            <input type="checkbox" id="modalZeroAtPostFacingRim" />
+            <span>Z=0 at post-facing rim <span id="modalZeroAtPostFacingRimHint" class="muted-note"></span></span>
+          </label>
+          <label class="row-gap modal-thumb-toggle" title="Extra Z offset applied at export without regenerating paths (negative shifts cuts deeper/down, positive shifts higher/up; resets to 0 after export).">
+            <span>Z Offset (mm)</span>
+            <input type="number" id="modalExportZOffset" step="0.01" min="-10" max="10" value="0" style="width:72px;" />
+          </label>
+          <label class="check-row modal-thumb-toggle" title="Appends an 800×600 PNG preview image at the end of exported .nc files for Makera Studio and the Makera app">
+            <input type="checkbox" id="modalIncludeThumbnail" checked />
+            <span>Include .NC thumbnail</span>
+          </label>
+          <label class="check-row modal-thumb-toggle" id="modalIncludeCoincamTagsLabel" title="Embeds compact ;@COINCAM| operation &amp; role transition comments so this .NC file can be losslessly re-imported into cached toolpaths.">
+            <input type="checkbox" id="modalIncludeCoincamTags" checked />
+            <span>Include cache tags <span id="modalCoincamTagsDelta" class="muted-note"></span></span>
+          </label>
+          <button class="btn btn-secondary" id="btnCloseModal2">Close</button>
+          <button type="button" class="btn btn-z1 is-offline" id="btnModalSendToZ1" title="Send this .NC job directly to Makera Z1 via z1-monitor">🚀 Send to Z1</button>
+          <button class="btn btn-accent" id="btnConfirmDownload">⬇ Download .NC File(s)</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Send to Makera Z1 Modal -->
+  <div class="modal-backdrop z1-send-modal-backdrop" id="z1SendModal" style="display:none;">
+    <div class="modal modal-z1-send">
+      <div class="modal-header">
+        <div>
+          <h3>🚀 Send to Makera Z1</h3>
+          <div class="muted-note" style="margin:2px 0 0 0;">
+            Upload unmodified <code>.NC</code> to Z1 SD card &amp; optionally start via <code>z1-monitor</code>
+          </div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseZ1SendModal" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body z1-send-body">
+        <div class="z1-status-bar">
+          <div class="row-gap">
+            <span class="z1-status-label">Machine Status:</span>
+            <span class="z1-status-pill is-offline" id="z1ModalStatusBadge">Offline</span>
+          </div>
+          <button type="button" class="btn btn-secondary btn-xs" id="btnZ1RefreshStatus" title="Query z1-monitor for current Makera Z1 status">↻ Refresh</button>
+        </div>
+
+        <label class="field" style="margin-bottom:10px;">
+          <span>z1-monitor URL <span class="help-tip" data-tip="Base URL of your running z1-monitor bridge (default http://127.0.0.1:8421). Saved locally in this browser.">?</span></span>
+          <input type="text" id="z1MonitorUrlInput" value="http://127.0.0.1:8421" placeholder="http://127.0.0.1:8421" spellcheck="false" />
+        </label>
+
+        <div class="z1-scope-box" id="z1ExportScopeSummary"></div>
+
+        <div class="z1-options-card">
+          <div class="z1-section-title">Makera Z1 Run Options</div>
+          <div class="z1-checks-row">
+            <label class="check-row" style="margin-top:0;">
+              <input type="checkbox" id="z1AutoZProbe" checked />
+              <span>Auto Z-Probe <span class="help-tip" data-tip="Have Makera Z1 automatically probe Z before starting the job (uses Z-Probe Target below).">?</span></span>
+            </label>
+            <label class="check-row" style="margin-top:0;">
+              <input type="checkbox" id="z1AutoBlow" checked />
+              <span>Auto-Blow <span class="help-tip" data-tip="Enable Makera Z1 built-in air blow / chip clearing during the cut.">?</span></span>
+            </label>
+          </div>
+
+          <label class="field" style="margin-top:10px; margin-bottom:6px;">
+            <span>Z-Probe Target <span class="help-tip" data-tip="Work-coordinate (X, Y) point where Z1 probes Z=0. Independent of the 'Z=0 at Post-Facing Rim' export shift.">?</span></span>
+            <select id="z1ProbeMode">
+              <option value="origin" selected>Work Origin (0, 0)</option>
+              <option value="rim">Rim Center</option>
+              <option value="custom">Custom (X, Y)</option>
+            </select>
+          </label>
+
+          <div class="grid-2 z1-probe-coords-grid">
+            <label class="field" style="margin-bottom:0;">
+              <span>Probe X (mm)</span>
+              <input type="number" id="z1ProbeX" step="0.01" value="0.00" readonly />
+            </label>
+            <label class="field" style="margin-bottom:0;">
+              <span>Probe Y (mm)</span>
+              <input type="number" id="z1ProbeY" step="0.01" value="0.00" readonly />
+            </label>
+          </div>
+          <div class="muted-note z1-probe-hint" id="z1ProbeTargetHint">
+            Probes at Work Origin (0.00, 0.00 mm). Independent of Z=0 at Post-Facing Rim.
+          </div>
+        </div>
+
+        <div class="z1-send-feedback" id="z1SendFeedback" style="display:none;" role="status" aria-live="polite"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" id="btnCloseZ1SendModal2">Close</button>
+        <div class="row-gap modal-footer-actions">
+          <button type="button" class="btn btn-primary" id="btnZ1UploadOnly" disabled title="Upload .NC file to Z1 SD card without starting playback">⬆ Upload Only</button>
+          <button type="button" class="btn btn-z1-run" id="btnZ1UploadAndRun" disabled title="Upload .NC file and start machining on Makera Z1 (requires machine Idle)">▶ Upload &amp; Run</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Machine & Global Settings Modal (Header Gear Icon Menu) -->
+  <div class="modal-backdrop" id="settingsModal" style="display:none;">
+    <div class="modal modal-sm">
+      <div class="modal-header">
+        <div>
+          <h3>⚙ Machine &amp; Global Settings</h3>
+          <div class="muted-note" style="margin:0;">Global CAM precision, cutting &amp; radial directions, retract clearances &amp; caution thresholds</div>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="btnCloseSettings">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="grid-2">
+          <label class="field">
+            <span>Min Thickness Caution (mm) <span class="help-tip" data-tip="Shows an orange caution warning when the remaining metal web between the Obverse and Reverse cuts drops below this thickness.">?</span></span>
+            <input type="number" id="minThicknessWarn" step="0.01" min="0" max="10" value="0.20" />
+          </label>
+          <label class="field">
+            <span>Two-Sided Flip Axis <span class="help-tip" data-tip="Axis around which you flip the coin in your fixture between Obverse and Reverse (Y = left-to-right flip like a book; X = top-to-bottom).">?</span></span>
+            <select id="flipAxis">
+              <option value="Y">Flip across Y-Axis (Left↔Right)</option>
+              <option value="X">Flip across X-Axis (Top↔Bottom)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Safe Z Retract (mm) <span class="help-tip" data-tip="Full clearance height above Z=0 used for long rapid moves, tool changes, and job start/end.">?</span></span>
+            <input type="number" id="safeZ" step="0.5" min="1" max="30" />
+          </label>
+          <label class="field">
+            <span>Skim Clearance (mm) <span class="help-tip" data-tip="Low-altitude rapid height above the highest remaining stock along short hops between islands, saving time vs. retracting all the way to Safe Z.">?</span></span>
+            <input type="number" id="skimClearance" step="0.1" min="0.2" max="5" />
+          </label>
+          <label class="field">
+            <span>Default Cutting Direction <span class="help-tip" data-tip="Default XY cutting direction shared across operations set to Default. Standard orbits CCW (climb milling outer walls with a CW spindle); Reversed orbits CW and flips contour, spiral, chamfer, and raster travel while keeping top-down Z stepdowns.">?</span></span>
+            <select id="defaultCutDirection">
+              <option value="normal">Standard (CCW / Climb)</option>
+              <option value="reverse">Reversed (CW / Conventional)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Default Radial Order <span class="help-tip" data-tip="Default radial progression shared across circular &amp; spiral operations set to Default: Inside → Outside spirals from coin center to rim (and chamfers inner rim before outer rim); Outside → Inside starts at the outer edge and works inward.">?</span></span>
+            <select id="defaultRadialDirection">
+              <option value="inside_out">Inside → Outside (Center → Edge)</option>
+              <option value="outside_in">Outside → Inside (Edge → Center)</option>
+            </select>
+          </label>
+        </div>
+        <label class="field" style="margin-top:2px;">
+          <span class="label-row">
+            <span>Finish CAM Res (mm) <span class="help-tip" data-tip="Grid spacing (0.00005–0.25 mm) used to calculate finishing and detail toolpaths. Smaller values capture finer coin details (0.010 mm recommended for Makera Z1); larger values compute faster. Ultra-fine values on larger blanks automatically cap at a 16,001×16,001 grid to prevent out-of-memory errors.">?</span></span>
+            <span class="res-badge" id="gridResBadge">Ultra-Fine Z1</span>
+          </span>
+          <input type="number" id="gridRes" step="any" min="0.00005" max="0.25" />
+        </label>
+        <div class="grid-res-warn" id="gridResWarn" style="display:none;"></div>
+        <label class="field" style="margin-top:6px;">
+          <span>Finish Surface Mode <span class="help-tip" data-tip="Uniform Heightmap: full dense grid across the blank. Adaptive Sparse Tiles: skips flat floor, rim cap, and out-of-circle tiles for faster fine-grid computation with identical accuracy. Direct Mesh BVH: evaluates exact continuous STL triangle-vs-tool contact on finishing passes (zero heightmap stairstepping on STL edges; falls back to heightmap for image/procedural relief or smoothing > 0).">?</span></span>
+          <select id="finishSurfaceMode">
+            <option value="uniform">Uniform Heightmap (Standard)</option>
+            <option value="adaptive_tiles">Adaptive Sparse Tiles (Skips Flat/Outer Areas)</option>
+            <option value="bvh_mesh">Direct Mesh BVH Drop-Cutter (Exact STL Finish)</option>
+          </select>
+        </label>
+      </div>
+      <div class="modal-footer" style="justify-content:flex-end;">
+        <button class="btn btn-primary" id="btnCloseSettings2">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Project Browser Modal -->
+  <div class="modal-backdrop" id="projectBrowserModal" style="display:none;">
+    <div class="modal modal-projects">
+      <div class="modal-header">
+        <div>
+          <div class="row-gap" style="align-items:center;">
+            <h3 style="margin:0;">📂 Projects &amp; Templates</h3>
+            <span class="storage-mode-badge" id="projBrowserStorageBadge">Server Library (projects/)</span>
+          </div>
+          <div class="muted-note" style="margin:2px 0 0 0;">Open, duplicate, rename, or manage saved projects and reusable templates</div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseProjectBrowser" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body proj-browser-body">
+        <div class="proj-browser-toolbar">
+          <div class="proj-tabs" id="projBrowserTabs" role="tablist">
+            <button type="button" class="proj-tab-btn active" data-proj-tab="all">All</button>
+            <button type="button" class="proj-tab-btn" data-proj-tab="projects">Projects</button>
+            <button type="button" class="proj-tab-btn" data-proj-tab="templates">Templates</button>
+          </div>
+          <input type="search" class="proj-search-input" id="projBrowserSearch" placeholder="Search projects &amp; templates…" autocomplete="off" />
+        </div>
+        <div class="proj-list" id="projBrowserList"></div>
+      </div>
+      <div class="modal-footer proj-browser-footer">
+        <div class="row-gap" style="flex-wrap:wrap;">
+          <button type="button" class="btn btn-primary btn-sm" id="btnBrowserNewProject">+ New Project</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnBrowserImportFile">📥 Import .json / .zip</button>
+        </div>
+        <div class="row-gap" style="flex-wrap:wrap;">
+          <button type="button" class="btn btn-ghost btn-sm" id="btnBrowserExportLibrary" title="Download all projects &amp; templates as a single .zip archive">⬇ Export Library Backup (.zip)</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btnBrowserImportLibrary" title="Restore projects &amp; templates from a library backup .zip">⬆ Import Library Backup (.zip)</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- New Project / Template Picker Modal -->
+  <div class="modal-backdrop" id="newProjectModal" style="display:none;">
+    <div class="modal modal-new-project">
+      <div class="modal-header">
+        <div>
+          <h3>✨ New Coin Project</h3>
+          <div class="muted-note" style="margin:2px 0 0 0;">Start fresh from a default blank coin or clone one of your saved templates</div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseNewProject" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="field" style="margin-bottom:12px;">
+          <span>Project Name</span>
+          <input type="text" id="newProjNameInput" value="Untitled Coin" placeholder="Untitled Coin" />
+        </label>
+        <div class="sub-heading" style="margin-bottom:6px;">Start From</div>
+        <div class="template-picker-grid" id="newProjTemplateList"></div>
+        <label class="check-row" id="newProjIncludeAssetsWrap" style="margin-top:12px; display:none;">
+          <input type="checkbox" id="chkNewProjIncludeAssets" checked />
+          <span>Include template models &amp; images (uncheck to keep only blank, rim, operations &amp; tools)</span>
+        </label>
+      </div>
+      <div class="modal-footer" style="justify-content:flex-end;">
+        <button type="button" class="btn btn-secondary" id="btnCancelNewProject">Cancel</button>
+        <button type="button" class="btn btn-primary" id="btnConfirmNewProject">✨ Create Project</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Save As / Save as Template Modal -->
+  <div class="modal-backdrop" id="saveAsModal" style="display:none;">
+    <div class="modal modal-sm">
+      <div class="modal-header">
+        <h3 id="saveAsModalTitle">Save Project As…</h3>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseSaveAs" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="field">
+          <span id="saveAsNameLabel">Project Name</span>
+          <input type="text" id="saveAsNameInput" placeholder="My Coin Project" />
+        </label>
+        <label class="field" id="saveAsDescWrap" style="display:none; margin-top:8px;">
+          <span>Template Description (optional)</span>
+          <textarea id="saveAsDescInput" rows="3" placeholder="e.g. 40mm brass blank, 1.5mm rim, 3-stage waterline + ball + 20° V-bit"></textarea>
+        </label>
+      </div>
+      <div class="modal-footer" style="justify-content:flex-end;">
+        <button type="button" class="btn btn-secondary" id="btnCancelSaveAs">Cancel</button>
+        <button type="button" class="btn btn-primary" id="btnConfirmSaveAs">💾 Save</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Unsaved Changes Confirmation Modal -->
+  <div class="modal-backdrop" id="unsavedChangesModal" style="display:none;">
+    <div class="modal modal-sm">
+      <div class="modal-header">
+        <h3>⚠ Unsaved Changes</h3>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseUnsavedModal" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="unsavedChangesMessage" style="margin:0; line-height:1.5; color:var(--text);">
+          You have unsaved changes to the current project. Save before continuing?
+        </p>
+      </div>
+      <div class="modal-footer" style="justify-content:flex-end;">
+        <button type="button" class="btn btn-secondary" id="btnUnsavedCancel">Cancel</button>
+        <button type="button" class="btn btn-ghost" id="btnUnsavedDiscard">Discard Changes</button>
+        <button type="button" class="btn btn-primary" id="btnUnsavedSave">💾 Save &amp; Continue</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <script src="./vendor/codemirror.bundle.js"></script>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

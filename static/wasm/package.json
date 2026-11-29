@@ -1,0 +1,16 @@
+{
+  "name": "coincam-wasm",
+  "type": "module",
+  "description": "WebAssembly + WebGPU compute engine for CoinCAM browser-only mode",
+  "version": "0.1.0",
+  "files": [
+    "coincam_wasm_bg.wasm",
+    "coincam_wasm.js",
+    "coincam_wasm.d.ts"
+  ],
+  "main": "coincam_wasm.js",
+  "types": "coincam_wasm.d.ts",
+  "sideEffects": [
+    "./snippets/*"
+  ]
+}

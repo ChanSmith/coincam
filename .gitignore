@@ -1,0 +1,38 @@
+# Local user projects & runtime caches
+projects/
+.coincam_cache/
+
+# Build & virtual environment outputs
+target/
+.venv/
+dist/
+build/
+*.egg-info/
+
+# Python caches & compiled binaries
+__pycache__/
+.pytest_cache/
+*.pyc
+*.pyo
+*.pyd
+*.so
+*.dll
+~*
+
+# Environment & logs
+.env
+.env.*
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# Keep vendored JS and built WASM assets tracked
+!static/wasm/
+!static/wasm/**
+!static/vendor/
+!static/vendor/**

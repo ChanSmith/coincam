@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/coincam-core",
+    "crates/coincam-gpu",
+    "crates/coincam-py",
+    "crates/coincam-wasm",
+]

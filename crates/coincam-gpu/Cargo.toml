@@ -1,0 +1,21 @@
+[package]
+name = "coincam-gpu"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Cross-platform wgpu/WGSL GPU compute kernels for CoinCAM (native Vulkan/DX12 + WebGPU WASM)"
+
+[dependencies]
+wgpu = "24"
+bytemuck = { version = "1", features = ["derive"] }
+naga = { version = "24", features = ["wgsl-in", "wgsl-out", "glsl-in", "glsl-out"] }
+coincam-core = { path = "../coincam-core", default-features = false }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = "0.4"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+futures-channel = "0.3"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+

@@ -1,0 +1,16 @@
+[package]
+name = "coincam-py"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "PyO3 + rust-numpy native Rust/GPU extension module (_coincam_rs) for CoinCAM"
+
+[lib]
+name = "_coincam_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.24", features = ["extension-module"] }
+numpy = "0.24"
+coincam-core = { path = "../coincam-core" }
+coincam-gpu = { path = "../coincam-gpu" }

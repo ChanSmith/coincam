@@ -1,0 +1,18 @@
+[package]
+name = "coincam-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Core geometry, morphological kernels, autoleveling, and Makera Z1 G-code post-processor for CoinCAM"
+
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon"]
+
+[dependencies]
+base64 = "0.22"
+rayon = { version = "1.10", optional = true }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"
