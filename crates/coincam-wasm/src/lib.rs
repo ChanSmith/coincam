@@ -2,6 +2,12 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use coincam_core::anisotropic::{
+    build_region_mask as core_build_region_mask,
+    compute_anisotropic_field as core_compute_anisotropic_field,
+    generate_streamline_paths as core_generate_streamline_paths,
+    generate_stripe_phasor_paths as core_generate_stripe_phasor_paths, AnisoFieldConfig,
+};
 use coincam_core::autolevel::{
     compute_inscribed_g32, compute_z_probe_xy, generate_circular_probe_gcode,
     generate_circular_probe_xy, parse_probe_log_text, ThinPlateSplineSurface,
@@ -62,6 +68,7 @@ struct WasmSessionState {
     cached_results_reverse: Vec<OperationResult>,
     func_rasters: HashMap<String, CachedFuncRaster>,
     overlay_images: HashMap<String, CachedOverlayImage>,
+    aniso_images: HashMap<String, CachedOverlayImage>,
 }
 
 thread_local! {
@@ -2117,4 +2124,325 @@ pub fn parametric_eval_curves(
             "errors": errs,
         })),
     }
+}
+
+// ============================================================================
+// Anisotropic Appearance Fabrication (WASM)
+// ============================================================================
+
+#[wasm_bindgen]
+pub fn set_aniso_image(
+    side: &str,
+    op_id: &str,
+    width: usize,
+    height: usize,
+    data: js_sys::Float32Array,
+) -> Result<(), JsValue> {
+    if width == 0 || height == 0 {
+        return Err(js_err("aniso image width and height must be > 0"));
+    }
+    let vec = data.to_vec();
+    if vec.len() < width * height {
+        return Err(js_err("aniso image data length < width*height"));
+    }
+    let side_key = if side == "reverse" { "reverse" } else { "obverse" };
+    let key = format!("{side_key}:{op_id}");
+    SESSION.with(|cell| {
+        cell.borrow_mut().aniso_images.insert(
+            key,
+            CachedOverlayImage {
+                width,
+                height,
+                data: vec,
+            },
+        );
+    });
+    Ok(())
+}
+
+#[wasm_bindgen]
+pub fn compute_anisotropic_field_json(
+    project_json: &str,
+    side: &str,
+    op_id: Option<String>,
+    asset_bytes: Option<Vec<u8>>,
+    filename: Option<String>,
+) -> Result<String, JsValue> {
+    use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+    use coincam_core::anisotropic::RelightParams;
+    use coincam_core::models::StrategyType;
+
+    let project = parse_project_or_default(project_json)?;
+    let side_key = if side == "reverse" { "reverse" } else { "obverse" };
+    let side_setup = if side_key == "reverse" {
+        &project.reverse
+    } else {
+        &project.obverse
+    };
+    let ops = if side_key == "reverse" {
+        &project.operations_reverse
+    } else {
+        &project.operations_obverse
+    };
+
+    if let Some(ref bytes) = asset_bytes {
+        let _ = ensure_mesh_for_side(
+            side_key,
+            Some(bytes.as_slice()),
+            filename.as_deref(),
+            side_setup.shared_two_sided,
+        );
+    }
+
+    let target_op = op_id
+        .as_deref()
+        .and_then(|id| ops.iter().find(|o| o.id == id))
+        .or_else(|| {
+            ops.iter()
+                .find(|o| o.enabled && o.strategy == StrategyType::AnisotropicEngrave)
+        });
+
+    let min_dx_for_256 = (project.blank.diameter + 2.0) / 250.0;
+    let preview_res = project.blank.grid_resolution.max(min_dx_for_256).max(0.08);
+    let mut preview_blank = project.blank.clone();
+    preview_blank.grid_resolution = preview_res;
+    let grid = create_coin_grid(&preview_blank, 257);
+    let norm = build_norm_relief_for_side(&project, side_key, &grid);
+
+    let w = grid.nx;
+    let h = grid.ny;
+    let n = w * h;
+    let r_inner = if side_setup.add_coin_rim && side_setup.rim_width > 0.0 {
+        (grid.cut_radius() - side_setup.rim_width).max(0.0)
+    } else {
+        grid.cut_radius()
+    };
+    let cut_mask_u8: Vec<u8> = (0..n)
+        .map(|idx| {
+            if grid.cut_mask[idx]
+                && (!side_setup.add_coin_rim
+                    || side_setup.rim_width <= 0.0
+                    || (grid.radius_map[idx] as f64) < r_inner)
+            {
+                1
+            } else {
+                0
+            }
+        })
+        .collect();
+
+    let is_flat_aniso = side_setup.surface_mode == "anisotropic";
+    let region_mask_u8 = if is_flat_aniso {
+        cut_mask_u8.clone()
+    } else if let Some(op) = target_op {
+        core_build_region_mask(
+            &cut_mask_u8,
+            &norm,
+            w,
+            h,
+            grid.dx,
+            &op.aniso_region_mask,
+            op.aniso_field_threshold as f32,
+            op.aniso_clearance_mm as f32,
+        )
+    } else {
+        cut_mask_u8.clone()
+    };
+
+    let source = target_op
+        .map(|o| o.aniso_source.as_str())
+        .unwrap_or("side_input");
+    let eff_mapping_mode = target_op
+        .and_then(|o| o.aniso_mapping_mode.as_deref())
+        .unwrap_or(side_setup.aniso_mapping_mode.as_str());
+    let eff_light_az = target_op
+        .and_then(|o| o.aniso_light_azimuth_deg)
+        .unwrap_or(side_setup.aniso_light_azimuth_deg);
+
+    let scalar_input: Vec<f32> = if source == "image" {
+        if let Some(op) = target_op {
+            let key = format!("{side_key}:{}", op.id);
+            let r_cut = grid.cut_radius();
+            let sampled = SESSION.with(|cell| {
+                let st = cell.borrow();
+                st.aniso_images.get(&key).map(|img| {
+                    sample_overlay_image(img, &grid, r_cut, 0.0, 0.0, 0.0, false, false, false)
+                })
+            });
+            sampled.unwrap_or_else(|| norm.clone())
+        } else {
+            norm.clone()
+        }
+    } else {
+        norm.clone()
+    };
+
+    let cfg = AnisoFieldConfig {
+        source: source.to_string(),
+        preset: target_op
+            .map(|o| o.aniso_preset.clone())
+            .unwrap_or_else(|| "sunburst".to_string()),
+        preset_freq: target_op.map(|o| o.aniso_preset_freq).unwrap_or(6.0),
+        mapping_mode: eff_mapping_mode.to_string(),
+        light_azimuth_deg: eff_light_az,
+        angle_min_deg: side_setup.aniso_angle_min_deg,
+        angle_max_deg: side_setup.aniso_angle_max_deg,
+        contour_perpendicular: side_setup.aniso_contour_perpendicular,
+        relight_enabled: side_setup.aniso_relight_enabled
+            && source != "image"
+            && (side_setup.source_type == "mesh" || !is_flat_aniso),
+        relight: RelightParams {
+            azimuth_deg: side_setup.aniso_relight_azimuth_deg,
+            elevation_deg: side_setup.aniso_relight_elevation_deg,
+            ambient: side_setup.aniso_relight_ambient,
+            diffuse: side_setup.aniso_relight_diffuse,
+            specular: side_setup.aniso_relight_specular,
+            shininess: side_setup.aniso_relight_shininess,
+            contrast: side_setup.aniso_relight_contrast,
+        },
+        radius_mm: Some(grid.cut_radius()),
+        ..AnisoFieldConfig::default()
+    };
+
+    let relief_depth = if is_flat_aniso && side_setup.source_type != "mesh" {
+        0.0
+    } else {
+        side_setup.relief_depth
+    };
+    let (theta, lum) = core_compute_anisotropic_field(
+        &scalar_input,
+        &region_mask_u8,
+        w,
+        h,
+        grid.dx,
+        relief_depth,
+        &cfg,
+    );
+
+    let inv_pi = 1.0 / std::f64::consts::PI;
+    let mut theta_u8 = vec![0_u8; n];
+    let mut mask_u8_255 = vec![0_u8; n];
+    let mut lum_u8 = vec![0_u8; n];
+    for i in 0..n {
+        let t = (theta[i] as f64).rem_euclid(std::f64::consts::PI);
+        theta_u8[i] = (t * inv_pi * 255.0).round().clamp(0.0, 255.0) as u8;
+        mask_u8_255[i] = if region_mask_u8[i] != 0 { 255 } else { 0 };
+        lum_u8[i] = (lum[i].clamp(0.0, 1.0) * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+
+    let resp = serde_json::json!({
+        "width": w,
+        "height": h,
+        "radius_mm": grid.blank_radius(),
+        "x_min": grid.xs[0] as f64,
+        "x_max": grid.xs[w - 1] as f64,
+        "y_min": grid.ys[0] as f64,
+        "y_max": grid.ys[h - 1] as f64,
+        "theta_b64": BASE64_STANDARD.encode(&theta_u8),
+        "mask_b64": BASE64_STANDARD.encode(&mask_u8_255),
+        "luminance_b64": BASE64_STANDARD.encode(&lum_u8),
+        "surface_mode": side_setup.surface_mode,
+        "light_azimuth_deg": eff_light_az,
+        "mapping_mode": eff_mapping_mode,
+        "op_id": target_op.map(|o| o.id.as_str()),
+    });
+
+    serde_json::to_string(&resp).map_err(|e| js_err(format!("Serialization error: {e}")))
+}
+
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_anisotropic_field_wasm(
+    scalar: &[f32],
+    cut_mask: &[u8],
+    w: usize,
+    h: usize,
+    res_mm: f64,
+    relief_depth_mm: f64,
+    config_json: &str,
+) -> Result<js_sys::Object, JsValue> {
+    let n = w.saturating_mul(h);
+    if n == 0 || scalar.len() < n {
+        return Err(js_err(format!(
+            "scalar length ({}) < w*h ({n})",
+            scalar.len()
+        )));
+    }
+    if cut_mask.len() < n {
+        return Err(js_err(format!(
+            "cut_mask length ({}) < w*h ({n})",
+            cut_mask.len()
+        )));
+    }
+    let cfg: AnisoFieldConfig = if config_json.trim().is_empty() {
+        AnisoFieldConfig::default()
+    } else {
+        serde_json::from_str(config_json)
+            .map_err(|e| js_err(format!("invalid anisotropic config_json: {e}")))?
+    };
+
+    let (theta, luminance) =
+        core_compute_anisotropic_field(scalar, cut_mask, w, h, res_mm, relief_depth_mm, &cfg);
+
+    let obj = js_sys::Object::new();
+    let theta_arr = js_sys::Float32Array::from(theta.as_slice());
+    let lum_arr = js_sys::Float32Array::from(luminance.as_slice());
+    let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("theta"), &theta_arr);
+    let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("luminance"), &lum_arr);
+    let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("w"), &JsValue::from_f64(w as f64));
+    let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("h"), &JsValue::from_f64(h as f64));
+    Ok(obj)
+}
+
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn build_anisotropic_region_mask_wasm(
+    cut_mask: &[u8],
+    base_relief_norm: &[f32],
+    w: usize,
+    h: usize,
+    res_mm: f64,
+    region_mask: &str,
+    threshold: f32,
+    clearance_mm: f32,
+) -> Result<js_sys::Uint8Array, JsValue> {
+    let n = w.saturating_mul(h);
+    if n == 0 || cut_mask.len() < n || base_relief_norm.len() < n {
+        return Err(js_err("input slices smaller than w*h"));
+    }
+    let mask = core_build_region_mask(
+        cut_mask,
+        base_relief_norm,
+        w,
+        h,
+        res_mm,
+        region_mask,
+        threshold,
+        clearance_mm,
+    );
+    Ok(js_sys::Uint8Array::from(mask.as_slice()))
+}
+
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn generate_anisotropic_paths_wasm(
+    theta: &[f32],
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    res_mm: f64,
+    algorithm: &str,
+    stepover_mm: f64,
+    stitch_tol_mm: f64,
+) -> Result<JsValue, JsValue> {
+    let n = w.saturating_mul(h);
+    if n == 0 || theta.len() < n || mask.len() < n {
+        return Err(js_err("input slices smaller than w*h"));
+    }
+    let polys = if algorithm == "streamlines" {
+        core_generate_streamline_paths(theta, mask, w, h, res_mm, stepover_mm, stitch_tol_mm)
+    } else {
+        core_generate_stripe_phasor_paths(theta, mask, w, h, res_mm, stepover_mm, stitch_tol_mm)
+    };
+    json_to_js(&polys)
 }

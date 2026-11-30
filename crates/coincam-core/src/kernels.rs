@@ -66,7 +66,7 @@ pub fn extract_tool_profile_params(
             half_ang_rad,
             radial_allowance: a_xy,
         },
-        ToolType::VEngrave => {
+        ToolType::VEngrave | ToolType::DiamondDrag => {
             let r_tip = (0.5 * tool.tip_diameter).min(r_shank);
             ToolProfileParams {
                 tool_type_code: TOOL_CODE_V_ENGRAVE,
@@ -2436,6 +2436,7 @@ mod adaptive_tests {
             default_feed_z: 100.0,
             default_stepdown: 0.1,
             default_stepover: 0.1,
+            spring_loaded: false,
             material_presets: Default::default(),
         }
     }

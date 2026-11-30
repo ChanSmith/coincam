@@ -154,12 +154,14 @@ dependencies = [
  "coincam-gpu",
  "numpy",
  "pyo3",
+ "serde_json",
 ]
 
 [[package]]
 name = "coincam-wasm"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "coincam-core",
  "coincam-gpu",
  "js-sys",

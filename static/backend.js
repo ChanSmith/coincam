@@ -225,6 +225,64 @@ function buildFallbackDefaultTools() {
       feed_z: 100.0,
       material_presets: {},
     },
+    {
+      id: "diamond_drag_rigid",
+      tool_number: 5,
+      name: "Diamond Drag (Rigid / Non-Spring)",
+      category: "engraving",
+      tool_type: "diamond_drag",
+      spring_loaded: false,
+      diameter: 3.175,
+      tip_diameter: 0.05,
+      included_angle_deg: 120.0,
+      flute_length: 10.0,
+      shank_diameter: 3.175,
+      flutes: 1,
+      default_rpm: 0,
+      rpm: 0,
+      default_feed_xy: 350.0,
+      feed_xy: 350.0,
+      default_feed_z: 100.0,
+      feed_z: 100.0,
+      default_stepdown: 0.03,
+      default_stepover: 0.08,
+      material_presets: {
+        aluminum: { rpm: 0, feed_xy: 420.0, feed_z: 120.0, stepdown: 0.03, stepover: 0.08 },
+        brass: { rpm: 0, feed_xy: 350.0, feed_z: 100.0, stepdown: 0.03, stepover: 0.08 },
+        copper: { rpm: 0, feed_xy: 320.0, feed_z: 90.0, stepdown: 0.03, stepover: 0.08 },
+        silver: { rpm: 0, feed_xy: 340.0, feed_z: 100.0, stepdown: 0.03, stepover: 0.08 },
+        gold: { rpm: 0, feed_xy: 340.0, feed_z: 100.0, stepdown: 0.03, stepover: 0.08 },
+      },
+    },
+    {
+      id: "diamond_drag_spring",
+      tool_number: 6,
+      name: "Diamond Drag (Spring-Loaded)",
+      category: "engraving",
+      tool_type: "diamond_drag",
+      spring_loaded: true,
+      diameter: 3.175,
+      tip_diameter: 0.05,
+      included_angle_deg: 120.0,
+      flute_length: 10.0,
+      shank_diameter: 3.175,
+      flutes: 1,
+      default_rpm: 0,
+      rpm: 0,
+      default_feed_xy: 400.0,
+      feed_xy: 400.0,
+      default_feed_z: 120.0,
+      feed_z: 120.0,
+      default_stepdown: 0.5,
+      default_stepover: 0.08,
+      material_presets: {
+        aluminum: { rpm: 0, feed_xy: 450.0, feed_z: 140.0, stepdown: 0.5, stepover: 0.08 },
+        brass: { rpm: 0, feed_xy: 400.0, feed_z: 120.0, stepdown: 0.5, stepover: 0.08 },
+        copper: { rpm: 0, feed_xy: 360.0, feed_z: 100.0, stepdown: 0.5, stepover: 0.08 },
+        silver: { rpm: 0, feed_xy: 380.0, feed_z: 110.0, stepdown: 0.5, stepover: 0.08 },
+        gold: { rpm: 0, feed_xy: 380.0, feed_z: 110.0, stepdown: 0.5, stepover: 0.08 },
+      },
+    },
   ];
 }
 
@@ -234,6 +292,20 @@ function buildFallbackDefaultSideSetup() {
     source_filename: null,
     shared_two_sided: false,
     mesh_info: null,
+    surface_mode: "relief",
+    aniso_mapping_mode: "brightness",
+    aniso_light_azimuth_deg: 90.0,
+    aniso_angle_min_deg: 0.0,
+    aniso_angle_max_deg: 180.0,
+    aniso_contour_perpendicular: false,
+    aniso_relight_enabled: true,
+    aniso_relight_azimuth_deg: 45.0,
+    aniso_relight_elevation_deg: 45.0,
+    aniso_relight_ambient: 0.15,
+    aniso_relight_diffuse: 0.7,
+    aniso_relight_specular: 0.35,
+    aniso_relight_shininess: 24.0,
+    aniso_relight_contrast: 1.0,
     face_depth: 0.0,
     top_offset: 0.1,
     relief_depth: 0.8,
@@ -835,6 +907,38 @@ export class HttpCamBackend {
     return postJson(this._url("/api/parametric/preview"), req || {}, "Parametric curve preview failed");
   }
 
+  // ---- Anisotropic Appearance Fabrication ----
+  async getAnisotropicField(side, opId = null) {
+    const sideKey = side === "reverse" ? "reverse" : "obverse";
+    const qs = opId ? `?op_id=${encodeURIComponent(String(opId))}` : "";
+    const url = this._baseUrl
+      ? `${this._baseUrl}/api/preview/anisotropic-field/${encodeURIComponent(sideKey)}${qs}`
+      : `./api/preview/anisotropic-field/${encodeURIComponent(sideKey)}${qs}`;
+    const res = await fetch(url);
+    if (!res.ok) {
+      throw new Error(await extractHttpErrorDetail(res, "Anisotropic field preview failed"));
+    }
+    return res.json();
+  }
+
+  async uploadAnisoImage(side, opId, file) {
+    const sideKey = side === "reverse" ? "reverse" : "obverse";
+    const fd = new FormData();
+    fd.append("file", file);
+    const url = this._baseUrl
+      ? `${this._baseUrl}/api/upload/aniso-image/${encodeURIComponent(sideKey)}/${encodeURIComponent(String(opId))}`
+      : `./api/upload/aniso-image/${encodeURIComponent(sideKey)}/${encodeURIComponent(String(opId))}`;
+    const res = await fetch(url, {
+      method: "POST",
+      body: fd,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || "Anisotropic image upload failed");
+    }
+    return data;
+  }
+
   async funcRenderRaster(req) {
     if (!this._rasterWorker) this._rasterWorker = new CamWorkerRpc();
     const out = await this._rasterWorker.call("func-render-raster", req);
@@ -1125,6 +1229,74 @@ export class HttpCamBackend {
     if (!res.ok) {
       const detail =
         (data && (data.detail || data.error)) || `Send to Z1 failed (HTTP ${res.status})`;
+      throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    }
+    return data;
+  }
+
+  async sendZ1JobAsync(payload) {
+    const res = await fetch(this._url("/api/z1/send-job-async"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (_) {
+      data = null;
+    }
+    if (!res.ok) {
+      const detail =
+        (data && (data.detail || data.error)) || `Async send to Z1 failed (HTTP ${res.status})`;
+      throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    }
+    return data;
+  }
+
+  async getZ1JobStatus(jobId, monitorUrl = null) {
+    const cleanUrl = monitorUrl ? String(monitorUrl).trim() : "";
+    const qs = cleanUrl ? `?url=${encodeURIComponent(cleanUrl)}` : "";
+    const res = await fetch(
+      this._url(`/api/z1/job-status/${encodeURIComponent(String(jobId))}${qs}`),
+      {
+        method: "GET",
+        headers: { Accept: "application/json" },
+      }
+    );
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (_) {
+      data = null;
+    }
+    if (!res.ok) {
+      const detail =
+        (data && (data.detail || data.error)) || `Poll Z1 job status failed (HTTP ${res.status})`;
+      throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    }
+    return data;
+  }
+
+  async cancelZ1Job(jobId, monitorUrl = null) {
+    const cleanUrl = monitorUrl ? String(monitorUrl).trim() : "";
+    const qs = cleanUrl ? `?url=${encodeURIComponent(cleanUrl)}` : "";
+    const res = await fetch(
+      this._url(`/api/z1/job-cancel/${encodeURIComponent(String(jobId))}${qs}`),
+      {
+        method: "POST",
+        headers: { Accept: "application/json" },
+      }
+    );
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (_) {
+      data = null;
+    }
+    if (!res.ok) {
+      const detail =
+        (data && (data.detail || data.error)) || `Cancel Z1 upload failed (HTTP ${res.status})`;
       throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
     }
     return data;
@@ -1456,6 +1628,27 @@ export class WasmCamBackend {
               height: rec.height,
               filename: rec.filename || `${side}_${layer.id}_overlay.png`,
               data,
+            });
+          }
+        }
+        const sideOps = Array.isArray(project?.[side === "reverse" ? "operations_reverse" : "operations_obverse"])
+          ? project[side === "reverse" ? "operations_reverse" : "operations_obverse"]
+          : [];
+        for (const op of sideOps) {
+          if (!op || !op.id || !op.aniso_image_filename) continue;
+          const idbKey = this._anisoImageIdbKey(side, op.id);
+          const metaRec = await this._idbGet(IDB_STORE_ASSETS, `${idbKey}:meta`).catch(() => null);
+          const rawBytes = await this._readRawAssetKey(idbKey).catch(() => null);
+          if (metaRec && metaRec.data && metaRec.width > 0 && metaRec.height > 0) {
+            const data = metaRec.data instanceof Float32Array ? metaRec.data : new Float32Array(metaRec.data);
+            await this._callWorker("set-aniso-image", {
+              side,
+              op_id: op.id,
+              width: metaRec.width,
+              height: metaRec.height,
+              filename: metaRec.filename || op.aniso_image_filename,
+              data,
+              bytes: rawBytes,
             });
           }
         }
@@ -2832,6 +3025,65 @@ export class WasmCamBackend {
   async parametricPreview(req) {
     if (req?.project) this._cachedProject = req.project;
     return this._callWorker("parametric-preview", req);
+  }
+
+  // ---- Anisotropic Appearance Fabrication (WASM in worker + OPFS/IDB) ----
+  _anisoImageIdbKey(sideKey, opId) {
+    return `aniso_image_${sideKey}:${String(opId || "default")}`;
+  }
+
+  async getAnisotropicField(side, opId = null, project = null) {
+    const sideKey = side === "reverse" ? "reverse" : "obverse";
+    if (project) this._cachedProject = project;
+    await this._ensureAssetsHydrated();
+    return this._callWorker("compute-anisotropic-field", {
+      project: this._cachedProject,
+      side: sideKey,
+      op_id: opId || null,
+    });
+  }
+
+  async uploadAnisoImage(side, opId, file) {
+    const sideKey = side === "reverse" ? "reverse" : "obverse";
+    const filename = file?.name || `${sideKey}_${opId || "aniso"}.png`;
+    let rawBytes = null;
+    try {
+      if (file && typeof file.arrayBuffer === "function") {
+        rawBytes = new Uint8Array(await file.arrayBuffer());
+      }
+    } catch (_) {
+      rawBytes = null;
+    }
+    const decoded = await this._decodeOverlayImageToGrayscale(file);
+    const idbKey = this._anisoImageIdbKey(sideKey, opId);
+    if (rawBytes && rawBytes.byteLength > 0) {
+      await this._writeRawAssetKey(idbKey, rawBytes).catch(() => {});
+    }
+    await this._idbPut(IDB_STORE_ASSETS, `${idbKey}:meta`, {
+      filename,
+      width: decoded.width,
+      height: decoded.height,
+      data: decoded.data,
+      thumbnail_data_url: decoded.thumbnail_data_url,
+    });
+    await this._callWorker("set-aniso-image", {
+      side: sideKey,
+      op_id: String(opId || ""),
+      width: decoded.width,
+      height: decoded.height,
+      filename,
+      data: decoded.data,
+      bytes: rawBytes,
+    });
+    return {
+      ok: true,
+      side: sideKey,
+      op_id: String(opId || ""),
+      filename,
+      width: decoded.width,
+      height: decoded.height,
+      thumbnail_data_url: decoded.thumbnail_data_url,
+    };
   }
 
   // ---- Auto-Leveling ----

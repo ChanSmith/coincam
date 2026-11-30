@@ -355,9 +355,13 @@ fn emit_operation_block(
     };
 
     lines.push(format!("G0 X{entry_x:.4} Y{entry_y:.4}"));
-    lines.push(format!("S{} M3", op.rpm));
-    if post.spindle_warmup_sec > 0.05 {
-        lines.push(format!("G4 P{:.1}", post.spindle_warmup_sec));
+    if tool.tool_type == ToolType::DiamondDrag || op.rpm == 0 {
+        lines.push("M5 ; Spindle OFF (Diamond Drag Bit)".to_string());
+    } else {
+        lines.push(format!("S{} M3", op.rpm));
+        if post.spindle_warmup_sec > 0.05 {
+            lines.push(format!("G4 P{:.1}", post.spindle_warmup_sec));
+        }
     }
 
     let mut last_z = if is_initial_entry {
@@ -874,4 +878,71 @@ pub fn export_side_gcode(
     }
 
     out_files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{default_coin_project, ChainRole, OperationStats, StrategyType};
+
+    #[test]
+    fn test_diamond_drag_emits_m5_spindle_off() {
+        let mut proj = default_coin_project();
+        proj.tools.push(ToolDefinition {
+            id: "t19_diamond_drag".to_string(),
+            name: "120° Diamond Drag Bit".to_string(),
+            tool_number: 19,
+            tool_type: ToolType::DiamondDrag,
+            category: Some(ToolCategory::Engraving),
+            diameter: 3.175,
+            tip_diameter: 0.05,
+            included_angle_deg: 120.0,
+            flute_length: 8.0,
+            flutes: 1,
+            default_rpm: 0,
+            default_feed_xy: 600.0,
+            default_feed_z: 150.0,
+            default_stepdown: 0.03,
+            default_stepover: 0.08,
+            spring_loaded: true,
+            material_presets: HashMap::new(),
+        });
+        let op = OperationParams {
+            id: "op_aniso".to_string(),
+            name: "Anisotropic Scratch".to_string(),
+            enabled: true,
+            tool_id: "t19_diamond_drag".to_string(),
+            strategy: StrategyType::AnisotropicEngrave,
+            rpm: 0,
+            feed_xy: 600.0,
+            feed_z: 150.0,
+            ..OperationParams::default()
+        };
+        proj.operations_obverse = vec![op];
+        let res = OperationResult {
+            op_id: "op_aniso".to_string(),
+            moves: vec![
+                ToolpathMove::new(MoveKind::Rapid, 0.0, 0.0, 5.0, ChainRole::Finish),
+                ToolpathMove::new(MoveKind::Plunge, 0.0, 0.0, -0.03, ChainRole::Finish),
+                ToolpathMove::new(MoveKind::Cut, 5.0, 0.0, -0.03, ChainRole::Finish),
+                ToolpathMove::new(MoveKind::Rapid, 5.0, 0.0, 5.0, ChainRole::Finish),
+            ],
+            stats: OperationStats::default(),
+            stock_after: Vec::new(),
+            rest_thickness: Vec::new(),
+            grid_nx: 0,
+            grid_ny: 0,
+        };
+        let files = export_side_gcode(&proj, "obverse", &[res], None, None, false, 0.0);
+        assert_eq!(files.len(), 1);
+        let content = &files[0].content;
+        assert!(
+            content.contains("M5 ; Spindle OFF (Diamond Drag Bit)"),
+            "expected M5 spindle off comment in G-code:\n{content}"
+        );
+        assert!(
+            !content.contains(" M3"),
+            "diamond drag G-code must not turn spindle on with M3:\n{content}"
+        );
+    }
 }

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import math
 from dataclasses import dataclass, replace
@@ -4391,6 +4392,8 @@ def plan_operation(
     later_ops: Optional[List[Tuple[OperationParams, ToolDefinition]]] = None,
     reachability_cache: Optional[Dict[Tuple, Any]] = None,
     mesh_tris_coin: Optional[np.ndarray] = None,
+    norm_relief: Optional[np.ndarray] = None,
+    aniso_image_norm: Optional[np.ndarray] = None,
 ) -> OperationResult:
     """
     Generate gouge-free, stock-aware toolpaths for a single operation and simulate
@@ -4402,6 +4405,20 @@ def plan_operation(
         if (side_setup is not None and abs(face_depth) <= 1e-9 and side_setup.face_depth > 0.0)
         else float(face_depth)
     )
+
+    if op.strategy == StrategyType.ANISOTROPIC_ENGRAVE:
+        return _generate_anisotropic_engrave(
+            op=op,
+            tool=tool,
+            target_z=target_z,
+            current_stock_z=current_stock_z,
+            grid=grid,
+            blank=blank,
+            face_depth=eff_face_depth,
+            side_setup=side_setup,
+            norm_relief=norm_relief,
+            aniso_image_norm=aniso_image_norm,
+        )
 
     if op.strategy == StrategyType.PARAMETRIC_CURVE:
         from .parametric import generate_parametric_curve_toolpath
@@ -6138,4 +6155,686 @@ def plan_operation(
         move_kind=move_kind,
         move_role=move_role,
         opt_plan=opt_plan,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Anisotropic Appearance Fabrication (StrategyType.ANISOTROPIC_ENGRAVE)
+# ---------------------------------------------------------------------------
+
+def _get_coincam_rs():
+    try:
+        import _coincam_rs  # type: ignore
+        return _coincam_rs
+    except Exception:
+        return None
+
+
+def _relight_scalar_field_py(
+    scalar: np.ndarray,
+    dx_mm: float,
+    relief_depth_mm: float,
+    side_setup: SideReliefSetup,
+) -> np.ndarray:
+    """Blinn-Phong relighting of a [0, 1] scalar/height field for 3D-to-anisotropic shading."""
+    z_mm = np.asarray(scalar, dtype=np.float32) * np.float32(max(float(relief_depth_mm), 0.05))
+    dz_dy, dz_dx = np.gradient(z_mm, float(max(dx_mm, 1e-5)))
+
+    nx = -dz_dx
+    ny = -dz_dy
+    nz = np.ones_like(z_mm, dtype=np.float32)
+    inv_len = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz + np.float32(1e-12))
+    nx *= inv_len
+    ny *= inv_len
+    nz *= inv_len
+
+    az = math.radians(float(side_setup.aniso_relight_azimuth_deg))
+    el = math.radians(float(side_setup.aniso_relight_elevation_deg))
+    lx = math.cos(el) * math.cos(az)
+    ly = math.cos(el) * math.sin(az)
+    lz = math.sin(el)
+
+    # View V = (0, 0, 1), Half-vector H = normalize(L + V)
+    hx, hy, hz = lx, ly, lz + 1.0
+    h_len = math.sqrt(hx * hx + hy * hy + hz * hz) + 1e-12
+    hx /= h_len
+    hy /= h_len
+    hz /= h_len
+
+    ndotl = np.clip(nx * np.float32(lx) + ny * np.float32(ly) + nz * np.float32(lz), 0.0, 1.0)
+    ndoth = np.clip(nx * np.float32(hx) + ny * np.float32(hy) + nz * np.float32(hz), 0.0, 1.0)
+
+    amb = np.float32(side_setup.aniso_relight_ambient)
+    diff = np.float32(side_setup.aniso_relight_diffuse)
+    spec = np.float32(side_setup.aniso_relight_specular)
+    shin = float(side_setup.aniso_relight_shininess)
+    contrast = np.float32(side_setup.aniso_relight_contrast)
+
+    lum = amb + diff * ndotl + spec * np.power(ndoth, shin, dtype=np.float32)
+    lum = (lum - np.float32(0.5)) * contrast + np.float32(0.5)
+    return np.clip(lum, 0.0, 1.0).astype(np.float32)
+
+
+def _preset_orientation_field_py(
+    grid: CoinGrid,
+    preset: str,
+    freq: float,
+) -> np.ndarray:
+    """Compute procedural anisotropic orientation field theta in [0, pi) on grid."""
+    xx = grid.xx.astype(np.float32)
+    yy = grid.yy.astype(np.float32)
+    rr = grid.radius_map.astype(np.float32)
+    r_cut = float(max(grid.cut_radius, 1.0))
+    phi = np.arctan2(yy, xx)
+    pi_f = np.float32(math.pi)
+    f = float(max(freq, 0.5))
+
+    if preset == "concentric":
+        theta = phi + np.float32(0.5 * math.pi)
+    elif preset == "swirl":
+        theta = phi + np.float32(f) * (rr / np.float32(r_cut))
+    elif preset == "wave":
+        theta = np.float32(0.5 * math.pi) * np.sin(np.float32(f * math.pi / r_cut) * xx)
+    elif preset == "checker":
+        cell = max(2.0 * r_cut / f, 0.25)
+        ix = np.floor((xx + np.float32(r_cut)) / np.float32(cell)).astype(np.int32)
+        iy = np.floor((yy + np.float32(r_cut)) / np.float32(cell)).astype(np.int32)
+        theta = np.where(((ix + iy) & 1) == 0, np.float32(0.0), np.float32(0.5 * math.pi))
+    elif preset == "guilloche":
+        rn = rr / np.float32(r_cut)
+        theta = (
+            phi
+            + np.float32(0.5 * math.pi)
+            + np.float32(0.6) * np.sin(np.float32(f) * phi) * np.cos(np.float32(0.5 * math.pi * f) * rn)
+        )
+    else:
+        # "sunburst" default: radial grooves with subtle frequency modulation
+        theta = phi + np.float32(0.15) * np.sin(np.float32(f) * phi)
+
+    return np.mod(theta, pi_f).astype(np.float32)
+
+
+def _compute_orientation_field_py(
+    scalar: np.ndarray,
+    dx_mm: float,
+    mapping_mode: str,
+    light_az_deg: float,
+    angle_min_deg: float,
+    angle_max_deg: float,
+    contour_perp: bool,
+) -> np.ndarray:
+    """Map [0, 1] scalar field to groove orientation angle theta in [0, pi)."""
+    v = np.clip(np.asarray(scalar, dtype=np.float32), 0.0, 1.0)
+    pi_f = np.float32(math.pi)
+
+    if mapping_mode == "direct_angle":
+        a0 = math.radians(float(angle_min_deg))
+        a1 = math.radians(float(angle_max_deg))
+        theta = np.float32(a0) + v * np.float32(a1 - a0)
+        return np.mod(theta, pi_f).astype(np.float32)
+
+    if mapping_mode == "contour_flow":
+        gy, gx = np.gradient(v, float(max(dx_mm, 1e-5)))
+        if contour_perp:
+            theta = np.arctan2(gy, gx)
+        else:
+            theta = np.arctan2(gx, -gy)
+        return np.mod(theta, pi_f).astype(np.float32)
+
+    # Default "brightness" (Inria-style Kajiya-Kay shading match):
+    # v=1 -> groove tangent perpendicular to light azimuth (brightest)
+    # v=0 -> groove tangent parallel to light azimuth (darkest)
+    az_rad = np.float32(math.radians(float(light_az_deg)))
+    theta = az_rad + np.float32(0.5 * math.pi) - np.arccos(np.sqrt(v))
+    return np.mod(theta, pi_f).astype(np.float32)
+
+
+def compute_anisotropic_region_mask(
+    norm_relief: np.ndarray,
+    grid: CoinGrid,
+    side_setup: SideReliefSetup,
+    op: Optional[OperationParams] = None,
+) -> np.ndarray:
+    """
+    Build uint8 (0/1) mask for anisotropic engraving & preview:
+    respects raised coin rim, hybrid region mask (`all`, `field_only`, `model_only`),
+    `aniso_clearance_mm` erosion away from relief/rim boundaries, and optional op area mask.
+    """
+    mask = grid.cut_mask.copy()
+    if side_setup.add_coin_rim and float(side_setup.rim_width) > 0.0:
+        r_inner = max(0.0, float(grid.cut_radius) - float(side_setup.rim_width))
+        mask &= grid.radius_map < r_inner
+
+    is_flat_aniso = getattr(side_setup, "surface_mode", "relief") == "anisotropic"
+    region_mode = "all" if is_flat_aniso else (op.aniso_region_mask if op is not None else "all")
+    thresh = float(op.aniso_field_threshold) if op is not None else 0.08
+    clearance_mm = float(op.aniso_clearance_mm) if op is not None else 0.25
+
+    rs = _get_coincam_rs()
+    used_rust_mask = False
+    if rs is not None and hasattr(rs, "build_anisotropic_region_mask_rs"):
+        try:
+            mask_rs = rs.build_anisotropic_region_mask_rs(
+                np.ascontiguousarray(mask.astype(np.uint8)),
+                np.ascontiguousarray(norm_relief, dtype=np.float32),
+                float(grid.dx),
+                str(region_mode),
+                float(thresh),
+                float(clearance_mm),
+            )
+            mask = np.asarray(mask_rs, dtype=np.uint8) > 0
+            used_rust_mask = True
+        except Exception as exc:
+            _logger.debug("build_anisotropic_region_mask_rs fallback: %s", exc)
+
+    if not used_rust_mask:
+        if region_mode == "field_only":
+            raw_region = mask & (norm_relief <= thresh)
+            if clearance_mm > 1e-5 and np.any(raw_region):
+                dist_mm = distance_transform_edt(raw_region) * float(grid.dx)
+                mask = dist_mm >= clearance_mm
+            else:
+                mask = raw_region
+        elif region_mode == "model_only":
+            raw_region = mask & (norm_relief > thresh)
+            if clearance_mm > 1e-5 and np.any(raw_region):
+                dist_mm = distance_transform_edt(raw_region) * float(grid.dx)
+                mask = dist_mm >= clearance_mm
+            else:
+                mask = raw_region
+        else:
+            if clearance_mm > 1e-5 and side_setup.add_coin_rim and float(side_setup.rim_width) > 0.0:
+                r_inner = max(0.0, float(grid.cut_radius) - float(side_setup.rim_width) - clearance_mm)
+                mask &= grid.radius_map <= r_inner
+
+    if op is not None and getattr(op, "area_mask_enabled", False):
+        mode = getattr(op, "area_mask_mode", "polar")
+        if mode == "cartesian":
+            xx = grid.xx
+            yy = grid.yy
+            if op.area_mask_x_min is not None:
+                mask &= xx >= float(op.area_mask_x_min)
+            if op.area_mask_x_max is not None:
+                mask &= xx <= float(op.area_mask_x_max)
+            if op.area_mask_y_min is not None:
+                mask &= yy >= float(op.area_mask_y_min)
+            if op.area_mask_y_max is not None:
+                mask &= yy <= float(op.area_mask_y_max)
+        else:
+            rr = grid.radius_map
+            if op.area_mask_r_min is not None:
+                mask &= rr >= float(op.area_mask_r_min)
+            if op.area_mask_r_max is not None:
+                mask &= rr <= float(op.area_mask_r_max)
+            if op.area_mask_angle_min_deg is not None or op.area_mask_angle_max_deg is not None:
+                a_min = float(op.area_mask_angle_min_deg or 0.0) % 360.0
+                a_max = float(op.area_mask_angle_max_deg if op.area_mask_angle_max_deg is not None else 360.0) % 360.0
+                ang = np.degrees(np.arctan2(grid.yy, grid.xx)) % 360.0
+                if a_min <= a_max:
+                    mask &= (ang >= a_min) & (ang <= a_max)
+                else:
+                    mask &= (ang >= a_min) | (ang <= a_max)
+
+    return mask.astype(np.uint8)
+
+
+def compute_anisotropic_field(
+    norm_relief: np.ndarray,
+    grid: CoinGrid,
+    side_setup: SideReliefSetup,
+    op: Optional[OperationParams] = None,
+    aniso_image_norm: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Compute `(theta_f32, mask_u8, luminance_f32)` on `grid`:
+    - `theta_f32`: groove orientation angle in `[0, pi)` radians (float32, shape HxW)
+    - `mask_u8`: active engraving mask (`0` or `1`, uint8, shape HxW)
+    - `luminance_f32`: effective [0, 1] scalar/luminance field driving orientation (float32, shape HxW)
+    Uses `_coincam_rs.compute_anisotropic_field_rs` when available, with an exact NumPy fallback.
+    """
+    mask_u8 = compute_anisotropic_region_mask(norm_relief, grid, side_setup, op=op)
+    source = op.aniso_source if op is not None else "side_input"
+    mapping_mode = (
+        op.aniso_mapping_mode
+        if (op is not None and op.aniso_mapping_mode)
+        else side_setup.aniso_mapping_mode
+    )
+    light_az_deg = (
+        float(op.aniso_light_azimuth_deg)
+        if (op is not None and op.aniso_light_azimuth_deg is not None)
+        else float(side_setup.aniso_light_azimuth_deg)
+    )
+    preset = op.aniso_preset if op is not None else "sunburst"
+    preset_freq = float(op.aniso_preset_freq) if op is not None else 6.0
+
+    if source == "image" and aniso_image_norm is not None:
+        raw_scalar = np.ascontiguousarray(aniso_image_norm, dtype=np.float32)
+        apply_relight = False
+    else:
+        raw_scalar = np.ascontiguousarray(norm_relief, dtype=np.float32)
+        apply_relight = (source == "side_input") and bool(side_setup.aniso_relight_enabled)
+
+    rs = _get_coincam_rs()
+    if rs is not None and hasattr(rs, "compute_anisotropic_field_rs"):
+        try:
+            cfg_json = json.dumps(
+                {
+                    "source": str(source),
+                    "preset": str(preset),
+                    "preset_freq": float(preset_freq),
+                    "mapping_mode": str(mapping_mode),
+                    "light_azimuth_deg": float(light_az_deg),
+                    "angle_min_deg": float(side_setup.aniso_angle_min_deg),
+                    "angle_max_deg": float(side_setup.aniso_angle_max_deg),
+                    "contour_perpendicular": bool(side_setup.aniso_contour_perpendicular),
+                    "relight_enabled": bool(apply_relight),
+                    "relight_azimuth_deg": float(side_setup.aniso_relight_azimuth_deg),
+                    "relight_elevation_deg": float(side_setup.aniso_relight_elevation_deg),
+                    "relight_ambient": float(side_setup.aniso_relight_ambient),
+                    "relight_diffuse": float(side_setup.aniso_relight_diffuse),
+                    "relight_specular": float(side_setup.aniso_relight_specular),
+                    "relight_shininess": float(side_setup.aniso_relight_shininess),
+                    "relight_contrast": float(side_setup.aniso_relight_contrast),
+                    "radius_mm": float(grid.cut_radius),
+                }
+            )
+            theta_rs, lum_rs = rs.compute_anisotropic_field_rs(
+                raw_scalar,
+                np.ascontiguousarray(mask_u8, dtype=np.uint8),
+                float(grid.dx),
+                float(side_setup.relief_depth),
+                cfg_json,
+            )
+            return (
+                np.asarray(theta_rs, dtype=np.float32),
+                mask_u8,
+                np.asarray(lum_rs, dtype=np.float32),
+            )
+        except Exception as exc:
+            _logger.debug("compute_anisotropic_field_rs fallback: %s", exc)
+
+    # Pure-NumPy fallback
+    if source == "preset":
+        theta = _preset_orientation_field_py(grid, preset, preset_freq)
+        az_rad = np.float32(math.radians(light_az_deg))
+        lum = np.clip(np.sin(theta - az_rad) ** 2, 0.0, 1.0).astype(np.float32)
+        return theta, mask_u8, lum
+
+    lum = (
+        _relight_scalar_field_py(raw_scalar, float(grid.dx), float(side_setup.relief_depth), side_setup)
+        if apply_relight
+        else np.clip(raw_scalar, 0.0, 1.0).astype(np.float32)
+    )
+    theta = _compute_orientation_field_py(
+        lum,
+        float(grid.dx),
+        mapping_mode,
+        light_az_deg,
+        float(side_setup.aniso_angle_min_deg),
+        float(side_setup.aniso_angle_max_deg),
+        bool(side_setup.aniso_contour_perpendicular),
+    )
+    return theta, mask_u8, lum
+
+
+def _generate_anisotropic_paths_py(
+    theta: np.ndarray,
+    mask_u8: np.ndarray,
+    grid: CoinGrid,
+    stepover_mm: float,
+) -> List[np.ndarray]:
+    """
+    Pure-Python evenly-spaced bidirectional streamline fallback when
+    `_coincam_rs.generate_anisotropic_paths_rs` is not yet built.
+    """
+    ny, nx = theta.shape
+    x0 = float(grid.xs[0])
+    y0 = float(grid.ys[0])
+    dx = float(grid.dx)
+    step = max(float(stepover_mm), 0.04)
+    ds = max(0.5 * step, dx)
+    occ_cell = max(step * 0.78, 0.03)
+
+    x_min, x_max = float(grid.xs[0]), float(grid.xs[-1])
+    y_min, y_max = float(grid.ys[0]), float(grid.ys[-1])
+    occ_w = max(2, int(math.ceil((x_max - x_min) / occ_cell)) + 1)
+    occ_h = max(2, int(math.ceil((y_max - y_min) / occ_cell)) + 1)
+    occ = np.zeros((occ_h, occ_w), dtype=np.uint8)
+
+    def in_mask(x: float, y: float) -> bool:
+        j = int(round((x - x0) / dx))
+        i = int(round((y - y0) / dx))
+        if i < 0 or i >= ny or j < 0 or j >= nx:
+            return False
+        return bool(mask_u8[i, j] > 0)
+
+    def sample_theta(x: float, y: float) -> float:
+        j = min(max(int(round((x - x0) / dx)), 0), nx - 1)
+        i = min(max(int(round((y - y0) / dx)), 0), ny - 1)
+        return float(theta[i, j])
+
+    def is_occupied(x: float, y: float) -> bool:
+        oj = int((x - x_min) / occ_cell)
+        oi = int((y - y_min) / occ_cell)
+        if oi < 0 or oi >= occ_h or oj < 0 or oj >= occ_w:
+            return True
+        return bool(occ[oi, oj] != 0)
+
+    def mark_occ(pts: List[Tuple[float, float]]) -> None:
+        for px, py in pts:
+            oj = int((px - x_min) / occ_cell)
+            oi = int((py - y_min) / occ_cell)
+            if 0 <= oi < occ_h and 0 <= oj < occ_w:
+                occ[oi, oj] = 1
+
+    polylines: List[np.ndarray] = []
+    max_steps = max(32, int(round((2.0 * grid.blank_radius) / ds)) + 16)
+
+    # Seed on a regular grid spaced by `step`
+    seed_xs = np.arange(x_min + 0.5 * step, x_max, step, dtype=np.float64)
+    seed_ys = np.arange(y_min + 0.5 * step, y_max, step, dtype=np.float64)
+
+    for sy in seed_ys:
+        for sx in seed_xs:
+            if not in_mask(sx, sy) or is_occupied(sx, sy):
+                continue
+
+            th0 = sample_theta(sx, sy)
+            dx0, dy0 = math.cos(th0), math.sin(th0)
+
+            def trace(sign: float) -> List[Tuple[float, float]]:
+                pts_dir: List[Tuple[float, float]] = []
+                cx, cy = sx, sy
+                vx, vy = sign * dx0, sign * dy0
+                for _ in range(max_steps):
+                    nx_p = cx + vx * ds
+                    ny_p = cy + vy * ds
+                    if not in_mask(nx_p, ny_p) or is_occupied(nx_p, ny_p):
+                        break
+                    th = sample_theta(nx_p, ny_p)
+                    tx, ty = math.cos(th), math.sin(th)
+                    if tx * vx + ty * vy < 0.0:
+                        tx, ty = -tx, -ty
+                    pts_dir.append((nx_p, ny_p))
+                    cx, cy = nx_p, ny_p
+                    vx, vy = tx, ty
+                return pts_dir
+
+            fwd = trace(1.0)
+            bwd = trace(-1.0)
+            bwd.reverse()
+            full = bwd + [(sx, sy)] + fwd
+            if len(full) >= 2:
+                mark_occ(full)
+                polylines.append(np.asarray(full, dtype=np.float32))
+
+    return polylines
+
+
+def _generate_anisotropic_engrave(
+    op: OperationParams,
+    tool: ToolDefinition,
+    target_z: np.ndarray,
+    current_stock_z: np.ndarray,
+    grid: CoinGrid,
+    blank: BlankSetup,
+    face_depth: float = 0.0,
+    side_setup: Optional[SideReliefSetup] = None,
+    norm_relief: Optional[np.ndarray] = None,
+    aniso_image_norm: Optional[np.ndarray] = None,
+) -> OperationResult:
+    """
+    Generate directional micro-groove toolpaths for `StrategyType.ANISOTROPIC_ENGRAVE`.
+    Supports both flat anisotropic coins (`surface_mode == "anisotropic"`) and
+    hybrid 3D relief + anisotropic coins (`surface_mode == "relief"`).
+    """
+    setup = side_setup if side_setup is not None else SideReliefSetup()
+
+    if norm_relief is None:
+        # Derive a fallback [0, 1] scalar from target_z if caller did not pass raw norm_relief
+        z_in = target_z[grid.cut_mask]
+        if z_in.size > 0:
+            z_lo, z_hi = float(z_in.min()), float(z_in.max())
+            span = max(z_hi - z_lo, 1e-5)
+            norm_arr = np.clip((target_z - np.float32(z_lo)) / np.float32(span), 0.0, 1.0).astype(np.float32)
+        else:
+            norm_arr = np.zeros(grid.shape, dtype=np.float32)
+    else:
+        norm_arr = np.asarray(norm_relief, dtype=np.float32)
+
+    theta, mask_u8, lum = compute_anisotropic_field(
+        norm_arr,
+        grid,
+        setup,
+        op=op,
+        aniso_image_norm=aniso_image_norm,
+    )
+
+    polylines: List[np.ndarray] = []
+    rs = _get_coincam_rs()
+    used_rust_paths = False
+    if rs is not None and hasattr(rs, "generate_anisotropic_paths_rs"):
+        try:
+            raw_paths = rs.generate_anisotropic_paths_rs(
+                np.ascontiguousarray(theta, dtype=np.float32),
+                np.ascontiguousarray(lum, dtype=np.float32),
+                np.ascontiguousarray(mask_u8, dtype=np.uint8),
+                float(grid.dx),
+                str(op.aniso_algorithm),
+                float(op.stepover),
+                float(op.aniso_stitch_tol_mm),
+            )
+            for p in raw_paths:
+                arr = np.asarray(p, dtype=np.float32)
+                if arr.ndim == 2 and arr.shape[0] >= 2 and arr.shape[1] >= 2:
+                    polylines.append(arr[:, :2])
+            used_rust_paths = True
+        except Exception as exc:
+            _logger.debug("generate_anisotropic_paths_rs fallback: %s", exc)
+
+    if not used_rust_paths:
+        polylines = _generate_anisotropic_paths_py(theta, mask_u8, grid, float(op.stepover))
+
+    # Nearest-neighbor ordering of polylines (with optional endpoint reversal) to minimize rapids
+    if len(polylines) > 1:
+        ordered: List[np.ndarray] = []
+        remaining = list(range(len(polylines)))
+        cur_x, cur_y = 0.0, 0.0
+        starts = np.array([p[0] for p in polylines], dtype=np.float64)
+        ends = np.array([p[-1] for p in polylines], dtype=np.float64)
+        used = np.zeros(len(polylines), dtype=bool)
+        for _ in range(len(polylines)):
+            avail = np.flatnonzero(~used)
+            ds = (starts[avail, 0] - cur_x) ** 2 + (starts[avail, 1] - cur_y) ** 2
+            de = (ends[avail, 0] - cur_x) ** 2 + (ends[avail, 1] - cur_y) ** 2
+            min_s_idx = int(np.argmin(ds))
+            min_e_idx = int(np.argmin(de))
+            if ds[min_s_idx] <= de[min_e_idx]:
+                pick = int(avail[min_s_idx])
+                poly = polylines[pick]
+            else:
+                pick = int(avail[min_e_idx])
+                poly = polylines[pick][::-1].copy()
+            used[pick] = True
+            ordered.append(poly)
+            cur_x = float(poly[-1, 0])
+            cur_y = float(poly[-1, 1])
+        polylines = ordered
+
+    # Drape Z over flat or 3D relief surface and subtract engrave depth + optional depth modulation
+    is_flat_side = getattr(setup, "surface_mode", "relief") == "anisotropic"
+    drape_3d = (not is_flat_side) and bool(op.aniso_drape_on_relief)
+    if is_flat_side:
+        # Flat anisotropic coins have no roughing pass to clear top_offset;
+        # the faced blank surface sits at Z = -face_depth.
+        flat_z = -float(face_depth)
+    elif not drape_3d:
+        mask_b = mask_u8 > 0
+        if np.any(mask_b):
+            flat_z = float(np.median(target_z[mask_b]))
+        else:
+            flat_z = -(float(face_depth) + float(setup.top_offset) + float(setup.relief_depth))
+    else:
+        flat_z = -(float(face_depth) + float(setup.top_offset))
+
+    engrave_depth = float(op.aniso_engrave_depth_mm)
+    depth_mod = float(op.aniso_depth_mod_mm)
+    safe_z = float(blank.safe_z)
+    surface_top_z = float(np.max(target_z[grid.cut_mask])) if np.any(grid.cut_mask) else 0.0
+    skim_z = min(safe_z, max(surface_top_z + float(blank.skim_clearance), float(blank.skim_clearance)))
+
+    xs_list: List[float] = []
+    ys_list: List[float] = []
+    zs_list: List[float] = []
+    kinds_list: List[int] = []
+    roles_list: List[int] = []
+    feeds_list: List[float] = []
+
+    feed_xy = float(op.feed_xy)
+    feed_z = float(op.feed_z)
+
+    def _sample_grid_bilinear(arr2d: np.ndarray, px: np.ndarray, py: np.ndarray) -> np.ndarray:
+        fx = (px - np.float32(grid.xs[0])) / np.float32(grid.dx)
+        fy = (py - np.float32(grid.ys[0])) / np.float32(grid.dx)
+        ny_g, nx_g = arr2d.shape
+        j0 = np.clip(np.floor(fx).astype(np.int32), 0, nx_g - 1)
+        i0 = np.clip(np.floor(fy).astype(np.int32), 0, ny_g - 1)
+        j1 = np.clip(j0 + 1, 0, nx_g - 1)
+        i1 = np.clip(i0 + 1, 0, ny_g - 1)
+        du = np.clip(fx - j0, 0.0, 1.0).astype(np.float32)
+        dv = np.clip(fy - i0, 0.0, 1.0).astype(np.float32)
+        v00 = arr2d[i0, j0]
+        v01 = arr2d[i0, j1]
+        v10 = arr2d[i1, j0]
+        v11 = arr2d[i1, j1]
+        return (1.0 - dv) * ((1.0 - du) * v00 + du * v01) + dv * ((1.0 - du) * v10 + du * v11)
+
+    for p_idx, poly in enumerate(polylines):
+        px = poly[:, 0]
+        py = poly[:, 1]
+        if drape_3d:
+            z_base = _sample_grid_bilinear(target_z, px, py)
+        else:
+            z_base = np.full(px.shape, np.float32(flat_z), dtype=np.float32)
+
+        if depth_mod > 1e-6:
+            s_val = _sample_grid_bilinear(lum, px, py)
+            pz = z_base - np.float32(engrave_depth) - np.float32(depth_mod) * s_val
+        else:
+            pz = z_base - np.float32(engrave_depth)
+
+        x_start, y_start, z_start = float(px[0]), float(py[0]), float(pz[0])
+        if p_idx == 0:
+            xs_list.append(x_start)
+            ys_list.append(y_start)
+            zs_list.append(safe_z)
+            kinds_list.append(MOVE_KIND_RAPID)
+            roles_list.append(CHAIN_ROLE_FINISH)
+            feeds_list.append(0.0)
+        else:
+            xs_list.append(x_start)
+            ys_list.append(y_start)
+            zs_list.append(skim_z)
+            kinds_list.append(MOVE_KIND_RAPID)
+            roles_list.append(CHAIN_ROLE_FINISH)
+            feeds_list.append(0.0)
+
+        # Plunge to groove start
+        xs_list.append(x_start)
+        ys_list.append(y_start)
+        zs_list.append(z_start)
+        kinds_list.append(MOVE_KIND_PLUNGE)
+        roles_list.append(CHAIN_ROLE_FINISH)
+        feeds_list.append(feed_z)
+
+        # Cut along groove polyline
+        for k in range(1, len(px)):
+            xs_list.append(float(px[k]))
+            ys_list.append(float(py[k]))
+            zs_list.append(float(pz[k]))
+            kinds_list.append(MOVE_KIND_CUT)
+            roles_list.append(CHAIN_ROLE_FINISH)
+            feeds_list.append(feed_xy)
+
+        # Safe skim retract after groove
+        xs_list.append(float(px[-1]))
+        ys_list.append(float(py[-1]))
+        zs_list.append(skim_z)
+        kinds_list.append(MOVE_KIND_SKIM)
+        roles_list.append(CHAIN_ROLE_FINISH)
+        feeds_list.append(1000.0)
+
+    if xs_list:
+        xs_list.append(xs_list[-1])
+        ys_list.append(ys_list[-1])
+        zs_list.append(safe_z)
+        kinds_list.append(MOVE_KIND_RAPID)
+        roles_list.append(CHAIN_ROLE_FINISH)
+        feeds_list.append(0.0)
+
+    n_moves = len(xs_list)
+    if n_moves > 0:
+        move_xyz = np.empty((n_moves, 3), dtype=np.float32)
+        move_xyz[:, 0] = np.asarray(xs_list, dtype=np.float32)
+        move_xyz[:, 1] = np.asarray(ys_list, dtype=np.float32)
+        move_xyz[:, 2] = np.asarray(zs_list, dtype=np.float32)
+        move_kind = np.asarray(kinds_list, dtype=np.uint8)
+        move_role = np.asarray(roles_list, dtype=np.uint8)
+        move_feed = np.asarray(feeds_list, dtype=np.float32)
+    else:
+        move_xyz = np.zeros((0, 3), dtype=np.float32)
+        move_kind = np.zeros((0,), dtype=np.uint8)
+        move_role = np.zeros((0,), dtype=np.uint8)
+        move_feed = np.zeros((0,), dtype=np.float32)
+
+    rapid_feed = 2500.0
+    if n_moves >= 2:
+        cut_dist, pre_cut_dist, main_cut_dist, plunge_dist, rapid_dist = _compute_move_stats_numba(
+            move_xyz, move_kind, move_role
+        )
+        est_minutes = (
+            cut_dist / max(feed_xy, 1.0)
+            + plunge_dist / max(feed_z, 1.0)
+            + rapid_dist / rapid_feed
+        )
+    else:
+        cut_dist = pre_cut_dist = main_cut_dist = plunge_dist = rapid_dist = 0.0
+        est_minutes = 0.0
+
+    est_sec = est_minutes * 60.0 * 1.15
+    # Preserve stock without disrupting rest-roughing or downstream chamfer passes
+    stock_work = current_stock_z.copy()
+    rest_thick = np.maximum(0.0, stock_work - target_z).astype(np.float32)
+    rest_thick[~grid.cut_mask] = 0.0
+    cut_cells = int(grid.cut_mask.sum())
+    uncut_cells = int((rest_thick[grid.cut_mask] > 0.02).sum())
+    uncut_pct = 100.0 * uncut_cells / max(cut_cells, 1)
+
+    stats = OperationStats(
+        operation_id=op.id,
+        operation_name=op.name,
+        tool_name=tool.name,
+        strategy=op.strategy.value,
+        cut_distance_mm=round(cut_dist, 1),
+        rapid_distance_mm=round(rapid_dist, 1),
+        plunge_distance_mm=round(plunge_dist, 1),
+        estimated_time_sec=round(est_sec, 1),
+        pre_relief_passes=0,
+        pre_relief_cut_mm=round(pre_cut_dist, 1),
+        main_cut_mm=round(main_cut_dist, 1),
+        air_cut_saved_pct=0.0,
+        volume_removed_mm3=0.0,
+        remaining_uncut_area_pct=round(uncut_pct, 1),
+    )
+    return OperationResult(
+        op_id=op.id,
+        moves=None,
+        chains=[],
+        stats=stats,
+        stock_after=stock_work,
+        rest_thickness=rest_thick,
+        move_xyz=move_xyz,
+        move_kind=move_kind,
+        move_role=move_role,
+        move_feed=move_feed,
     )

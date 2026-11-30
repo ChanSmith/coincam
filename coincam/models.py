@@ -63,6 +63,7 @@ class ToolType(str, Enum):
     BALL = "ball"
     V_ENGRAVE = "v_engrave"          # Flat-tip or sharp V-engraving bit (conical)
     TAPERED_BALL = "tapered_ball"    # Tapered ball-nose endmill
+    DIAMOND_DRAG = "diamond_drag"    # Non-spinning diamond drag engraving bit
 
 
 class ToolCategory(str, Enum):
@@ -73,7 +74,7 @@ class ToolCategory(str, Enum):
 
 
 class MaterialCutPreset(BaseModel):
-    rpm: int = Field(default=12000, ge=1000, le=30000)
+    rpm: int = Field(default=12000, ge=0, le=30000)
     feed_xy: float = Field(default=300.0, gt=1.0)
     feed_z: float = Field(default=100.0, gt=1.0)
     stepdown: float = Field(default=0.1, gt=0.005)
@@ -89,6 +90,10 @@ class ToolDefinition(BaseModel):
         default=None,
         description="Tool library sub-section: end_mill, ball_nose, engraving, chamfer",
     )
+    spring_loaded: bool = Field(
+        default=False,
+        description="True for spring-loaded diamond drag bit; False for rigid/non-spring drag bit",
+    )
     diameter: float = Field(gt=0.02, le=25.4, description="Cutting / shank outer diameter in mm")
     tip_diameter: float = Field(
         default=0.0,
@@ -103,7 +108,7 @@ class ToolDefinition(BaseModel):
     )
     flute_length: float = Field(default=10.0, gt=0.1, description="Max cutting flute depth in mm")
     flutes: int = Field(default=1, ge=1, le=8)
-    default_rpm: int = Field(default=12000, ge=1000, le=30000)
+    default_rpm: int = Field(default=12000, ge=0, le=30000)
     default_feed_xy: float = Field(default=300.0, gt=1.0, description="mm/min")
     default_feed_z: float = Field(default=100.0, gt=1.0, description="Plunge feed mm/min")
     default_stepdown: float = Field(default=0.10, gt=0.005, description="Max safe axial depth of cut (mm)")
@@ -360,6 +365,21 @@ class SideReliefSetup(BaseModel):
         default_factory=list,
         description="Ordered multi-layer overlay stack composited bottom-to-top over base relief",
     )
+    # Anisotropic Appearance Fabrication fields
+    surface_mode: Literal["relief", "anisotropic"] = "relief"
+    aniso_mapping_mode: Literal["brightness", "direct_angle", "contour_flow"] = "brightness"
+    aniso_light_azimuth_deg: float = Field(default=90.0, ge=0.0, le=360.0)
+    aniso_angle_min_deg: float = Field(default=0.0, ge=0.0, le=180.0)
+    aniso_angle_max_deg: float = Field(default=180.0, ge=0.0, le=180.0)
+    aniso_contour_perpendicular: bool = False
+    aniso_relight_enabled: bool = True
+    aniso_relight_azimuth_deg: float = Field(default=45.0, ge=0.0, le=360.0)
+    aniso_relight_elevation_deg: float = Field(default=45.0, ge=5.0, le=90.0)
+    aniso_relight_ambient: float = Field(default=0.15, ge=0.0, le=1.0)
+    aniso_relight_diffuse: float = Field(default=0.70, ge=0.0, le=2.0)
+    aniso_relight_specular: float = Field(default=0.35, ge=0.0, le=2.0)
+    aniso_relight_shininess: float = Field(default=24.0, ge=1.0, le=128.0)
+    aniso_relight_contrast: float = Field(default=1.0, ge=0.2, le=3.0)
 
     def effective_overlay_layers(self) -> List[OverlayLayer]:
         """Return enabled overlay layers; synthesizes a legacy layer if func_overlays is empty and func_overlay_enabled is True."""
@@ -414,6 +434,7 @@ class StrategyType(str, Enum):
     REST_DETAIL = "rest_detail"            # Localized rest-only micro-engraving / crevice clearing
     CHAMFER_RIM = "chamfer_rim"            # Conical inner/outer rim edge chamfering pass
     PARAMETRIC_CURVE = "parametric_curve"  # Parametric f(t, k) / JS script toolpath curves
+    ANISOTROPIC_ENGRAVE = "anisotropic_engrave"  # Directional micro-groove anisotropic shading pass
 
 
 OperationStrategy = StrategyType
@@ -569,7 +590,7 @@ class OperationParams(BaseModel):
         le=100.0,
         description="Maximum Y coordinate (mm) for Cartesian area mask",
     )
-    rpm: int = Field(default=12000, ge=1000, le=30000)
+    rpm: int = Field(default=12000, ge=0, le=30000)
     feed_xy: float = Field(default=300.0, gt=1.0)
     feed_z: float = Field(default=100.0, gt=1.0)
     # Parametric Curve (PARAMETRIC_CURVE) fields
@@ -597,6 +618,21 @@ class OperationParams(BaseModel):
     parametric_max_points: int = Field(default=100000, ge=100, le=500000)
     parametric_clip_boundary: bool = True
     parametric_radial_check_mode: Literal["throttle", "warn"] = "throttle"
+    # Anisotropic Engrave (ANISOTROPIC_ENGRAVE) fields
+    aniso_algorithm: Literal["stripe_phasor", "streamlines"] = "stripe_phasor"
+    aniso_engrave_depth_mm: float = Field(default=0.03, ge=0.005, le=3.0)
+    aniso_depth_mod_mm: float = Field(default=0.0, ge=0.0, le=0.5)
+    aniso_region_mask: Literal["all", "field_only", "model_only"] = "all"
+    aniso_field_threshold: float = Field(default=0.08, ge=0.0, le=1.0)
+    aniso_clearance_mm: float = Field(default=0.25, ge=0.0, le=5.0)
+    aniso_source: Literal["side_input", "preset", "image"] = "side_input"
+    aniso_preset: Literal["sunburst", "concentric", "swirl", "wave", "checker", "guilloche"] = "sunburst"
+    aniso_preset_freq: float = Field(default=6.0, ge=0.5, le=40.0)
+    aniso_image_filename: Optional[str] = None
+    aniso_mapping_mode: Optional[Literal["brightness", "direct_angle", "contour_flow"]] = None
+    aniso_light_azimuth_deg: Optional[float] = None
+    aniso_stitch_tol_mm: float = Field(default=0.15, ge=0.0, le=2.0)
+    aniso_drape_on_relief: bool = True
 
 
 def resolve_cut_direction(

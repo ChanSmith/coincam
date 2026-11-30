@@ -3,6 +3,7 @@
   "type": "module",
   "description": "WebAssembly + WebGPU compute engine for CoinCAM browser-only mode",
   "version": "0.1.0",
+  "license": "MIT",
   "files": [
     "coincam_wasm_bg.wasm",
     "coincam_wasm.js",

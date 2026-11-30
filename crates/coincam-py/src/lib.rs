@@ -1,5 +1,11 @@
 use std::sync::OnceLock;
 
+use coincam_core::anisotropic::{
+    build_region_mask as core_build_region_mask,
+    compute_anisotropic_field as core_compute_anisotropic_field,
+    generate_streamline_paths as core_generate_streamline_paths,
+    generate_stripe_phasor_paths as core_generate_stripe_phasor_paths, AnisoFieldConfig,
+};
 use coincam_core::bvh::MeshDropCutterBvh;
 use coincam_core::funcexpr::{self, CancelToken, EvalError, FuncMode, GridSpec};
 use coincam_core::geometry::gaussian_filter_2d as core_gaussian_filter_2d;
@@ -766,6 +772,157 @@ fn parametric_eval_curves(
     Ok(dict.unbind())
 }
 
+// ============================================================================
+// Anisotropic Appearance Fabrication
+// ============================================================================
+
+#[pyfunction]
+#[pyo3(signature = (scalar, cut_mask, res_mm, relief_depth_mm, config_json = "{}"))]
+fn compute_anisotropic_field_rs<'py>(
+    py: Python<'py>,
+    scalar: PyReadonlyArray2<'py, f32>,
+    cut_mask: PyReadonlyArray2<'py, u8>,
+    res_mm: f64,
+    relief_depth_mm: f64,
+    config_json: &str,
+) -> PyResult<(Bound<'py, PyArray2<f32>>, Bound<'py, PyArray2<f32>>)> {
+    let sc_view = scalar.as_array();
+    let (ny, nx) = sc_view.dim();
+    let cm_view = cut_mask.as_array();
+    if cm_view.dim() != (ny, nx) {
+        return Err(PyValueError::new_err(format!(
+            "cut_mask shape {:?} does not match scalar shape ({ny}, {nx})",
+            cm_view.dim()
+        )));
+    }
+
+    let cfg: AnisoFieldConfig = if config_json.trim().is_empty() {
+        AnisoFieldConfig::default()
+    } else {
+        serde_json::from_str(config_json)
+            .map_err(|e| PyValueError::new_err(format!("invalid config_json: {e}")))?
+    };
+
+    let sc_std = sc_view.as_standard_layout();
+    let cm_std = cm_view.as_standard_layout();
+    let sc_slice = sc_std
+        .as_slice()
+        .ok_or_else(|| PyValueError::new_err("scalar is not contiguous"))?;
+    let cm_slice = cm_std
+        .as_slice()
+        .ok_or_else(|| PyValueError::new_err("cut_mask is not contiguous"))?;
+
+    let (theta, lum) = py.allow_threads(|| {
+        core_compute_anisotropic_field(sc_slice, cm_slice, nx, ny, res_mm, relief_depth_mm, &cfg)
+    });
+
+    let theta_arr = PyArray1::from_vec(py, theta)
+        .reshape([ny, nx])
+        .map_err(|e| PyValueError::new_err(format!("failed to reshape theta: {e}")))?;
+    let lum_arr = PyArray1::from_vec(py, lum)
+        .reshape([ny, nx])
+        .map_err(|e| PyValueError::new_err(format!("failed to reshape luminance: {e}")))?;
+    Ok((theta_arr, lum_arr))
+}
+
+#[pyfunction]
+#[pyo3(signature = (cut_mask, base_relief_norm, res_mm, region_mask = "all", threshold = 0.08, clearance_mm = 0.25))]
+fn build_anisotropic_region_mask_rs<'py>(
+    py: Python<'py>,
+    cut_mask: PyReadonlyArray2<'py, u8>,
+    base_relief_norm: PyReadonlyArray2<'py, f32>,
+    res_mm: f64,
+    region_mask: &str,
+    threshold: f32,
+    clearance_mm: f32,
+) -> PyResult<Bound<'py, PyArray2<u8>>> {
+    let cm_view = cut_mask.as_array();
+    let (ny, nx) = cm_view.dim();
+    let rel_view = base_relief_norm.as_array();
+    if rel_view.dim() != (ny, nx) {
+        return Err(PyValueError::new_err(format!(
+            "base_relief_norm shape {:?} does not match cut_mask shape ({ny}, {nx})",
+            rel_view.dim()
+        )));
+    }
+    let cm_std = cm_view.as_standard_layout();
+    let rel_std = rel_view.as_standard_layout();
+    let cm_slice = cm_std
+        .as_slice()
+        .ok_or_else(|| PyValueError::new_err("cut_mask is not contiguous"))?;
+    let rel_slice = rel_std
+        .as_slice()
+        .ok_or_else(|| PyValueError::new_err("base_relief_norm is not contiguous"))?;
+
+    let out = py.allow_threads(|| {
+        core_build_region_mask(
+            cm_slice,
+            rel_slice,
+            nx,
+            ny,
+            res_mm,
+            region_mask,
+            threshold,
+            clearance_mm,
+        )
+    });
+
+    PyArray1::from_vec(py, out)
+        .reshape([ny, nx])
+        .map_err(|e| PyValueError::new_err(format!("failed to reshape region mask: {e}")))
+}
+
+#[pyfunction]
+#[pyo3(signature = (theta, scalar, mask, res_mm, algorithm = "stripe_phasor", stepover_mm = 0.08, stitch_tol_mm = 0.15))]
+#[allow(clippy::too_many_arguments)]
+fn generate_anisotropic_paths_rs<'py>(
+    py: Python<'py>,
+    theta: PyReadonlyArray2<'py, f32>,
+    scalar: PyReadonlyArray2<'py, f32>,
+    mask: PyReadonlyArray2<'py, u8>,
+    res_mm: f64,
+    algorithm: &str,
+    stepover_mm: f64,
+    stitch_tol_mm: f64,
+) -> PyResult<Vec<Vec<(f64, f64)>>> {
+    let th_view = theta.as_array();
+    let (ny, nx) = th_view.dim();
+    let sc_view = scalar.as_array();
+    if sc_view.dim() != (ny, nx) {
+        return Err(PyValueError::new_err(format!(
+            "scalar shape {:?} does not match theta shape ({ny}, {nx})",
+            sc_view.dim()
+        )));
+    }
+    let m_view = mask.as_array();
+    if m_view.dim() != (ny, nx) {
+        return Err(PyValueError::new_err(format!(
+            "mask shape {:?} does not match theta shape ({ny}, {nx})",
+            m_view.dim()
+        )));
+    }
+
+    let th_std = th_view.as_standard_layout();
+    let m_std = m_view.as_standard_layout();
+    let th_slice = th_std
+        .as_slice()
+        .ok_or_else(|| PyValueError::new_err("theta is not contiguous"))?;
+    let m_slice = m_std
+        .as_slice()
+        .ok_or_else(|| PyValueError::new_err("mask is not contiguous"))?;
+
+    let alg = algorithm.to_string();
+    let polys = py.allow_threads(|| {
+        if alg == "streamlines" {
+            core_generate_streamline_paths(th_slice, m_slice, nx, ny, res_mm, stepover_mm, stitch_tol_mm)
+        } else {
+            core_generate_stripe_phasor_paths(th_slice, m_slice, nx, ny, res_mm, stepover_mm, stitch_tol_mm)
+        }
+    });
+
+    Ok(polys)
+}
+
 #[pymodule]
 fn _coincam_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(backend_info, m)?)?;
@@ -782,5 +939,8 @@ fn _coincam_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(func_gpu_available, m)?)?;
     m.add_function(wrap_pyfunction!(func_prelude_names, m)?)?;
     m.add_function(wrap_pyfunction!(parametric_eval_curves, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_anisotropic_field_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(build_anisotropic_region_mask_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(generate_anisotropic_paths_rs, m)?)?;
     Ok(())
 }

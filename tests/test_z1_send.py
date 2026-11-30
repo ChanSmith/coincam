@@ -23,9 +23,14 @@ from coincam.server import (
 )
 from coincam.toolpath import OperationResult, OperationStats, ToolpathMove
 from coincam.z1_client import (
+    _detect_skipped_md5,
+    cancel_z1_job,
     compute_gcode_xy_bbox,
     compute_probe_offsets,
+    poll_z1_job_status,
     resolve_z1_monitor_url,
+    start_z1_job_async,
+    submit_z1_job,
 )
 
 
@@ -95,6 +100,11 @@ class MockZ1Monitor:
             "started": False,
         }
         self.received_jobs: List[Dict[str, Any]] = []
+        self.async_job_status_code: int = 202
+        self.async_job_response: Optional[Dict[str, Any]] = None
+        self.async_tasks: Dict[str, List[Dict[str, Any]]] = {}
+        self.cancel_calls: List[str] = []
+        self._next_job_seq: int = 0
         self._server: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self.base_url: str = ""
@@ -117,23 +127,116 @@ class MockZ1Monitor:
             def do_GET(self) -> None:
                 if self.path.startswith("/api/z1/status"):
                     self._send_json(monitor.status_code, monitor.status_payload)
+                elif self.path.startswith("/api/z1/jobs/"):
+                    job_id = self.path[len("/api/z1/jobs/") :].split("?", 1)[0].strip("/")
+                    seq = monitor.async_tasks.get(job_id)
+                    if not seq:
+                        self._send_json(404, {"ok": False, "detail": f"Unknown Z1 job id: {job_id}"})
+                        return
+                    snap = seq.pop(0) if len(seq) > 1 else seq[0]
+                    self._send_json(200, snap)
                 else:
                     self._send_json(404, {"detail": "Not found"})
 
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(length)
-                if self.path.startswith("/api/z1/jobs"):
+                if self.path.startswith("/api/z1/jobs/") and self.path.rstrip("/").endswith("/cancel"):
+                    job_id = self.path[len("/api/z1/jobs/") :].rsplit("/cancel", 1)[0].strip("/")
+                    monitor.cancel_calls.append(job_id)
+                    seq = monitor.async_tasks.get(job_id)
+                    if not seq:
+                        self._send_json(404, {"ok": False, "cancelling": False, "detail": f"Unknown Z1 job id: {job_id}"})
+                        return
+                    cur = seq[0]
+                    cur_status = str(cur.get("status") or "")
+                    if cur_status in ("completed", "cancelled", "failed"):
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "cancelling": False,
+                                "status": cur_status,
+                                "detail": "No active upload to cancel",
+                            },
+                        )
+                        return
+                    monitor.async_tasks[job_id] = [
+                        {
+                            **cur,
+                            "ok": False,
+                            "status": "cancelled",
+                            "stage": "cancelled",
+                            "cancelled": True,
+                            "cancel_requested": True,
+                            "cancelable": False,
+                            "error": "Upload cancelled",
+                        }
+                    ]
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "job_id": job_id,
+                            "cancelling": True,
+                            "status": cur_status,
+                        },
+                    )
+                elif self.path.startswith("/api/z1/jobs"):
+                    is_async = "async=1" in self.path
                     ct = self.headers.get("Content-Type", "")
                     fields, filename, file_bytes = _parse_multipart(ct, body)
                     monitor.received_jobs.append(
                         {
+                            "path": self.path,
+                            "async": is_async,
                             "fields": fields,
                             "filename": filename,
                             "file_bytes": file_bytes,
                             "content_type": ct,
                         }
                     )
+                    if is_async:
+                        if monitor.async_job_status_code >= 400:
+                            err_resp = (
+                                dict(monitor.async_job_response)
+                                if monitor.async_job_response is not None
+                                else {"detail": "Async upload rejected"}
+                            )
+                            self._send_json(monitor.async_job_status_code, err_resp)
+                            return
+                        if monitor.async_job_response is not None:
+                            resp = dict(monitor.async_job_response)
+                        else:
+                            monitor._next_job_seq += 1
+                            job_id = f"job{monitor._next_job_seq:04x}"
+                            total_b = len(file_bytes or b"")
+                            resp = {
+                                "ok": True,
+                                "job_id": job_id,
+                                "status": "checking_md5",
+                                "stage": "checking_md5",
+                                "filename": filename or "job.nc",
+                                "remote_path": f"/sd/gcodes/{filename or 'job.nc'}",
+                                "bytes_sent": 0,
+                                "bytes_total": total_b,
+                                "blocks_done": 0,
+                                "blocks_total": max(1, (total_b + 4095) // 4096),
+                                "pct": 0.0,
+                                "uploaded": False,
+                                "skipped_md5": False,
+                                "started": False,
+                                "cancelled": False,
+                                "cancel_requested": False,
+                                "cancelable": True,
+                                "error": None,
+                                "status_code": None,
+                            }
+                            if job_id not in monitor.async_tasks:
+                                monitor.async_tasks[job_id] = [dict(resp)]
+                        self._send_json(monitor.async_job_status_code, resp)
+                        return
+
                     resp = dict(monitor.job_response)
                     if monitor.job_status_code == 200 and "started" not in resp:
                         resp["started"] = fields.get("start") == "true"
@@ -481,3 +584,402 @@ def test_send_job_md5_skipped_and_upstream_errors(mock_z1: MockZ1Monitor):
     assert body["ok"] is False
     assert body["status_code"] == 500
     assert "SD card upload failed" in (body["error"] or "")
+
+
+def test_detect_skipped_md5_and_timeout_scaling(monkeypatch: pytest.MonkeyPatch):
+    # Sync response where uploaded=False & ok=True -> MD5 skipped
+    assert _detect_skipped_md5({"ok": True, "uploaded": False}) is True
+    assert _detect_skipped_md5({"uploaded": False}) is True
+    assert _detect_skipped_md5({"ok": True, "status": "completed", "uploaded": False}) is True
+    # In-progress / error / cancelled states must NOT be mistaken for MD5 skip
+    assert _detect_skipped_md5({"ok": True, "status": "checking_md5", "uploaded": False}) is False
+    assert _detect_skipped_md5({"ok": True, "status": "uploading", "uploaded": False}) is False
+    assert _detect_skipped_md5({"ok": False, "uploaded": False, "error": "Busy"}) is False
+    assert _detect_skipped_md5({"ok": False, "status": "cancelled", "cancelled": True, "uploaded": False}) is False
+
+    # Verify submit_z1_job timeout scaling when timeout=None vs explicit timeout
+    observed_timeouts: List[float] = []
+
+    class _FakeResp:
+        status = 200
+
+        def read(self) -> bytes:
+            return json.dumps({"ok": True, "uploaded": True, "started": False}).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: Any):
+            return False
+
+    def _fake_urlopen(req: Any, timeout: float = 0.0):
+        observed_timeouts.append(float(timeout))
+        return _FakeResp()
+
+    monkeypatch.setattr("coincam.z1_client.urllib.request.urlopen", _fake_urlopen)
+
+    # Small payload -> floor of 300s
+    submit_z1_job(
+        "http://127.0.0.1:8421",
+        "small.nc",
+        b"G0 X0 Y0\n",
+        auto_z_probe=True,
+        xmin=0.0,
+        ymin=0.0,
+        z_probe_offset_x=0.0,
+        z_probe_offset_y=0.0,
+        auto_blow=True,
+        start=False,
+    )
+    assert observed_timeouts[-1] == pytest.approx(300.0)
+
+    # Large payload (~10 MB) -> scaled > 300s
+    big_bytes = b"0" * (10 * 1024 * 1024)
+    submit_z1_job(
+        "http://127.0.0.1:8421",
+        "big.nc",
+        big_bytes,
+        auto_z_probe=True,
+        xmin=0.0,
+        ymin=0.0,
+        z_probe_offset_x=0.0,
+        z_probe_offset_y=0.0,
+        auto_blow=True,
+        start=False,
+    )
+    assert observed_timeouts[-1] == pytest.approx(len(big_bytes) / (25 * 1024) + 120.0)
+
+    # Explicit timeout respected
+    submit_z1_job(
+        "http://127.0.0.1:8421",
+        "explicit.nc",
+        b"G0 X0 Y0\n",
+        auto_z_probe=True,
+        xmin=0.0,
+        ymin=0.0,
+        z_probe_offset_x=0.0,
+        z_probe_offset_y=0.0,
+        auto_blow=True,
+        start=False,
+        timeout=12.5,
+    )
+    assert observed_timeouts[-1] == pytest.approx(12.5)
+
+
+def test_z1_client_async_poll_and_cancel(mock_z1: MockZ1Monitor):
+    sample_bytes = b"G90\nG0 X-5 Y-5\nG1 X5 Y5 F200\nM30\n"
+    init = start_z1_job_async(
+        mock_z1.base_url,
+        "coin_test.nc",
+        sample_bytes,
+        auto_z_probe=True,
+        xmin=-5.0,
+        ymin=-5.0,
+        z_probe_offset_x=5.0,
+        z_probe_offset_y=5.0,
+        auto_blow=True,
+        start=True,
+    )
+    assert init["ok"] is True
+    assert init["status_code"] == 202
+    assert init["job_id"]
+    assert init["status"] == "checking_md5"
+    assert init["stage"] == "checking_md5"
+    assert init["bytes_total"] == len(sample_bytes)
+    assert init["cancelable"] is True
+    assert mock_z1.received_jobs[-1]["async"] is True
+
+    job_id = init["job_id"]
+    mock_z1.async_tasks[job_id] = [
+        {
+            "ok": True,
+            "job_id": job_id,
+            "status": "uploading",
+            "stage": "uploading",
+            "filename": "coin_test.nc",
+            "bytes_sent": 12,
+            "bytes_total": len(sample_bytes),
+            "blocks_done": 1,
+            "blocks_total": 2,
+            "pct": 45.0,
+            "uploaded": False,
+            "skipped_md5": False,
+            "started": False,
+            "cancelled": False,
+            "cancel_requested": False,
+            "cancelable": True,
+            "error": None,
+            "status_code": None,
+        },
+        {
+            "ok": True,
+            "job_id": job_id,
+            "status": "completed",
+            "stage": "completed",
+            "filename": "coin_test.nc",
+            "bytes_sent": len(sample_bytes),
+            "bytes_total": len(sample_bytes),
+            "blocks_done": 2,
+            "blocks_total": 2,
+            "pct": 100.0,
+            "uploaded": True,
+            "skipped_md5": False,
+            "started": True,
+            "cancelled": False,
+            "cancel_requested": False,
+            "cancelable": False,
+            "error": None,
+            "status_code": None,
+        },
+    ]
+
+    p1 = poll_z1_job_status(mock_z1.base_url, job_id)
+    assert p1["ok"] is True
+    assert p1["status"] == "uploading"
+    assert p1["pct"] == pytest.approx(45.0)
+    assert p1["skipped_md5"] is False
+    assert p1["cancelable"] is True
+
+    p2 = poll_z1_job_status(mock_z1.base_url, job_id)
+    assert p2["ok"] is True
+    assert p2["status"] == "completed"
+    assert p2["pct"] == pytest.approx(100.0)
+    assert p2["uploaded"] is True
+    assert p2["skipped_md5"] is False
+    assert p2["started"] is True
+
+    # Unknown job returns 404 normalized error
+    missing = poll_z1_job_status(mock_z1.base_url, "doesnotexist")
+    assert missing["ok"] is False
+    assert missing["status_code"] == 404
+    assert missing["status"] == "failed"
+
+    # Cancellation flow on a second async job
+    init2 = start_z1_job_async(
+        mock_z1.base_url,
+        "cancel_me.nc",
+        sample_bytes,
+        auto_z_probe=True,
+        xmin=-5.0,
+        ymin=-5.0,
+        z_probe_offset_x=5.0,
+        z_probe_offset_y=5.0,
+        auto_blow=True,
+        start=False,
+    )
+    job_id2 = init2["job_id"]
+    c_res = cancel_z1_job(mock_z1.base_url, job_id2)
+    assert c_res["ok"] is True
+    assert c_res["cancelling"] is True
+    assert job_id2 in mock_z1.cancel_calls
+
+    p_cancel = poll_z1_job_status(mock_z1.base_url, job_id2)
+    assert p_cancel["ok"] is False
+    assert p_cancel["status"] == "cancelled"
+    assert p_cancel["cancelled"] is True
+    assert "cancelled" in (p_cancel["error"] or "").lower()
+
+
+def test_server_async_send_poll_md5_skip_and_cancel(mock_z1: MockZ1Monitor):
+    client = TestClient(app)
+    project = _seed_cached_obverse_op()
+    proj_dict = project.model_dump()
+
+    # 1. Start async upload & poll through uploading -> starting -> completed (uploaded=True)
+    r = client.post(
+        "/api/z1/send-job-async",
+        json={
+            "project": proj_dict,
+            "side": "obverse",
+            "only_cached": True,
+            "z1_monitor_url": mock_z1.base_url,
+            "auto_z_probe": True,
+            "auto_blow": True,
+            "start": True,
+            "probe_mode": "origin",
+        },
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    assert body["status_code"] == 202
+    assert body["job_id"]
+    assert body["status"] == "checking_md5"
+    assert body["stage"] == "checking_md5"
+    assert body["bytes_total"] > 0
+    assert body["cancelable"] is True
+    assert body["z1_monitor_url"] == mock_z1.base_url
+    assert body["probe_mode"] == "origin"
+    assert body["xmin"] + body["z_probe_offset_x"] == pytest.approx(0.0, abs=1e-4)
+    assert body["ymin"] + body["z_probe_offset_y"] == pytest.approx(0.0, abs=1e-4)
+
+    job_id = body["job_id"]
+    total = body["bytes_total"]
+    mock_z1.async_tasks[job_id] = [
+        {
+            "ok": True,
+            "job_id": job_id,
+            "status": "uploading",
+            "stage": "uploading",
+            "filename": body["filename"],
+            "bytes_sent": total // 2,
+            "bytes_total": total,
+            "blocks_done": 1,
+            "blocks_total": 2,
+            "pct": 50.0,
+            "uploaded": False,
+            "skipped_md5": False,
+            "started": False,
+            "cancelled": False,
+            "cancel_requested": False,
+            "cancelable": True,
+            "error": None,
+            "status_code": None,
+        },
+        {
+            "ok": True,
+            "job_id": job_id,
+            "status": "starting",
+            "stage": "starting",
+            "filename": body["filename"],
+            "bytes_sent": total,
+            "bytes_total": total,
+            "blocks_done": 2,
+            "blocks_total": 2,
+            "pct": 100.0,
+            "uploaded": True,
+            "skipped_md5": False,
+            "started": False,
+            "cancelled": False,
+            "cancel_requested": False,
+            "cancelable": False,
+            "error": None,
+            "status_code": None,
+        },
+        {
+            "ok": True,
+            "job_id": job_id,
+            "status": "completed",
+            "stage": "completed",
+            "filename": body["filename"],
+            "bytes_sent": total,
+            "bytes_total": total,
+            "blocks_done": 2,
+            "blocks_total": 2,
+            "pct": 100.0,
+            "uploaded": True,
+            "skipped_md5": False,
+            "started": True,
+            "cancelled": False,
+            "cancel_requested": False,
+            "cancelable": False,
+            "error": None,
+            "status_code": None,
+        },
+    ]
+
+    st1 = client.get(f"/api/z1/job-status/{job_id}", params={"url": mock_z1.base_url}).json()
+    assert st1["ok"] is True
+    assert st1["status"] == "uploading"
+    assert st1["pct"] == pytest.approx(50.0)
+    assert st1["cancelable"] is True
+
+    st2 = client.get(f"/api/z1/job-status/{job_id}", params={"url": mock_z1.base_url}).json()
+    assert st2["status"] == "starting"
+    assert st2["cancelable"] is False
+
+    st3 = client.get(f"/api/z1/job-status/{job_id}", params={"url": mock_z1.base_url}).json()
+    assert st3["ok"] is True
+    assert st3["status"] == "completed"
+    assert st3["uploaded"] is True
+    assert st3["skipped_md5"] is False
+    assert st3["started"] is True
+    assert st3["pct"] == pytest.approx(100.0)
+
+    # 2. Async completion via MD5 skip (uploaded=False, skipped_md5=True)
+    r_md5 = client.post(
+        "/api/z1/send-job-async",
+        json={
+            "project": proj_dict,
+            "side": "obverse",
+            "only_cached": True,
+            "z1_monitor_url": mock_z1.base_url,
+            "start": False,
+        },
+    )
+    assert r_md5.status_code == 200
+    job_md5 = r_md5.json()["job_id"]
+    mock_z1.async_tasks[job_md5] = [
+        {
+            "ok": True,
+            "job_id": job_md5,
+            "status": "completed",
+            "stage": "completed",
+            "filename": r_md5.json()["filename"],
+            "bytes_sent": 0,
+            "bytes_total": r_md5.json()["bytes_total"],
+            "blocks_done": 0,
+            "blocks_total": 0,
+            "pct": 100.0,
+            "uploaded": False,
+            "skipped_md5": True,
+            "started": False,
+            "cancelled": False,
+            "cancel_requested": False,
+            "cancelable": False,
+            "error": None,
+            "status_code": None,
+        }
+    ]
+    st_md5 = client.get(f"/api/z1/job-status/{job_md5}", params={"url": mock_z1.base_url}).json()
+    assert st_md5["ok"] is True
+    assert st_md5["status"] == "completed"
+    assert st_md5["uploaded"] is False
+    assert st_md5["skipped_md5"] is True
+    assert st_md5["started"] is False
+
+    # 3. Cancel active upload via CoinCAM server route
+    r_cancel_job = client.post(
+        "/api/z1/send-job-async",
+        json={
+            "project": proj_dict,
+            "side": "obverse",
+            "only_cached": True,
+            "z1_monitor_url": mock_z1.base_url,
+            "start": False,
+        },
+    )
+    assert r_cancel_job.status_code == 200
+    job_cancel = r_cancel_job.json()["job_id"]
+    c_resp = client.post(f"/api/z1/job-cancel/{job_cancel}", params={"url": mock_z1.base_url})
+    assert c_resp.status_code == 200
+    c_body = c_resp.json()
+    assert c_body["ok"] is True
+    assert c_body["cancelling"] is True
+
+    st_cancelled = client.get(
+        f"/api/z1/job-status/{job_cancel}", params={"url": mock_z1.base_url}
+    ).json()
+    assert st_cancelled["ok"] is False
+    assert st_cancelled["status"] == "cancelled"
+    assert st_cancelled["cancelled"] is True
+
+    # 4. Upstream 409 Conflict on async submit
+    mock_z1.async_job_status_code = 409
+    mock_z1.async_job_response = {"detail": "Another upload is already in progress"}
+    r_conflict = client.post(
+        "/api/z1/send-job-async",
+        json={
+            "project": proj_dict,
+            "side": "obverse",
+            "only_cached": True,
+            "z1_monitor_url": mock_z1.base_url,
+            "start": False,
+        },
+    )
+    assert r_conflict.status_code == 200
+    conflict_body = r_conflict.json()
+    assert conflict_body["ok"] is False
+    assert conflict_body["status_code"] == 409
+    assert conflict_body["status"] == "failed"
+    assert "already in progress" in (conflict_body["error"] or "")

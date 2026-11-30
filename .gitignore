@@ -19,7 +19,8 @@ __pycache__/
 *.dll
 ~*
 
-# Environment & logs
+# Local configuration, environment & logs
+lan.config
 .env
 .env.*
 *.log

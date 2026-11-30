@@ -24,6 +24,9 @@ const assetStore = {
 // In-memory cache of grayscale [0,1] Float32Array overlay texture images keyed by `${side}:${layerId}` (or `${side}` for legacy)
 const overlayImageStore = new Map();
 
+// In-memory cache of separate anisotropic op images keyed by `${side}:${opId}`
+const anisoImageStore = new Map();
+
 // Active cancellation flags keyed by request id
 const cancelledRequests = new Set();
 
@@ -98,6 +101,21 @@ async function ensureWasmLoaded() {
             }
           } catch (_) {
             // Ignore overlay sync errors during startup
+          }
+        }
+      }
+
+      // Sync any already-hydrated anisotropic op images into WASM if supported
+      if (typeof mod.set_aniso_image === "function") {
+        for (const [key, img] of anisoImageStore.entries()) {
+          if (!img || !img.data || !(img.width > 0) || !(img.height > 0)) continue;
+          try {
+            const colonIdx = key.indexOf(":");
+            const side = colonIdx !== -1 ? key.slice(0, colonIdx) : key;
+            const opId = colonIdx !== -1 ? key.slice(colonIdx + 1) : "";
+            mod.set_aniso_image(side, opId, img.width, img.height, img.data);
+          } catch (_) {
+            // Ignore aniso image sync errors during startup
           }
         }
       }
@@ -1034,6 +1052,63 @@ async function handleRequest(id, type, payload) {
     case "parametric-preview": {
       const mod = await ensureWasmLoaded();
       return parametricPreview(mod, payload || {});
+    }
+
+    case "set-aniso-image": {
+      const side = payload?.side === "reverse" ? "reverse" : "obverse";
+      const opId = String(payload?.op_id || "");
+      const key = `${side}:${opId}`;
+      const width = Math.max(1, Math.round(Number(payload?.width) || 0));
+      const height = Math.max(1, Math.round(Number(payload?.height) || 0));
+      const filename = String(payload?.filename || `${side}_${opId}_aniso.png`);
+      const data =
+        payload?.data instanceof Float32Array ? payload.data : new Float32Array(payload?.data || 0);
+      const bytes =
+        payload?.bytes instanceof Uint8Array
+          ? payload.bytes
+          : payload?.bytes
+          ? new Uint8Array(payload.bytes)
+          : null;
+      anisoImageStore.set(key, { filename, width, height, data, bytes });
+      try {
+        const mod = await ensureWasmLoaded();
+        if (typeof mod.set_aniso_image === "function") {
+          mod.set_aniso_image(side, opId, width, height, data);
+        }
+      } catch (_) {
+        // Non-fatal if WASM is not yet loaded or doesn't expose set_aniso_image
+      }
+      return { ok: true, side, op_id: opId, width, height, filename };
+    }
+
+    case "compute-anisotropic-field": {
+      const mod = await ensureWasmLoaded();
+      const side = payload?.side === "reverse" ? "reverse" : "obverse";
+      const opId = payload?.op_id ? String(payload.op_id) : undefined;
+      const project = payload?.project || {};
+      const projectJson = JSON.stringify(project);
+      const entry = side === "reverse" ? assetStore.reverse : assetStore.obverse;
+      await ensureFuncRasters(mod, project);
+      const fn =
+        typeof mod.compute_anisotropic_field_json === "function"
+          ? mod.compute_anisotropic_field_json
+          : typeof mod.compute_anisotropic_field_wasm === "function"
+          ? mod.compute_anisotropic_field_wasm
+          : null;
+      if (!fn) {
+        const err = new Error("WASM engine is missing compute_anisotropic_field_json()");
+        err.code = "WASM_ANISO_MISSING";
+        throw err;
+      }
+      let out = fn(
+        projectJson,
+        side,
+        opId,
+        entry?.bytes || undefined,
+        entry?.filename || undefined
+      );
+      if (out && typeof out.then === "function") out = await out;
+      return parseMaybeJson(out);
     }
 
     case "init":

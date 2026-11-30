@@ -73,6 +73,7 @@ from .toolpath import (
     OperationResult,
     OperationStats,
     ToolpathMove,
+    compute_anisotropic_field,
     extract_cut_plunge_segments_soa,
     pack_moves_soa_for_client,
     pack_moves_soa_with_overload,
@@ -81,10 +82,13 @@ from .toolpath import (
 from .parametric import preview_parametric_curves
 from .project_store import ProjectStore
 from .z1_client import (
+    cancel_z1_job,
     compute_gcode_xy_bbox,
     compute_probe_offsets,
+    poll_z1_job_status,
     query_z1_status,
     resolve_z1_monitor_url,
+    start_z1_job_async,
     submit_z1_job,
 )
 
@@ -100,6 +104,8 @@ def infer_tool_category(tool: ToolDefinition) -> ToolCategory:
         return ToolCategory.END_MILL
     if tool.tool_type in (ToolType.BALL, ToolType.TAPERED_BALL):
         return ToolCategory.BALL_NOSE
+    if tool.tool_type == ToolType.DIAMOND_DRAG:
+        return ToolCategory.ENGRAVING
     if tool.tool_type == ToolType.V_ENGRAVE:
         if "chamfer" in (tool.name or "").lower() or float(tool.included_angle_deg) >= 80.0:
             return ToolCategory.CHAMFER
@@ -132,6 +138,7 @@ def _make_makera_metal_tool(
     copper_preset: Tuple[int, float, float, float],
     tip_diameter: float = 0.0,
     included_angle_deg: float = 30.0,
+    spring_loaded: bool = False,
 ) -> ToolDefinition:
     """Build a Makera Z1 metal-cutting tool with official Wiki material presets and Brass defaults."""
     al_rpm, al_fxy, al_fz, al_doc = al_preset
@@ -163,6 +170,7 @@ def _make_makera_metal_tool(
         tool_number=tool_number,
         tool_type=tool_type,
         category=category,
+        spring_loaded=spring_loaded,
         diameter=diameter,
         tip_diameter=tip_diameter,
         included_angle_deg=included_angle_deg,
@@ -454,7 +462,45 @@ def build_default_tools() -> List[ToolDefinition]:
             brass_preset=(12000, 500.0, 200.0, 0.10),
             copper_preset=(12000, 500.0, 200.0, 0.10),
         ),
+        # --- T19-T20: Non-Spinning Diamond Drag Engraving Bits (Spindle OFF / M5) ---
+        _make_makera_metal_tool(
+            tool_id="diamond_drag_rigid",
+            name="Diamond Drag (Rigid / Non-Spring)",
+            tool_number=19,
+            tool_type=ToolType.DIAMOND_DRAG,
+            category=ToolCategory.ENGRAVING,
+            spring_loaded=False,
+            diameter=3.175,
+            tip_diameter=0.05,
+            included_angle_deg=90.0,
+            flute_length=10.0,
+            flutes=1,
+            stepover=0.10,
+            al_preset=(0, 600.0, 150.0, 0.03),
+            brass_preset=(0, 600.0, 150.0, 0.03),
+            copper_preset=(0, 600.0, 150.0, 0.03),
+        ),
+        _make_makera_metal_tool(
+            tool_id="diamond_drag_spring",
+            name="Diamond Drag (Spring-Loaded)",
+            tool_number=20,
+            tool_type=ToolType.DIAMOND_DRAG,
+            category=ToolCategory.ENGRAVING,
+            spring_loaded=True,
+            diameter=3.175,
+            tip_diameter=0.05,
+            included_angle_deg=90.0,
+            flute_length=10.0,
+            flutes=1,
+            stepover=0.10,
+            al_preset=(0, 800.0, 200.0, 0.50),
+            brass_preset=(0, 800.0, 200.0, 0.50),
+            copper_preset=(0, 800.0, 200.0, 0.50),
+        ),
     ]
+
+
+default_tools = build_default_tools
 
 
 def build_default_operations(prefix: str = "obv") -> List[OperationParams]:
@@ -669,6 +715,7 @@ class CachedOpStep:
 class SideCamCache:
     env_sig: str
     fine_grid: Optional[CoinGrid] = None
+    fine_norm: Optional[np.ndarray] = None
     fine_target_z: Optional[np.ndarray] = None
     rough_grid: Optional[CoinGrid] = None
     rough_target_z: Optional[np.ndarray] = None
@@ -733,6 +780,7 @@ CACHE_ALLOWLIST: Tuple[str, ...] = (
 def _canonical_side_setup_for_env_sig(side_setup: SideReliefSetup) -> Dict[str, Any]:
     """Extract only geometry-affecting fields of `SideReliefSetup` for `_compute_side_env_sig`."""
     d: Dict[str, Any] = {
+        "surface_mode": side_setup.surface_mode,
         "source_type": side_setup.source_type,
         "relief_depth": float(side_setup.relief_depth),
         "face_depth": float(side_setup.face_depth),
@@ -748,6 +796,21 @@ def _canonical_side_setup_for_env_sig(side_setup: SideReliefSetup) -> Dict[str, 
         "add_coin_rim": bool(side_setup.add_coin_rim),
         "smoothing_sigma": float(side_setup.smoothing_sigma),
     }
+    if side_setup.surface_mode == "anisotropic":
+        d["aniso_mapping_mode"] = side_setup.aniso_mapping_mode
+        d["aniso_light_azimuth_deg"] = float(side_setup.aniso_light_azimuth_deg)
+        d["aniso_angle_min_deg"] = float(side_setup.aniso_angle_min_deg)
+        d["aniso_angle_max_deg"] = float(side_setup.aniso_angle_max_deg)
+        d["aniso_contour_perpendicular"] = bool(side_setup.aniso_contour_perpendicular)
+        d["aniso_relight_enabled"] = bool(side_setup.aniso_relight_enabled)
+        if side_setup.aniso_relight_enabled:
+            d["aniso_relight_azimuth_deg"] = float(side_setup.aniso_relight_azimuth_deg)
+            d["aniso_relight_elevation_deg"] = float(side_setup.aniso_relight_elevation_deg)
+            d["aniso_relight_ambient"] = float(side_setup.aniso_relight_ambient)
+            d["aniso_relight_diffuse"] = float(side_setup.aniso_relight_diffuse)
+            d["aniso_relight_specular"] = float(side_setup.aniso_relight_specular)
+            d["aniso_relight_shininess"] = float(side_setup.aniso_relight_shininess)
+            d["aniso_relight_contrast"] = float(side_setup.aniso_relight_contrast)
     if side_setup.tile_input:
         d["tile_mirror"] = bool(side_setup.tile_mirror)
     if side_setup.add_coin_rim:
@@ -1101,9 +1164,26 @@ def _compute_op_calc_sig(
             "parametric_max_points": int(op.parametric_max_points),
             "parametric_clip_boundary": bool(op.parametric_clip_boundary),
             "parametric_radial_check_mode": str(op.parametric_radial_check_mode),
+            "aniso_algorithm": str(op.aniso_algorithm),
+            "aniso_engrave_depth_mm": float(op.aniso_engrave_depth_mm),
+            "aniso_depth_mod_mm": float(op.aniso_depth_mod_mm),
+            "aniso_region_mask": str(op.aniso_region_mask),
+            "aniso_field_threshold": float(op.aniso_field_threshold),
+            "aniso_clearance_mm": float(op.aniso_clearance_mm),
+            "aniso_source": str(op.aniso_source),
+            "aniso_preset": str(op.aniso_preset),
+            "aniso_preset_freq": float(op.aniso_preset_freq),
+            "aniso_image_filename": op.aniso_image_filename,
+            "aniso_mapping_mode": op.aniso_mapping_mode,
+            "aniso_light_azimuth_deg": (
+                float(op.aniso_light_azimuth_deg) if op.aniso_light_azimuth_deg is not None else None
+            ),
+            "aniso_stitch_tol_mm": float(op.aniso_stitch_tol_mm),
+            "aniso_drape_on_relief": bool(op.aniso_drape_on_relief),
         },
         "tool": {
             "tool_type": tool.tool_type.value,
+            "spring_loaded": bool(tool.spring_loaded),
             "diameter": float(tool.diameter),
             "tip_diameter": float(tool.tip_diameter),
             "included_angle_deg": float(tool.included_angle_deg),
@@ -1330,6 +1410,28 @@ def _upgrade_legacy_project_tools(project_tools: List[ToolDefinition]) -> List[T
     return merge_tools_with_library(upgraded_primary, defaults, enrich_missing_presets_from=default_map)
 
 
+def _ensure_builtin_aniso_tools(tools: List[ToolDefinition]) -> bool:
+    """Non-destructively append built-in diamond drag tools if missing from a loaded project/library."""
+    existing_ids = {t.id for t in tools}
+    missing_ids = [tid for tid in ("diamond_drag_rigid", "diamond_drag_spring") if tid not in existing_ids]
+    if not missing_ids:
+        return False
+    default_map = {d.id: d for d in build_default_tools()}
+    used_nums = {t.tool_number for t in tools}
+    added = False
+    for tid in missing_ids:
+        tmpl = default_map.get(tid)
+        if tmpl is None:
+            continue
+        tc = tmpl.model_copy(deep=True)
+        if tc.tool_number in used_nums:
+            tc.tool_number = _next_free_tool_number(used_nums, tc.tool_number)
+        used_nums.add(tc.tool_number)
+        tools.append(tc)
+        added = True
+    return added
+
+
 class WorkspaceSession:
     @staticmethod
     def _is_test_environment() -> bool:
@@ -1358,6 +1460,7 @@ class WorkspaceSession:
         self._global_tools: List[ToolDefinition] = [t.model_copy(deep=True) for t in self.project.tools]
         self.assets: Dict[str, UploadedAsset] = {}
         self.overlay_images: Dict[str, UploadedOverlayImage] = {}
+        self.aniso_images: Dict[str, UploadedOverlayImage] = {}
         self.cached_results: Dict[str, List[OperationResult]] = {}
         self.cam_cache: Dict[str, SideCamCache] = {}
         self._gen_cancel_events: Dict[str, threading.Event] = {}
@@ -1566,9 +1669,10 @@ class WorkspaceSession:
                 return None
             parsed = [ToolDefinition.model_validate(item) for item in items]
             had_missing_cat = _ensure_tool_categories(parsed)
+            had_missing_aniso = _ensure_builtin_aniso_tools(parsed)
             if parsed:
                 self._global_tools = [t.model_copy(deep=True) for t in parsed]
-                if had_missing_cat:
+                if had_missing_cat or had_missing_aniso:
                     self._save_tool_library(parsed)
             return parsed
         except Exception:
@@ -1653,6 +1757,26 @@ class WorkspaceSession:
                             old_bin.unlink()
                     if ov_meta or ov_meta_path.exists():
                         ov_meta_path.write_text(json.dumps(ov_meta, indent=2), encoding="utf-8")
+                aniso_meta_path = target_dir / "aniso_images_meta.json"
+                if sync_assets or (self.aniso_images and not aniso_meta_path.exists()):
+                    aniso_meta = {}
+                    written_aniso_bins = set()
+                    for a_key, a_entry in self.aniso_images.items():
+                        safe_key = re.sub(r"[^A-Za-z0-9_-]", "_", a_key)
+                        a_bin_name = f"aniso_image_{safe_key}.bin"
+                        a_bin_path = target_dir / a_bin_name
+                        a_bin_path.write_bytes(a_entry.raw_bytes)
+                        written_aniso_bins.add(a_bin_name)
+                        aniso_meta[a_key] = {
+                            "filename": a_entry.filename,
+                            "bin_name": a_bin_name,
+                            "sha256": a_entry.sha256,
+                        }
+                    for old_bin in target_dir.glob("aniso_image_*.bin"):
+                        if old_bin.name not in written_aniso_bins:
+                            old_bin.unlink()
+                    if aniso_meta or aniso_meta_path.exists():
+                        aniso_meta_path.write_text(json.dumps(aniso_meta, indent=2), encoding="utf-8")
             except Exception:
                 pass
 
@@ -1707,6 +1831,9 @@ class WorkspaceSession:
 
             if _ensure_tool_categories(self.project.tools):
                 migrated = True
+            if _ensure_builtin_aniso_tools(self.project.tools):
+                migrated = True
+                self._save_tool_library(self.project.tools)
             if has_proj_file and _migrate_project_chamfer_rim(self.project):
                 migrated = True
             if has_proj_file and _migrate_project_sync_operations(self.project, raw_proj_data):
@@ -1761,6 +1888,24 @@ class WorkspaceSession:
                         sha256=info.get("sha256") or hashlib.sha256(ov_raw).hexdigest(),
                         width=int(ow),
                         height=int(oh),
+                    )
+            aniso_meta_path = target_dir / "aniso_images_meta.json"
+            if aniso_meta_path.exists():
+                aniso_meta = json.loads(aniso_meta_path.read_text(encoding="utf-8"))
+                for a_key, info in aniso_meta.items():
+                    a_bin_file = target_dir / info["bin_name"]
+                    if not a_bin_file.exists():
+                        continue
+                    a_raw = a_bin_file.read_bytes()
+                    a_img = decode_image_to_float_array(a_raw)
+                    ah, aw = a_img.shape
+                    self.aniso_images[a_key] = UploadedOverlayImage(
+                        filename=info.get("filename", "aniso.png"),
+                        raw_bytes=a_raw,
+                        decoded_img=a_img,
+                        sha256=info.get("sha256") or hashlib.sha256(a_raw).hexdigest(),
+                        width=int(aw),
+                        height=int(ah),
                     )
             if migrated and has_proj_file:
                 proj_path.write_text(self.project.model_dump_json(indent=2), encoding="utf-8")
@@ -2967,6 +3112,151 @@ def preview_relief(req: PreviewRequest) -> Dict:
     }
 
 
+@app.get("/api/preview/anisotropic-field/{side}")
+def preview_anisotropic_field(
+    side: Literal["obverse", "reverse"],
+    op_id: Optional[str] = Query(None),
+) -> Dict:
+    """
+    Compute fast preview of the anisotropic groove orientation field `theta` in `[0, pi)`,
+    active mask, and effective luminance for the 3D viewport BRDF / Color-Wheel shader.
+    Resolution is capped at <= 256x256 so interactive slider updates stay <150ms.
+    """
+    with SESSION._lock:
+        proj = SESSION.project.model_copy(deep=True)
+    side_setup = proj.obverse if side == "obverse" else proj.reverse
+    ops = proj.operations_obverse if side == "obverse" else proj.operations_reverse
+
+    target_op: Optional[OperationParams] = None
+    if op_id:
+        target_op = next((o for o in ops if o.id == op_id), None)
+    if target_op is None:
+        target_op = next(
+            (o for o in ops if o.enabled and o.strategy == StrategyType.ANISOTROPIC_ENGRAVE),
+            None,
+        )
+
+    # Cap grid to <= 256x256 for instant interactive preview
+    min_dx_for_256 = (float(proj.blank.diameter) + 2.0) / 250.0
+    preview_res = max(float(proj.blank.grid_resolution), min_dx_for_256, 0.08)
+    preview_blank = proj.blank.model_copy(update={"grid_resolution": preview_res})
+    grid = create_coin_grid(preview_blank, max_grid_side=257)
+    norm = SESSION.get_norm_relief(side, grid, project=proj)
+
+    aniso_img_grid: Optional[np.ndarray] = None
+    if target_op is not None and target_op.aniso_source == "image":
+        with SESSION._lock:
+            a_entry = SESSION.aniso_images.get(f"{side}:{target_op.id}")
+        if a_entry is not None:
+            aniso_img_grid = sample_image_relief_transformed(
+                a_entry.decoded_img, grid, setup=side_setup
+            )
+
+    theta, mask_u8, lum = compute_anisotropic_field(
+        norm,
+        grid,
+        side_setup,
+        op=target_op,
+        aniso_image_norm=aniso_img_grid,
+    )
+
+    h, w = theta.shape
+    theta_u8 = np.clip(np.rint(np.mod(theta, math.pi) / math.pi * 255.0), 0, 255).astype(np.uint8)
+    mask_u8_255 = np.where(mask_u8 > 0, 255, 0).astype(np.uint8)
+    lum_u8 = np.clip(np.rint(np.clip(lum, 0.0, 1.0) * 255.0), 0, 255).astype(np.uint8)
+
+    eff_light_az = (
+        float(target_op.aniso_light_azimuth_deg)
+        if (target_op is not None and target_op.aniso_light_azimuth_deg is not None)
+        else float(side_setup.aniso_light_azimuth_deg)
+    )
+    eff_mapping_mode = (
+        target_op.aniso_mapping_mode
+        if (target_op is not None and target_op.aniso_mapping_mode)
+        else side_setup.aniso_mapping_mode
+    )
+
+    return {
+        "width": int(w),
+        "height": int(h),
+        "radius_mm": float(grid.blank_radius),
+        "x_min": float(grid.xs[0]),
+        "x_max": float(grid.xs[-1]),
+        "y_min": float(grid.ys[0]),
+        "y_max": float(grid.ys[-1]),
+        "theta_b64": base64.b64encode(np.ascontiguousarray(theta_u8).tobytes()).decode("ascii"),
+        "mask_b64": base64.b64encode(np.ascontiguousarray(mask_u8_255).tobytes()).decode("ascii"),
+        "luminance_b64": base64.b64encode(np.ascontiguousarray(lum_u8).tobytes()).decode("ascii"),
+        "surface_mode": side_setup.surface_mode,
+        "light_azimuth_deg": eff_light_az,
+        "mapping_mode": eff_mapping_mode,
+        "op_id": target_op.id if target_op is not None else None,
+    }
+
+
+@app.post("/api/upload/aniso-image/{side}/{op_id}")
+async def upload_aniso_image(
+    side: Literal["obverse", "reverse"],
+    op_id: str,
+    file: UploadFile = File(...),
+) -> Dict:
+    """Upload a separate image for hybrid anisotropic engraving (`aniso_source == 'image'`)."""
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Uploaded anisotropic image is empty.")
+    fname = file.filename or "aniso_image.png"
+    ext = fname.lower().rsplit(".", 1)[-1] if "." in fname else ""
+    if ext not in ("png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"):
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported anisotropic image type. Upload .png, .jpg, .webp, .bmp, or .tif/.tiff.",
+        )
+    try:
+        decoded_img = decode_image_to_float_array(raw)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to decode anisotropic image: {exc}") from exc
+
+    ih, iw = decoded_img.shape
+    sha = hashlib.sha256(raw).hexdigest()
+    entry = UploadedOverlayImage(
+        filename=fname,
+        raw_bytes=raw,
+        decoded_img=decoded_img,
+        sha256=sha,
+        width=int(iw),
+        height=int(ih),
+    )
+
+    img8 = np.clip(np.flipud(decoded_img) * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    pil_thumb = Image.fromarray(img8, mode="L")
+    pil_thumb.thumbnail((160, 160))
+    buf = io.BytesIO()
+    pil_thumb.save(buf, format="PNG")
+    thumb_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    store_key = f"{side}:{op_id}"
+    with SESSION._lock:
+        SESSION.aniso_images[store_key] = entry
+        ops = SESSION.project.operations_obverse if side == "obverse" else SESSION.project.operations_reverse
+        for op in ops:
+            if op.id == op_id:
+                op.aniso_source = "image"
+                op.aniso_image_filename = fname
+                break
+        SESSION.invalidate_side_cache(side)
+        SESSION._save_persisted_session(sync_tools_library=False, sync_assets=True)
+
+    return {
+        "ok": True,
+        "side": side,
+        "op_id": op_id,
+        "filename": fname,
+        "width": int(iw),
+        "height": int(ih),
+        "thumbnail_png_b64": thumb_b64,
+    }
+
+
 @app.post("/api/upload-relief")
 async def upload_relief(
     side: Literal["obverse", "reverse", "both"] = Query("obverse"),
@@ -3608,8 +3898,9 @@ def _iter_generate_toolpaths_events(
     def get_fine_env() -> Tuple[CoinGrid, np.ndarray]:
         if cache.fine_grid is None:
             cache.fine_grid = create_coin_grid(proj.blank)
-        if cache.fine_target_z is None:
+        if cache.fine_target_z is None or cache.fine_norm is None:
             fine_norm = SESSION.get_norm_relief(req.side, cache.fine_grid, project=proj)
+            cache.fine_norm = fine_norm
             cache.fine_target_z = build_target_surface_z(fine_norm, cache.fine_grid, side_setup)
         return cache.fine_grid, cache.fine_target_z
 
@@ -3739,6 +4030,14 @@ def _iter_generate_toolpaths_events(
         else:
             op_stock_in = active_stock.copy()
 
+        aniso_img_grid: Optional[np.ndarray] = None
+        if op.strategy == StrategyType.ANISOTROPIC_ENGRAVE and op.aniso_source == "image":
+            aniso_entry = SESSION.aniso_images.get(f"{req.side}:{op.id}")
+            if aniso_entry is not None:
+                aniso_img_grid = sample_image_relief_transformed(
+                    aniso_entry.decoded_img, op_grid, setup=side_setup
+                )
+
         res = plan_operation(
             op=op,
             tool=tool,
@@ -3751,6 +4050,8 @@ def _iter_generate_toolpaths_events(
             later_ops=later_ops_by_idx[i] or None,
             reachability_cache=reachability_cache,
             mesh_tris_coin=mesh_tris_coin,
+            norm_relief=cache.fine_norm if op.strategy == StrategyType.ANISOTROPIC_ENGRAVE else None,
+            aniso_image_norm=aniso_img_grid,
         )
         active_grid = op_grid
         active_stock = res.stock_after
@@ -4203,8 +4504,9 @@ def _iter_import_nc_events(
 
     if cache.fine_grid is None:
         cache.fine_grid = create_coin_grid(proj.blank)
-    if cache.fine_target_z is None:
+    if cache.fine_target_z is None or cache.fine_norm is None:
         fine_norm = SESSION.get_norm_relief(side, cache.fine_grid, project=proj)
+        cache.fine_norm = fine_norm
         cache.fine_target_z = build_target_surface_z(fine_norm, cache.fine_grid, side_setup)
 
     ref_grid = cache.fine_grid
@@ -4376,6 +4678,14 @@ def _iter_import_nc_events(
             else:
                 op_stock_in = active_stock.copy()
 
+            aniso_img_grid: Optional[np.ndarray] = None
+            if op.strategy == StrategyType.ANISOTROPIC_ENGRAVE and op.aniso_source == "image":
+                aniso_entry = SESSION.aniso_images.get(f"{side}:{op.id}")
+                if aniso_entry is not None:
+                    aniso_img_grid = sample_image_relief_transformed(
+                        aniso_entry.decoded_img, op_grid, setup=side_setup
+                    )
+
             res = plan_operation(
                 op=op,
                 tool=tool,
@@ -4388,6 +4698,8 @@ def _iter_import_nc_events(
                 later_ops=later_ops_by_idx[k] or None,
                 reachability_cache=reachability_cache,
                 mesh_tris_coin=mesh_tris_coin,
+                norm_relief=cache.fine_norm if op.strategy == StrategyType.ANISOTROPIC_ENGRAVE else None,
+                aniso_image_norm=aniso_img_grid,
             )
             active_grid = op_grid
             active_stock = res.stock_after
@@ -5039,8 +5351,7 @@ def get_z1_status_endpoint(url: Optional[str] = Query(default=None)) -> Dict[str
     return query_z1_status(resolve_z1_monitor_url(url))
 
 
-@app.post("/api/z1/send-job")
-def send_z1_job_endpoint(req: SendZ1JobRequest) -> Dict[str, Any]:
+def _prepare_z1_job_submission(req: SendZ1JobRequest):
     if req.only_cached:
         side_ops = req.project.operations_obverse if req.side == "obverse" else req.project.operations_reverse
         disabled_ids = {op.id for op in side_ops if not op.enabled}
@@ -5093,8 +5404,24 @@ def send_z1_job_endpoint(req: SendZ1JobRequest) -> Dict[str, Any]:
 
     xmin, ymin, _xmax, _ymax = compute_gcode_xy_bbox(chosen_file.content)
     z_probe_offset_x, z_probe_offset_y = compute_probe_offsets(xmin, ymin, px, py)
-
     base_url = resolve_z1_monitor_url(req.z1_monitor_url)
+    return chosen_file, nc_bytes, px, py, xmin, ymin, z_probe_offset_x, z_probe_offset_y, base_url
+
+
+@app.post("/api/z1/send-job")
+def send_z1_job_endpoint(req: SendZ1JobRequest) -> Dict[str, Any]:
+    (
+        chosen_file,
+        nc_bytes,
+        px,
+        py,
+        xmin,
+        ymin,
+        z_probe_offset_x,
+        z_probe_offset_y,
+        base_url,
+    ) = _prepare_z1_job_submission(req)
+
     result = submit_z1_job(
         base_url=base_url,
         filename=chosen_file.filename,
@@ -5126,6 +5453,80 @@ def send_z1_job_endpoint(req: SendZ1JobRequest) -> Dict[str, Any]:
         "z1_response": result.get("z1_response"),
         "error": result.get("error"),
     }
+
+
+@app.post("/api/z1/send-job-async")
+def send_z1_job_async_endpoint(req: SendZ1JobRequest) -> Dict[str, Any]:
+    (
+        chosen_file,
+        nc_bytes,
+        px,
+        py,
+        xmin,
+        ymin,
+        z_probe_offset_x,
+        z_probe_offset_y,
+        base_url,
+    ) = _prepare_z1_job_submission(req)
+
+    result = start_z1_job_async(
+        base_url=base_url,
+        filename=chosen_file.filename,
+        nc_bytes=nc_bytes,
+        auto_z_probe=bool(req.auto_z_probe),
+        xmin=xmin,
+        ymin=ymin,
+        z_probe_offset_x=z_probe_offset_x,
+        z_probe_offset_y=z_probe_offset_y,
+        auto_blow=bool(req.auto_blow),
+        start=bool(req.start),
+    )
+
+    return {
+        "ok": bool(result["ok"]),
+        "status_code": result.get("status_code"),
+        "job_id": result.get("job_id"),
+        "status": result.get("status"),
+        "stage": result.get("stage"),
+        "filename": chosen_file.filename,
+        "bytes_sent": int(result.get("bytes_sent") or 0),
+        "bytes_total": int(result.get("bytes_total") or len(nc_bytes)),
+        "blocks_done": int(result.get("blocks_done") or 0),
+        "blocks_total": int(result.get("blocks_total") or 0),
+        "pct": float(result.get("pct") or 0.0),
+        "uploaded": bool(result.get("uploaded", False)),
+        "skipped_md5": bool(result.get("skipped_md5", False)),
+        "started": bool(result.get("started", False)),
+        "cancelled": bool(result.get("cancelled", False)),
+        "cancel_requested": bool(result.get("cancel_requested", False)),
+        "cancelable": bool(result.get("cancelable", False)),
+        "probe_mode": req.probe_mode,
+        "probe_x": px,
+        "probe_y": py,
+        "xmin": xmin,
+        "ymin": ymin,
+        "z_probe_offset_x": z_probe_offset_x,
+        "z_probe_offset_y": z_probe_offset_y,
+        "z1_monitor_url": base_url,
+        "z1_response": result.get("z1_response"),
+        "error": result.get("error"),
+    }
+
+
+@app.get("/api/z1/job-status/{job_id}")
+def get_z1_job_status_endpoint(
+    job_id: str,
+    url: Optional[str] = Query(default=None),
+) -> Dict[str, Any]:
+    return poll_z1_job_status(resolve_z1_monitor_url(url), job_id)
+
+
+@app.post("/api/z1/job-cancel/{job_id}")
+def cancel_z1_job_endpoint(
+    job_id: str,
+    url: Optional[str] = Query(default=None),
+) -> Dict[str, Any]:
+    return cancel_z1_job(resolve_z1_monitor_url(url), job_id)
 
 
 def _build_monitor_redirect_url(request: Request) -> str:

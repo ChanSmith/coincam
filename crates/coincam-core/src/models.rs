@@ -8,6 +8,7 @@ pub enum ToolType {
     Ball,
     VEngrave,
     TaperedBall,
+    DiamondDrag,
 }
 
 impl ToolType {
@@ -17,6 +18,7 @@ impl ToolType {
             ToolType::Ball => "ball",
             ToolType::VEngrave => "v_engrave",
             ToolType::TaperedBall => "tapered_ball",
+            ToolType::DiamondDrag => "diamond_drag",
         }
     }
 }
@@ -51,6 +53,7 @@ pub enum StrategyType {
     RestDetail,
     ChamferRim,
     ParametricCurve,
+    AnisotropicEngrave,
 }
 
 impl StrategyType {
@@ -63,6 +66,7 @@ impl StrategyType {
             StrategyType::RestDetail => "rest_detail",
             StrategyType::ChamferRim => "chamfer_rim",
             StrategyType::ParametricCurve => "parametric_curve",
+            StrategyType::AnisotropicEngrave => "anisotropic_engrave",
         }
     }
 }
@@ -345,6 +349,8 @@ pub struct ToolDefinition {
     #[serde(default = "default_0_15_f64")]
     pub default_stepover: f64,
     #[serde(default)]
+    pub spring_loaded: bool,
+    #[serde(default)]
     pub material_presets: HashMap<String, MaterialCutPreset>,
 }
 
@@ -531,6 +537,43 @@ impl Default for OverlayLayer {
     }
 }
 
+fn default_relief() -> String {
+    "relief".to_string()
+}
+fn default_brightness() -> String {
+    "brightness".to_string()
+}
+fn default_180_f64() -> f64 {
+    180.0
+}
+fn default_45_f64() -> f64 {
+    45.0
+}
+fn default_0_70_f64() -> f64 {
+    0.70
+}
+fn default_24_f64() -> f64 {
+    24.0
+}
+fn default_stripe_phasor() -> String {
+    "stripe_phasor".to_string()
+}
+fn default_0_03_f64() -> f64 {
+    0.03
+}
+fn default_0_25_f64() -> f64 {
+    0.25
+}
+fn default_side_input() -> String {
+    "side_input".to_string()
+}
+fn default_sunburst() -> String {
+    "sunburst".to_string()
+}
+fn default_6_f64() -> f64 {
+    6.0
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct SideReliefSetup {
     #[serde(default = "default_true")]
@@ -645,6 +688,35 @@ pub struct SideReliefSetup {
     pub func_overlay_supersample: u32,
     #[serde(default)]
     pub func_overlays: Vec<OverlayLayer>,
+    // Anisotropic Appearance Fabrication fields
+    #[serde(default = "default_relief")]
+    pub surface_mode: String,
+    #[serde(default = "default_brightness")]
+    pub aniso_mapping_mode: String,
+    #[serde(default = "default_90_f64")]
+    pub aniso_light_azimuth_deg: f64,
+    #[serde(default)]
+    pub aniso_angle_min_deg: f64,
+    #[serde(default = "default_180_f64")]
+    pub aniso_angle_max_deg: f64,
+    #[serde(default)]
+    pub aniso_contour_perpendicular: bool,
+    #[serde(default = "default_true")]
+    pub aniso_relight_enabled: bool,
+    #[serde(default = "default_45_f64")]
+    pub aniso_relight_azimuth_deg: f64,
+    #[serde(default = "default_45_f64")]
+    pub aniso_relight_elevation_deg: f64,
+    #[serde(default = "default_0_15_f64")]
+    pub aniso_relight_ambient: f64,
+    #[serde(default = "default_0_70_f64")]
+    pub aniso_relight_diffuse: f64,
+    #[serde(default = "default_0_35_f64")]
+    pub aniso_relight_specular: f64,
+    #[serde(default = "default_24_f64")]
+    pub aniso_relight_shininess: f64,
+    #[serde(default = "default_1_f64")]
+    pub aniso_relight_contrast: f64,
 }
 
 impl SideReliefSetup {
@@ -777,6 +849,20 @@ impl Default for SideReliefSetup {
             func_overlay_tile_mirror: false,
             func_overlay_supersample: 1,
             func_overlays: Vec::new(),
+            surface_mode: default_relief(),
+            aniso_mapping_mode: default_brightness(),
+            aniso_light_azimuth_deg: 90.0,
+            aniso_angle_min_deg: 0.0,
+            aniso_angle_max_deg: 180.0,
+            aniso_contour_perpendicular: false,
+            aniso_relight_enabled: true,
+            aniso_relight_azimuth_deg: 45.0,
+            aniso_relight_elevation_deg: 45.0,
+            aniso_relight_ambient: 0.15,
+            aniso_relight_diffuse: 0.70,
+            aniso_relight_specular: 0.35,
+            aniso_relight_shininess: 24.0,
+            aniso_relight_contrast: 1.0,
         }
     }
 }
@@ -939,6 +1025,35 @@ pub struct OperationParams {
     pub parametric_clip_boundary: bool,
     #[serde(default = "default_throttle")]
     pub parametric_radial_check_mode: String,
+    // Anisotropic Appearance Fabrication operation parameters
+    #[serde(default = "default_stripe_phasor")]
+    pub aniso_algorithm: String,
+    #[serde(default = "default_0_03_f64")]
+    pub aniso_engrave_depth_mm: f64,
+    #[serde(default)]
+    pub aniso_depth_mod_mm: f64,
+    #[serde(default = "default_all")]
+    pub aniso_region_mask: String,
+    #[serde(default = "default_0_08_f64")]
+    pub aniso_field_threshold: f64,
+    #[serde(default = "default_0_25_f64")]
+    pub aniso_clearance_mm: f64,
+    #[serde(default = "default_side_input")]
+    pub aniso_source: String,
+    #[serde(default = "default_sunburst")]
+    pub aniso_preset: String,
+    #[serde(default = "default_6_f64")]
+    pub aniso_preset_freq: f64,
+    #[serde(default)]
+    pub aniso_image_filename: Option<String>,
+    #[serde(default)]
+    pub aniso_mapping_mode: Option<String>,
+    #[serde(default)]
+    pub aniso_light_azimuth_deg: Option<f64>,
+    #[serde(default = "default_0_15_f64")]
+    pub aniso_stitch_tol_mm: f64,
+    #[serde(default = "default_true")]
+    pub aniso_drape_on_relief: bool,
 }
 
 impl Default for OperationParams {
@@ -1001,6 +1116,20 @@ impl Default for OperationParams {
             parametric_max_points: 100_000,
             parametric_clip_boundary: true,
             parametric_radial_check_mode: default_throttle(),
+            aniso_algorithm: default_stripe_phasor(),
+            aniso_engrave_depth_mm: 0.03,
+            aniso_depth_mod_mm: 0.0,
+            aniso_region_mask: default_all(),
+            aniso_field_threshold: 0.08,
+            aniso_clearance_mm: 0.25,
+            aniso_source: default_side_input(),
+            aniso_preset: default_sunburst(),
+            aniso_preset_freq: 6.0,
+            aniso_image_filename: None,
+            aniso_mapping_mode: None,
+            aniso_light_azimuth_deg: None,
+            aniso_stitch_tol_mm: 0.15,
+            aniso_drape_on_relief: true,
         }
     }
 }
@@ -1366,6 +1495,7 @@ fn make_makera_metal_tool(
         default_feed_z: br_fz,
         default_stepdown: br_doc,
         default_stepover: stepover,
+        spring_loaded: false,
         material_presets: presets,
     }
 }

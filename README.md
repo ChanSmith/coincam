@@ -2,18 +2,27 @@
 
 **CoinCAM** is a purpose-built 3D coin relief CAM & circular stock auto-leveling application for the **Makera Z1** (and Carvera / Smoothieware CNCs), designed to eliminate the biggest pain points of Makera Studio when machining fine two-sided coins.
 
+> **Try it now in your browser (no install required):** [**https://chansmith.github.io/coincam/**](https://chansmith.github.io/coincam/) — runs 100% client-side via WebAssembly.
+
 ---
 
 ## Quick Start
 
+### Browser Web App (Zero-Install WASM)
+
+Open [**https://chansmith.github.io/coincam/**](https://chansmith.github.io/coincam/) directly in any modern browser to run CoinCAM locally via WebAssembly with no Python installation required.
+
 ### Launchers (Local vs. LAN)
 
 - **Windows:**
-  - Local only (`127.0.0.1:8420`): run `start_coincam.bat` (or `restart_coincam.bat` to restart without opening a new browser tab).
-  - Local network (`0.0.0.0:8420`): run `start_coincam_lan.bat` (or `restart_coincam.bat --lan`).
+  - Local only (`127.0.0.1:8420`): run `restart_local_only.bat`
+  - Local network (LAN): run `restart_lan.bat`
 - **Linux / macOS:**
-  - Local only (`127.0.0.1:8420`): `./start_coincam.sh`
-  - Local network (`0.0.0.0:8420`): `./start_coincam_lan.sh`
+  - Local only (`127.0.0.1:8420`): `./restart_local_only.sh`
+  - Local network (LAN): `./restart_lan.sh`
+- **LAN Configuration (`lan.config`):**
+  - On first run, `restart_lan.bat` / `restart_lan.sh` automatically creates a gitignored `lan.config` in the repo root defaulting to `HOST=0.0.0.0` and `PORT=8420`.
+  - Edit `lan.config` to bind to a specific LAN IP (e.g. `HOST=192.168.1.50`) or custom port without affecting git status.
 - **Direct Python:**
   ```powershell
   .\.venv\Scripts\python.exe run.py
@@ -53,5 +62,6 @@ CoinCAM also runs completely client-side in the browser using the bundled WebAss
 
 - **Authors:** ChanSmith + Antigravity
 - **License:** Licensed under the [MIT License](LICENSE) (see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for third-party notices).
+- **References:** See [REFERENCES.md](REFERENCES.md) for the academic papers and open-source inspiration behind CoinCAM's Anisotropic Appearance Fabrication.
 
 > *Disclaimer: This is an independent personal project. The views, opinions, and code expressed here are solely those of the authors and do not represent the views, policies, or endorsements of the author's employer.*

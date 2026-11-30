@@ -783,7 +783,19 @@ def build_target_surface_z(
     """
     Convert a [0, 1] normalized relief into physical Z coordinates (mm)
     where Z = 0.0 is top of circular coin blank, and cutting depths are Z <= 0.0.
+    When `setup.surface_mode == "anisotropic"`, returns a flat surface at
+    `-face_depth` (ignoring `top_offset`, since there is no roughing pass to clear
+    `top_offset` on a flat anisotropic blank), while callers retain `norm_relief`
+    as the raw [0, 1] anisotropic scalar field.
     """
+    z_rim_top = -float(setup.face_depth)
+    z_relief_top = -(float(setup.face_depth) + float(setup.top_offset))
+
+    if getattr(setup, "surface_mode", "relief") == "anisotropic":
+        z_surf = np.full(grid.shape, np.float32(z_rim_top), dtype=np.float32)
+        z_surf = np.where(grid.cut_mask, z_surf, np.float32(0.0)).astype(np.float32)
+        return z_surf
+
     rel = norm_relief.copy()
     if setup.invert_z and not setup.has_active_overlays():
         rel = 1.0 - rel
@@ -791,8 +803,6 @@ def build_target_surface_z(
     if setup.smoothing_sigma > 0.05:
         rel = gaussian_filter(rel, sigma=float(setup.smoothing_sigma))
 
-    z_rim_top = -float(setup.face_depth)
-    z_relief_top = -(float(setup.face_depth) + float(setup.top_offset))
     z_bottom = z_relief_top - float(setup.relief_depth)
     z_surf = z_bottom + rel * (z_relief_top - z_bottom)
 

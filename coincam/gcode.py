@@ -530,9 +530,12 @@ def _emit_operation_block(
 
     # Move horizontally to operation entry XY FIRST — strictly before spindle M3 and before any Z descent!
     lines.append(f"G0 X{entry_x:.4f} Y{entry_y:.4f}")
-    lines.append(f"S{int(op.rpm)} M3")
-    if post.spindle_warmup_sec > 0.05:
-        lines.append(f"G4 P{post.spindle_warmup_sec:.1f}")
+    if tool.tool_type == ToolType.DIAMOND_DRAG or int(op.rpm) <= 0:
+        lines.append("M5 ; Spindle OFF (Diamond Drag Bit)")
+    else:
+        lines.append(f"S{int(op.rpm)} M3")
+        if post.spindle_warmup_sec > 0.05:
+            lines.append(f"G4 P{post.spindle_warmup_sec:.1f}")
 
     if is_initial_entry:
         high_z = max(15.0, safe_z)
@@ -1294,7 +1297,10 @@ def parse_coincam_nc_file(nc_text: str) -> ParsedNcFile:
             if cur_op is None:
                 start_new_op()
             assert cur_op is not None
-            cur_op.rpm = max(1000, min(30000, s_val))
+            cur_op.rpm = max(0, min(30000, s_val))
+
+        if 5 in m_codes and cur_op is not None and len(cur_op.xs) == 0 and "diamond drag" in raw_line.lower():
+            cur_op.rpm = 0
 
         if any(m in (0, 2, 5, 30) for m in m_codes) and x_val is None and y_val is None and z_val is None:
             continue

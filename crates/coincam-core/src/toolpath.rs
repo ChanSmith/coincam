@@ -1,3 +1,7 @@
+use crate::anisotropic::{
+    build_region_mask, compute_anisotropic_field, generate_streamline_paths,
+    generate_stripe_phasor_paths, AnisoFieldConfig, RelightParams,
+};
 use crate::geometry::{
     build_target_surface_z, compute_effective_grid_resolution, create_coin_grid, encode_grid_f32_b64,
     CoinGrid,
@@ -283,7 +287,7 @@ pub fn compute_rim_contact_radius(
                 (2.0 * rad * h - h * h).max(0.0).sqrt()
             }
         }
-        ToolType::VEngrave => {
+        ToolType::VEngrave | ToolType::DiamondDrag => {
             let r_tip = (0.5 * tool.tip_diameter).min(r_shank);
             let half_ang = (0.5 * tool.included_angle_deg).max(0.5).to_radians();
             let slope = 1.0 / half_ang.tan();
@@ -2382,7 +2386,7 @@ fn tool_effective_radius_at_depth(tool: &ToolDefinition, depth_h: f64) -> f64 {
                     .max(0.05 * r_shank)
             }
         }
-        ToolType::VEngrave => {
+        ToolType::VEngrave | ToolType::DiamondDrag => {
             let r_tip = (0.5 * tool.tip_diameter).min(r_shank);
             let half_ang = (0.5 * tool.included_angle_deg).max(0.5).to_radians();
             (r_tip + h * half_ang.tan()).min(r_shank).max(0.01)
@@ -3046,6 +3050,246 @@ fn plan_parametric_curve_moves(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn plan_anisotropic_engrave_moves(
+    op: &OperationParams,
+    _tool: &ToolDefinition,
+    target_z: &[f32],
+    grid: &CoinGrid,
+    blank: &BlankSetup,
+    eff_face_depth: f64,
+    side_setup: Option<&SideReliefSetup>,
+    norm_relief: Option<&[f32]>,
+) -> (Vec<ToolpathMove>, Vec<String>) {
+    let w = grid.nx;
+    let h = grid.ny;
+    let n = w * h;
+    let dx = grid.dx;
+    let x0 = grid.xs[0] as f64;
+    let y0 = grid.ys[0] as f64;
+    let mut warnings: Vec<String> = Vec::new();
+
+    if n == 0 || target_z.len() < n {
+        return (Vec::new(), warnings);
+    }
+
+    let is_flat_aniso_side = side_setup.is_some_and(|s| s.surface_mode == "anisotropic");
+    let drape_on_relief = !is_flat_aniso_side && op.aniso_drape_on_relief;
+
+    let relief_depth = side_setup.map(|s| s.relief_depth).unwrap_or(0.8).max(1e-6);
+    let top_offset = side_setup.map(|s| s.top_offset).unwrap_or(0.0);
+    let z_relief_top = -(eff_face_depth + top_offset);
+    let z_bottom = z_relief_top - relief_depth;
+
+    // Use provided normalized scalar relief [0, 1] when available (essential on flat anisotropic
+    // sides where target_z is flat at -face_depth), else reconstruct from target_z.
+    let base_norm: Vec<f32> = if let Some(nr) = norm_relief {
+        if nr.len() == n {
+            nr.to_vec()
+        } else {
+            let mut tmp = vec![0.0_f32; n];
+            for i in 0..n {
+                if grid.cut_mask[i] {
+                    let v = ((target_z[i] as f64 - z_bottom) / relief_depth).clamp(0.0, 1.0);
+                    tmp[i] = v as f32;
+                }
+            }
+            tmp
+        }
+    } else {
+        let mut tmp = vec![0.0_f32; n];
+        for i in 0..n {
+            if grid.cut_mask[i] {
+                let v = ((target_z[i] as f64 - z_bottom) / relief_depth).clamp(0.0, 1.0);
+                tmp[i] = v as f32;
+            }
+        }
+        tmp
+    };
+
+    // Build cut_mask_u8 respecting optional polar/cartesian area mask
+    let mut cut_mask_u8 = vec![0_u8; n];
+    for iy in 0..h {
+        let y = grid.ys[iy] as f64;
+        let row_off = iy * w;
+        for ix in 0..w {
+            let idx = row_off + ix;
+            if !grid.cut_mask[idx] {
+                continue;
+            }
+            if op.area_mask_enabled {
+                let x = grid.xs[ix] as f64;
+                let inside = match op.area_mask_mode {
+                    AreaMaskMode::Cartesian => point_in_cartesian_area_mask(
+                        x,
+                        y,
+                        op.area_mask_x_min,
+                        op.area_mask_x_max,
+                        op.area_mask_y_min,
+                        op.area_mask_y_max,
+                    ),
+                    AreaMaskMode::Polar => point_in_polar_area_mask(
+                        x,
+                        y,
+                        op.area_mask_r_min,
+                        op.area_mask_r_max,
+                        op.area_mask_angle_min_deg,
+                        op.area_mask_angle_max_deg,
+                    ),
+                };
+                if !inside {
+                    continue;
+                }
+            }
+            cut_mask_u8[idx] = 1;
+        }
+    }
+
+    // Build region mask (all / field_only / model_only with Euclidean clearance)
+    let region_mask = if is_flat_aniso_side {
+        cut_mask_u8.clone()
+    } else {
+        build_region_mask(
+            &cut_mask_u8,
+            &base_norm,
+            w,
+            h,
+            dx,
+            &op.aniso_region_mask,
+            op.aniso_field_threshold as f32,
+            op.aniso_clearance_mm as f32,
+        )
+    };
+
+    // Build AnisoFieldConfig from side_setup + per-op overrides
+    let mapping_mode = op
+        .aniso_mapping_mode
+        .clone()
+        .or_else(|| side_setup.map(|s| s.aniso_mapping_mode.clone()))
+        .unwrap_or_else(|| "brightness".to_string());
+    let light_az_deg = op
+        .aniso_light_azimuth_deg
+        .or_else(|| side_setup.map(|s| s.aniso_light_azimuth_deg))
+        .unwrap_or(90.0);
+    let cfg = AnisoFieldConfig {
+        source: op.aniso_source.clone(),
+        preset: op.aniso_preset.clone(),
+        preset_freq: op.aniso_preset_freq,
+        mapping_mode,
+        light_azimuth_deg: light_az_deg,
+        angle_min_deg: side_setup.map(|s| s.aniso_angle_min_deg).unwrap_or(0.0),
+        angle_max_deg: side_setup.map(|s| s.aniso_angle_max_deg).unwrap_or(180.0),
+        contour_perpendicular: side_setup
+            .map(|s| s.aniso_contour_perpendicular)
+            .unwrap_or(false),
+        relight_enabled: side_setup
+            .map(|s| s.aniso_relight_enabled && s.source_type == "mesh")
+            .unwrap_or(false),
+        relight: RelightParams {
+            azimuth_deg: side_setup
+                .map(|s| s.aniso_relight_azimuth_deg)
+                .unwrap_or(45.0),
+            elevation_deg: side_setup
+                .map(|s| s.aniso_relight_elevation_deg)
+                .unwrap_or(45.0),
+            ambient: side_setup.map(|s| s.aniso_relight_ambient).unwrap_or(0.15),
+            diffuse: side_setup.map(|s| s.aniso_relight_diffuse).unwrap_or(0.70),
+            specular: side_setup.map(|s| s.aniso_relight_specular).unwrap_or(0.35),
+            shininess: side_setup
+                .map(|s| s.aniso_relight_shininess)
+                .unwrap_or(24.0),
+            contrast: side_setup.map(|s| s.aniso_relight_contrast).unwrap_or(1.0),
+        },
+        radius_mm: Some(grid.cut_radius()),
+        ..AnisoFieldConfig::default()
+    };
+
+    let (theta, luminance) = compute_anisotropic_field(
+        &base_norm,
+        &region_mask,
+        w,
+        h,
+        dx,
+        if is_flat_aniso_side { 0.0 } else { relief_depth },
+        &cfg,
+    );
+
+    let stepover = op.stepover.max(0.01);
+    let stitch_tol = op.aniso_stitch_tol_mm.max(0.0);
+    let polylines = if op.aniso_algorithm == "streamlines" {
+        generate_streamline_paths(&theta, &region_mask, w, h, dx, stepover, stitch_tol)
+    } else {
+        generate_stripe_phasor_paths(&theta, &region_mask, w, h, dx, stepover, stitch_tol)
+    };
+
+    if polylines.is_empty() {
+        warnings.push("Anisotropic engrave generated no polylines inside the active region mask.".to_string());
+        return (Vec::new(), warnings);
+    }
+
+    let safe_z = blank.safe_z.max(0.5);
+    let skim_clear = blank.skim_clearance.max(0.2);
+    let flat_ref_z = if is_flat_aniso_side {
+        -eff_face_depth
+    } else {
+        z_relief_top
+    };
+    let engrave_depth = op.aniso_engrave_depth_mm.max(0.0);
+    let depth_mod = op.aniso_depth_mod_mm;
+
+    let sample_z_at = |x: f64, y: f64| -> f64 {
+        let base_z = if drape_on_relief {
+            bilinear_sample(target_z, h, w, x0, y0, dx, x, y) as f64
+        } else {
+            flat_ref_z
+        };
+        let lum_v = if depth_mod.abs() > 1e-9 {
+            bilinear_sample(&luminance, h, w, x0, y0, dx, x, y) as f64
+        } else {
+            0.0
+        };
+        base_z - (engrave_depth + depth_mod * lum_v)
+    };
+
+    let mut moves: Vec<ToolpathMove> = Vec::with_capacity(polylines.len() * 8);
+    let mut prev_end: Option<(f64, f64)> = None;
+
+    for poly in &polylines {
+        if poly.len() < 2 {
+            continue;
+        }
+        let (sx, sy) = poly[0];
+        let sz = sample_z_at(sx, sy);
+
+        if let Some((px, py)) = prev_end {
+            let link_max_z = if drape_on_relief {
+                max_z_along_link(target_z, h, w, x0, y0, dx, px, py, sx, sy) as f64
+            } else {
+                flat_ref_z
+            };
+            let travel_z = (link_max_z + skim_clear).min(safe_z);
+            moves.push(ToolpathMove::new(MoveKind::Rapid, px, py, travel_z, ChainRole::Finish));
+            moves.push(ToolpathMove::new(MoveKind::Skim, sx, sy, travel_z, ChainRole::Finish));
+        } else {
+            moves.push(ToolpathMove::new(MoveKind::Rapid, sx, sy, safe_z, ChainRole::Finish));
+        }
+
+        moves.push(ToolpathMove::new(MoveKind::Plunge, sx, sy, sz, ChainRole::Finish));
+
+        for &(px, py) in &poly[1..] {
+            let pz = sample_z_at(px, py);
+            moves.push(ToolpathMove::new(MoveKind::Cut, px, py, pz, ChainRole::Finish));
+        }
+        prev_end = poly.last().copied();
+    }
+
+    if let Some((lx, ly)) = prev_end {
+        moves.push(ToolpathMove::new(MoveKind::Rapid, lx, ly, safe_z, ChainRole::Finish));
+    }
+
+    (moves, warnings)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn plan_operation_async(
     op: &OperationParams,
     tool: &ToolDefinition,
@@ -3058,6 +3302,7 @@ pub async fn plan_operation_async(
     later_ops: Option<&[(OperationParams, ToolDefinition)]>,
     mut reachability_cache: Option<&mut ReachabilityCache>,
     accel: Option<&dyn AsyncComputeAccelerator>,
+    norm_relief: Option<&[f32]>,
 ) -> OperationResult {
     let n_cells = grid.ny * grid.nx;
     let eff_face_depth = if let Some(ss) = side_setup {
@@ -3134,6 +3379,22 @@ pub async fn plan_operation_async(
     let mut direct_moves: Option<Vec<ToolpathMove>> = None;
 
     match op.strategy {
+        StrategyType::AnisotropicEngrave => {
+            let (amoves, warns) = plan_anisotropic_engrave_moves(
+                op,
+                tool,
+                target_z,
+                grid,
+                blank,
+                eff_face_depth,
+                side_setup,
+                norm_relief,
+            );
+            direct_moves = Some(amoves);
+            op_warnings = warns;
+            z_cl = Vec::new();
+            contact_initial = Vec::new();
+        }
         StrategyType::ParametricCurve => {
             let (pmoves, ov_cnt, max_eng, warns) = plan_parametric_curve_moves(
                 op,
@@ -5007,6 +5268,7 @@ pub fn plan_operation(
         later_ops,
         reachability_cache,
         Some(&adapter),
+        None,
     ))
 }
 
@@ -5193,6 +5455,7 @@ pub async fn generate_side_toolpaths_stream_async(
             later_slice,
             Some(&mut reachability_cache),
             accel,
+            Some(norm_relief),
         )
         .await;
         active_stock = res.stock_after.clone();
@@ -5868,6 +6131,7 @@ mod tests {
             default_feed_z: 100.0,
             default_stepdown: 0.1,
             default_stepover: 0.2,
+            spring_loaded: false,
             material_presets: HashMap::new(),
         };
         (blank, grid, target_z, stock_z, tool)
@@ -6082,5 +6346,154 @@ mod tests {
             unthrottled_overload > 0,
             "warn mode should leave non-ramp overloaded moves unthrottled"
         );
+    }
+
+    #[test]
+    fn test_anisotropic_engrave_flat_and_draped() {
+        let blank = BlankSetup {
+            diameter: 12.0,
+            thickness: 3.0,
+            rim_margin: 0.5,
+            grid_resolution: 0.15,
+            safe_z: 5.0,
+            skim_clearance: 0.5,
+            ..BlankSetup::default()
+        };
+        let grid = create_coin_grid(&blank, 201);
+        let n = grid.ny * grid.nx;
+        let mut norm = vec![0.0_f32; n];
+        for iy in 0..grid.ny {
+            let y = grid.ys[iy] as f64;
+            for ix in 0..grid.nx {
+                let x = grid.xs[ix] as f64;
+                if x.hypot(y) < 2.0 {
+                    norm[iy * grid.nx + ix] = 0.8;
+                }
+            }
+        }
+        let mut side = SideReliefSetup::default();
+        side.surface_mode = "anisotropic".to_string();
+        side.face_depth = 0.1;
+        side.top_offset = 0.10;
+        side.relief_depth = 0.5;
+        side.add_coin_rim = false;
+
+        let target_z = build_target_surface_z(&norm, &grid, &side);
+        for (idx, &in_cut) in grid.cut_mask.iter().enumerate() {
+            if in_cut {
+                assert!(
+                    (target_z[idx] - (-0.1_f32)).abs() < 1e-5,
+                    "flat aniso target_z should be -face_depth (-0.1), got {}",
+                    target_z[idx]
+                );
+            }
+        }
+        let stock_z = vec![0.0_f32; n];
+        let tool = ToolDefinition {
+            id: "t_drag".into(),
+            name: "Diamond Drag".into(),
+            tool_number: 19,
+            tool_type: ToolType::DiamondDrag,
+            category: Some(crate::models::ToolCategory::Engraving),
+            diameter: 3.175,
+            tip_diameter: 0.05,
+            included_angle_deg: 120.0,
+            flute_length: 8.0,
+            flutes: 1,
+            default_rpm: 0,
+            default_feed_xy: 600.0,
+            default_feed_z: 150.0,
+            default_stepdown: 0.03,
+            default_stepover: 0.30,
+            spring_loaded: true,
+            material_presets: HashMap::new(),
+        };
+
+        // 1. Flat anisotropic side with stripe_phasor + sunburst preset
+        let op_flat = OperationParams {
+            id: "op_aniso_flat".into(),
+            name: "Sunburst Drag".into(),
+            tool_id: tool.id.clone(),
+            strategy: StrategyType::AnisotropicEngrave,
+            stepover: 0.35,
+            rpm: 0,
+            aniso_algorithm: "stripe_phasor".into(),
+            aniso_source: "preset".into(),
+            aniso_preset: "sunburst".into(),
+            aniso_engrave_depth_mm: 0.05,
+            ..OperationParams::default()
+        };
+        let res_flat = plan_operation(
+            &op_flat,
+            &tool,
+            &target_z,
+            &stock_z,
+            &grid,
+            &blank,
+            side.face_depth,
+            Some(&side),
+            None,
+            None,
+            None,
+        );
+        let cut_moves_flat: Vec<&ToolpathMove> = res_flat
+            .moves
+            .iter()
+            .filter(|m| m.kind == MoveKind::Cut)
+            .collect();
+        assert!(!cut_moves_flat.is_empty());
+        for mv in &cut_moves_flat {
+            assert!(
+                (mv.z - (-0.15)).abs() < 1e-4,
+                "flat aniso cut Z should be -face_depth - engrave_depth = -0.15, got {}",
+                mv.z
+            );
+        }
+
+        // 2. Relief side with streamlines + field_only clearance
+        side.surface_mode = "relief".to_string();
+        let target_z = build_target_surface_z(&norm, &grid, &side);
+        let op_drape = OperationParams {
+            id: "op_aniso_drape".into(),
+            name: "Field Streamlines".into(),
+            tool_id: tool.id.clone(),
+            strategy: StrategyType::AnisotropicEngrave,
+            stepover: 0.35,
+            rpm: 0,
+            aniso_algorithm: "streamlines".into(),
+            aniso_source: "preset".into(),
+            aniso_preset: "concentric".into(),
+            aniso_region_mask: "field_only".into(),
+            aniso_clearance_mm: 0.4,
+            aniso_engrave_depth_mm: 0.03,
+            aniso_drape_on_relief: true,
+            ..OperationParams::default()
+        };
+        let res_drape = plan_operation(
+            &op_drape,
+            &tool,
+            &target_z,
+            &stock_z,
+            &grid,
+            &blank,
+            side.face_depth,
+            Some(&side),
+            None,
+            None,
+            None,
+        );
+        let cut_moves_drape: Vec<&ToolpathMove> = res_drape
+            .moves
+            .iter()
+            .filter(|m| m.kind == MoveKind::Cut)
+            .collect();
+        assert!(!cut_moves_drape.is_empty());
+        for mv in &cut_moves_drape {
+            let r = mv.x.hypot(mv.y);
+            assert!(
+                r >= 2.0,
+                "field_only with clearance should avoid raised center island (r={r})"
+            );
+        }
     }
 }

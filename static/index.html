@@ -19,8 +19,7 @@
     <div class="brand">
       <div class="coin-logo">◎</div>
       <div>
-        <div class="brand-title">CoinCAM <span class="badge-z1">MAKERA Z1</span><span class="badge-z1" id="runtimeModeBadge" style="display:none; margin-left:6px; opacity:0.88; font-weight:600;" title="Active CoinCAM compute backend"></span></div>
-        <div class="brand-sub">Stock-Aware 3D Relief · Probing &amp; Auto-Leveling</div>
+        <div class="brand-title">CoinCAM<span class="badge-z1" id="runtimeModeBadge" style="display:none; margin-left:6px; opacity:0.88; font-weight:600;" title="Active CoinCAM compute backend"></span></div>
       </div>
     </div>
 
@@ -231,12 +230,112 @@
         </div>
 
         <div class="card">
-          <div class="card-title">3D Relief Source — <span id="reliefSideLabel">OBVERSE</span></div>
+          <div class="row-between" style="margin-bottom:8px; gap:8px;">
+            <div class="card-title" style="margin:0;">Side Design — <span id="reliefSideLabel">OBVERSE</span></div>
+          </div>
+          <div class="surface-mode-toggle" id="surfaceModeToggle" role="tablist" aria-label="Side Surface Mode">
+            <button type="button" class="surface-mode-btn active" data-surface-mode="relief" title="Standard 3D sculptural relief coin">3D Relief</button>
+            <button type="button" class="surface-mode-btn" data-surface-mode="anisotropic" title="Flat coin surface with directional micro-grooves that create light-reactive metallic shading">✦ Flat Anisotropic</button>
+          </div>
           <div class="row-between" style="margin-bottom:6px; flex-wrap:wrap;">
             <div class="source-badge" id="currentSourceBadge" style="margin-bottom:0;">Procedural Medallion</div>
             <button type="button" class="btn btn-ghost btn-xs" id="btnReplaceKeepSettings" style="display:none;" title="Swap or relocate model/image file without resetting scale, position, rotation, or depth settings">📍 Replace File (Keep Settings)</button>
           </div>
           <div class="muted-note" id="sourceCoverageInfo" style="margin-top:0;"></div>
+
+          <!-- Anisotropic Appearance Panel (shown in Flat Anisotropic mode) -->
+          <div class="transform-box aniso-appearance-panel" id="anisoAppearancePanel" style="display:none;">
+            <div class="row-between" style="margin-bottom:6px;">
+              <span class="sub-heading" style="margin:0;">✦ Anisotropic Appearance</span>
+              <button type="button" class="btn btn-accent btn-xs" id="btnSetFlatAnisoOps" title="Configure Face Top + Anisotropic Engrave (Rigid Diamond Drag @ 0.03 mm) + optional Chamfer Rim">Set Flat Anisotropic Ops</button>
+            </div>
+            <div class="aniso-ops-suggest" id="anisoOpsSuggestBanner" style="display:none;">
+              <span>Current operations include 3D relief passes. Switch to a clean Flat Anisotropic stack?</span>
+              <button type="button" class="btn btn-accent btn-xs" id="btnApplySuggestedAnisoOps">Apply Stack</button>
+            </div>
+
+            <label class="field">
+              <span>Mapping Mode <span class="help-tip" data-tip="How the input image, 3D model, or function maps to micro-groove orientation angles: Brightness → Shading creates photorealistic directional luster; Direct Angle maps intensity linearly to groove angle; Edge / Contour Flow aligns grooves with image contours.">?</span></span>
+              <select id="anisoMappingMode">
+                <option value="brightness">Brightness → Shading (Inria)</option>
+                <option value="direct_angle">Direct Angle</option>
+                <option value="contour_flow">Edge / Contour Flow</option>
+              </select>
+            </label>
+
+            <div class="slider-field" id="anisoLightAzRow">
+              <div class="row-between">
+                <span>Target Light Azimuth (°) <span class="help-tip" data-tip="Nominal viewing/lighting direction for which the engraved metallic shading appears brightest in bright regions.">?</span></span>
+                <input type="number" id="anisoLightAzimuthNum" step="1" min="0" max="360" value="90" class="mini-num" />
+              </div>
+              <input type="range" id="anisoLightAzimuthRange" min="0" max="360" step="1" value="90" />
+            </div>
+
+            <div class="grid-2" id="anisoDirectAngleRow" style="display:none;">
+              <label class="field" style="margin-bottom:4px;">
+                <span>Angle Min (°) <span class="help-tip" data-tip="Groove angle in degrees for dark (0.0) regions.">?</span></span>
+                <input type="number" id="anisoAngleMin" step="1" min="0" max="180" value="0" />
+              </label>
+              <label class="field" style="margin-bottom:4px;">
+                <span>Angle Max (°) <span class="help-tip" data-tip="Groove angle in degrees for bright (1.0) regions.">?</span></span>
+                <input type="number" id="anisoAngleMax" step="1" min="0" max="180" value="180" />
+              </label>
+            </div>
+
+            <div id="anisoContourFlowRow" style="display:none; margin-bottom:4px;">
+              <label class="check-row" style="margin-top:0;">
+                <input type="checkbox" id="anisoContourPerp" />
+                <span>Perpendicular to Contours <span class="help-tip" data-tip="Orient grooves across gradient contours instead of following along them.">?</span></span>
+              </label>
+            </div>
+
+            <!-- 3D Model Relighting Shader sub-panel -->
+            <div class="aniso-relight-box" id="anisoRelightBox">
+              <div class="row-between">
+                <label class="check-row" style="margin:0;">
+                  <input type="checkbox" id="anisoRelightEnabled" checked />
+                  <span class="sub-heading" style="margin:0;">3D Model Relighting Shader <span class="help-tip" data-tip="Applies Blinn-Phong virtual lighting to 3D STL/OBJ meshes or heightmaps before converting brightness to anisotropic groove angles.">?</span></span>
+                </label>
+                <button type="button" class="btn btn-ghost btn-xs" id="btnToggleAnisoRelight" aria-expanded="false">▸</button>
+              </div>
+              <div class="aniso-relight-body" id="anisoRelightBody" style="display:none;">
+                <div class="grid-2">
+                  <label class="field" style="margin-bottom:4px;">
+                    <span>Light Azimuth (°)</span>
+                    <input type="number" id="anisoRelightAzimuth" step="1" min="0" max="360" value="45" />
+                  </label>
+                  <label class="field" style="margin-bottom:4px;">
+                    <span>Light Elevation (°)</span>
+                    <input type="number" id="anisoRelightElevation" step="1" min="5" max="90" value="45" />
+                  </label>
+                </div>
+                <div class="grid-3">
+                  <label class="field" style="margin-bottom:4px;">
+                    <span>Ambient</span>
+                    <input type="number" id="anisoRelightAmbient" step="0.05" min="0" max="1" value="0.15" />
+                  </label>
+                  <label class="field" style="margin-bottom:4px;">
+                    <span>Diffuse</span>
+                    <input type="number" id="anisoRelightDiffuse" step="0.05" min="0" max="2" value="0.70" />
+                  </label>
+                  <label class="field" style="margin-bottom:4px;">
+                    <span>Specular</span>
+                    <input type="number" id="anisoRelightSpecular" step="0.05" min="0" max="2" value="0.35" />
+                  </label>
+                </div>
+                <div class="grid-2">
+                  <label class="field" style="margin-bottom:0;">
+                    <span>Shininess</span>
+                    <input type="number" id="anisoRelightShininess" step="1" min="1" max="128" value="24" />
+                  </label>
+                  <label class="field" style="margin-bottom:0;">
+                    <span>Contrast</span>
+                    <input type="number" id="anisoRelightContrast" step="0.05" min="0.2" max="3" value="1.0" />
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
 
           <input type="file" id="relocateFileInput" accept=".stl,.obj,.png,.tif,.tiff,.jpg,.jpeg,.webp" hidden />
           <div class="missing-model-banner" id="missingModelBanner" style="display:none;">
@@ -1000,6 +1099,32 @@
         </div>
       </div>
 
+      <!-- Interactive Anisotropic Metallic BRDF Preview Bar -->
+      <div class="aniso-viewport-bar" id="anisoViewportBar" style="display:none;">
+        <div class="aniso-vp-modes" id="anisoPreviewModeToggle" role="tablist" aria-label="Anisotropic Preview Mode">
+          <button type="button" class="pill active" data-aniso-mode="brdf" title="Real-time brushed-metal Kajiya-Kay / anisotropic GGX reflection">✦ Anisotropic Shimmer (BRDF)</button>
+          <button type="button" class="pill" data-aniso-mode="colorwheel" title="Visualize groove orientation angles (0°–180°) as smooth HSV hue">◎ Orientation Color-Wheel</button>
+          <button type="button" class="pill" data-aniso-mode="standard" title="Standard 3D PBR metallic view">Standard 3D</button>
+        </div>
+        <div class="aniso-vp-sliders" id="anisoVpSliders">
+          <label class="aniso-vp-slider" title="Sweep virtual light direction around the coin to inspect brushed-metal shimmer">
+            <span>Light Az</span>
+            <input type="range" id="anisoViewLightAz" min="0" max="360" step="1" value="90" />
+            <span class="aniso-vp-val" id="anisoViewLightAzVal">90°</span>
+          </label>
+          <label class="aniso-vp-slider" title="Tilt virtual light elevation angle">
+            <span>Light El</span>
+            <input type="range" id="anisoViewLightEl" min="5" max="88" step="1" value="42" />
+            <span class="aniso-vp-val" id="anisoViewLightElVal">42°</span>
+          </label>
+          <label class="aniso-vp-slider" title="Adjust brushed-metal specular sharpness and shimmer contrast">
+            <span>Contrast</span>
+            <input type="range" id="anisoViewContrast" min="0.2" max="2.5" step="0.05" value="1.15" />
+            <span class="aniso-vp-val" id="anisoViewContrastVal">1.15</span>
+          </label>
+        </div>
+      </div>
+
       <!-- Non-blocking Streaming Generation Progress Bar -->
       <div class="gen-progress-bar" id="genProgressBar" style="display:none;">
         <div class="gen-progress-header">
@@ -1242,11 +1367,23 @@
           </div>
         </div>
 
+        <div class="z1-upload-progress" id="z1UploadProgress" style="display:none;" aria-live="polite">
+          <div class="z1-upload-progress-head">
+            <span class="z1-upload-stage" id="z1UploadStage">Preparing upload…</span>
+            <span class="z1-upload-pct" id="z1UploadPct">0%</span>
+          </div>
+          <div class="z1-upload-bar-track">
+            <div class="z1-upload-bar-fill" id="z1UploadBarFill" style="width:0%;"></div>
+          </div>
+          <div class="z1-upload-meta" id="z1UploadMeta"></div>
+        </div>
+
         <div class="z1-send-feedback" id="z1SendFeedback" style="display:none;" role="status" aria-live="polite"></div>
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-secondary" id="btnCloseZ1SendModal2">Close</button>
         <div class="row-gap modal-footer-actions">
+          <button type="button" class="btn btn-danger" id="btnZ1CancelUpload" style="display:none;" disabled title="Cancel active .NC upload to Makera Z1">✕ Cancel Upload</button>
           <button type="button" class="btn btn-primary" id="btnZ1UploadOnly" disabled title="Upload .NC file to Z1 SD card without starting playback">⬆ Upload Only</button>
           <button type="button" class="btn btn-z1-run" id="btnZ1UploadAndRun" disabled title="Upload .NC file and start machining on Makera Z1 (requires machine Idle)">▶ Upload &amp; Run</button>
         </div>

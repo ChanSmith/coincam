@@ -224,6 +224,7 @@ fn test_stamp_toolpath_and_accelerator_fallback() {
         default_feed_z: 100.0,
         default_stepdown: 0.1,
         default_stepover: 0.1,
+        spring_loaded: false,
         material_presets: Default::default(),
     };
     let params = extract_tool_profile_params(&ball, 0.0);

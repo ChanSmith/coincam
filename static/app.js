@@ -75,6 +75,7 @@ const STRATEGY_LABELS = {
   rest_detail: "Detail",
   chamfer_rim: "Rim Chamfer",
   parametric_curve: "Parametric",
+  anisotropic_engrave: "Anisotropic",
 };
 
 function isRadialStrategy(strategy) {
@@ -154,6 +155,10 @@ const state = {
     checked: false,
   },
   z1Sending: false,
+  z1ActiveJobId: null,
+  z1ActiveJobMonitorUrl: null,
+  z1CancelRequested: false,
+  z1ActiveJobCancelable: false,
   z1ModalSource: "topbar",
   activeExportFilter: null,
   exportZeroAtPostFacingRim: false,
@@ -170,6 +175,16 @@ const state = {
   timelinePlaying: false,
   timelineLastTs: 0,
   timelineRafId: null,
+  anisoPreviewMode: "brdf", // "brdf" | "colorwheel" | "standard"
+  anisoViewLightAz: 90.0,
+  anisoViewLightEl: 42.0,
+  anisoViewContrast: 1.15,
+  anisoField: null,
+  anisoFieldTimer: null,
+  anisoFieldInFlight: false,
+  anisoFieldQueued: false,
+  anisoShaderMat: null,
+  anisoRelightExpanded: false,
 };
 
 function decodeFloat32B64(b64) {
@@ -178,6 +193,129 @@ function decodeFloat32B64(b64) {
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return new Float32Array(bytes.buffer);
+}
+
+function decodeUint8B64(b64) {
+  if (!b64) return new Uint8Array(0);
+  if (b64 instanceof Uint8Array) return b64;
+  if (Array.isArray(b64)) return new Uint8Array(b64);
+  const bin = atob(String(b64));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+function defaultAnisoDepthForTool(tool) {
+  if (tool && tool.tool_type === "diamond_drag") {
+    return tool.spring_loaded ? 0.50 : 0.03;
+  }
+  return 0.05;
+}
+
+function normalizeSideAnisoFields(s) {
+  if (!s) return;
+  if (s.surface_mode !== "anisotropic") s.surface_mode = "relief";
+  if (!["brightness", "direct_angle", "contour_flow"].includes(s.aniso_mapping_mode)) {
+    s.aniso_mapping_mode = "brightness";
+  }
+  s.aniso_light_azimuth_deg = parseNum(s.aniso_light_azimuth_deg, 90.0);
+  s.aniso_angle_min_deg = parseNum(s.aniso_angle_min_deg, 0.0);
+  s.aniso_angle_max_deg = parseNum(s.aniso_angle_max_deg, 180.0);
+  s.aniso_contour_perpendicular = Boolean(s.aniso_contour_perpendicular);
+  s.aniso_relight_enabled = s.aniso_relight_enabled !== false;
+  s.aniso_relight_azimuth_deg = parseNum(s.aniso_relight_azimuth_deg, 45.0);
+  s.aniso_relight_elevation_deg = parseNum(s.aniso_relight_elevation_deg, 45.0);
+  s.aniso_relight_ambient = parseNum(s.aniso_relight_ambient, 0.15);
+  s.aniso_relight_diffuse = parseNum(s.aniso_relight_diffuse, 0.70);
+  s.aniso_relight_specular = parseNum(s.aniso_relight_specular, 0.35);
+  s.aniso_relight_shininess = parseNum(s.aniso_relight_shininess, 24.0);
+  s.aniso_relight_contrast = parseNum(s.aniso_relight_contrast, 1.0);
+}
+
+function normalizeOpAnisoFields(op) {
+  if (!op) return;
+  if (!["stripe_phasor", "streamlines"].includes(op.aniso_algorithm)) {
+    op.aniso_algorithm = "stripe_phasor";
+  }
+  op.aniso_engrave_depth_mm = parseNum(op.aniso_engrave_depth_mm, 0.03);
+  op.aniso_depth_mod_mm = parseNum(op.aniso_depth_mod_mm, 0.0);
+  if (!["all", "field_only", "model_only"].includes(op.aniso_region_mask)) {
+    op.aniso_region_mask = "all";
+  }
+  op.aniso_field_threshold = parseNum(op.aniso_field_threshold, 0.08);
+  op.aniso_clearance_mm = parseNum(op.aniso_clearance_mm, 0.25);
+  if (!["side_input", "preset", "image"].includes(op.aniso_source)) {
+    op.aniso_source = "side_input";
+  }
+  if (!["sunburst", "concentric", "swirl", "wave", "checker", "guilloche"].includes(op.aniso_preset)) {
+    op.aniso_preset = "sunburst";
+  }
+  op.aniso_preset_freq = parseNum(op.aniso_preset_freq, 6.0);
+  if (op.aniso_image_filename === undefined) op.aniso_image_filename = null;
+  if (op.aniso_mapping_mode === undefined) op.aniso_mapping_mode = null;
+  if (op.aniso_light_azimuth_deg === undefined) op.aniso_light_azimuth_deg = null;
+  op.aniso_stitch_tol_mm = parseNum(op.aniso_stitch_tol_mm, 0.15);
+  op.aniso_drape_on_relief = op.aniso_drape_on_relief !== false;
+}
+
+function ensureDiamondDragTools(project) {
+  if (!project || !Array.isArray(project.tools)) return;
+  const maxSlot = project.tools.reduce((m, t) => Math.max(m, parseNum(t.tool_number, 0)), 0);
+  let nextSlot = Math.min(99, maxSlot + 1);
+  const ensureOne = (spec) => {
+    if (!project.tools.some((t) => t.id === spec.id)) {
+      project.tools.push({ ...spec, tool_number: nextSlot });
+      nextSlot = Math.min(99, nextSlot + 1);
+    }
+  };
+  ensureOne({
+    id: "diamond_drag_rigid",
+    name: "Diamond Drag (Rigid / Non-Spring)",
+    category: "engraving",
+    tool_type: "diamond_drag",
+    spring_loaded: false,
+    diameter: 3.175,
+    tip_diameter: 0.05,
+    included_angle_deg: 120.0,
+    flute_length: 10.0,
+    flutes: 1,
+    default_rpm: 0,
+    default_feed_xy: 350.0,
+    default_feed_z: 100.0,
+    default_stepdown: 0.03,
+    default_stepover: 0.08,
+    material_presets: {
+      aluminum: { rpm: 0, feed_xy: 420.0, feed_z: 120.0, stepdown: 0.03, stepover: 0.08 },
+      brass: { rpm: 0, feed_xy: 350.0, feed_z: 100.0, stepdown: 0.03, stepover: 0.08 },
+      copper: { rpm: 0, feed_xy: 320.0, feed_z: 90.0, stepdown: 0.03, stepover: 0.08 },
+      silver: { rpm: 0, feed_xy: 340.0, feed_z: 100.0, stepdown: 0.03, stepover: 0.08 },
+      gold: { rpm: 0, feed_xy: 340.0, feed_z: 100.0, stepdown: 0.03, stepover: 0.08 },
+    },
+  });
+  ensureOne({
+    id: "diamond_drag_spring",
+    name: "Diamond Drag (Spring-Loaded)",
+    category: "engraving",
+    tool_type: "diamond_drag",
+    spring_loaded: true,
+    diameter: 3.175,
+    tip_diameter: 0.05,
+    included_angle_deg: 120.0,
+    flute_length: 10.0,
+    flutes: 1,
+    default_rpm: 0,
+    default_feed_xy: 400.0,
+    default_feed_z: 120.0,
+    default_stepdown: 0.50,
+    default_stepover: 0.08,
+    material_presets: {
+      aluminum: { rpm: 0, feed_xy: 450.0, feed_z: 140.0, stepdown: 0.50, stepover: 0.08 },
+      brass: { rpm: 0, feed_xy: 400.0, feed_z: 120.0, stepdown: 0.50, stepover: 0.08 },
+      copper: { rpm: 0, feed_xy: 360.0, feed_z: 100.0, stepdown: 0.50, stepover: 0.08 },
+      silver: { rpm: 0, feed_xy: 380.0, feed_z: 110.0, stepdown: 0.50, stepover: 0.08 },
+      gold: { rpm: 0, feed_xy: 380.0, feed_z: 110.0, stepdown: 0.50, stepover: 0.08 },
+    },
+  });
 }
 
 function escapeHtml(val) {
@@ -276,6 +414,7 @@ function getToolCategory(t) {
   }
   if (t.tool_type === "flat") return "end_mill";
   if (t.tool_type === "ball" || t.tool_type === "tapered_ball") return "ball_nose";
+  if (t.tool_type === "diamond_drag") return "engraving";
   if (t.tool_type === "v_engrave") {
     if (
       String(t.name || "").toLowerCase().includes("chamfer") ||
@@ -292,6 +431,9 @@ function formatToolGeometryTag(t) {
   const d = fmtCompactNum(t.diameter, 3.175);
   if (t.tool_type === "flat") return `Flat Ø${d}`;
   if (t.tool_type === "ball") return `Ball Ø${d}`;
+  if (t.tool_type === "diamond_drag") {
+    return t.spring_loaded ? "Diamond Drag (Spring)" : "Diamond Drag (Rigid)";
+  }
   const ang = fmtCompactNum(t.included_angle_deg, 30);
   const tip = fmtCompactNum(t.tip_diameter, 0.1);
   if (t.tool_type === "v_engrave") {
@@ -1030,8 +1172,308 @@ function buildPolarSimulatedRimMesh({
   return new THREE.Mesh(geom, mat);
 }
 
+function shouldShowAnisoViewport() {
+  if (!state.project) return false;
+  const s = getSideSetup();
+  if (s && s.surface_mode === "anisotropic") return true;
+  const ops = getSideOps();
+  return ops.some((o) => o && o.enabled && o.strategy === "anisotropic_engrave");
+}
+
+function getActiveAnisoPreviewOpId() {
+  const ops = getSideOps();
+  if (state.activeStage && state.activeStage !== "target" && state.activeStage !== "blank") {
+    const stageOp = ops.find((o) => o && o.id === state.activeStage && o.strategy === "anisotropic_engrave");
+    if (stageOp) return stageOp.id;
+  }
+  const enabledAniso = ops.find((o) => o && o.enabled && o.strategy === "anisotropic_engrave");
+  return enabledAniso ? enabledAniso.id : null;
+}
+
+function updateAnisoViewportBarUI() {
+  const bar = document.getElementById("anisoViewportBar");
+  if (!bar) return;
+  const visible = shouldShowAnisoViewport();
+  bar.style.display = visible ? "flex" : "none";
+  if (!visible) return;
+
+  const modeWrap = document.getElementById("anisoPreviewModeToggle");
+  if (modeWrap) {
+    modeWrap.querySelectorAll("button[data-aniso-mode]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.anisoMode === state.anisoPreviewMode);
+    });
+  }
+  const slidersWrap = document.getElementById("anisoVpSliders");
+  if (slidersWrap) {
+    slidersWrap.style.display = state.anisoPreviewMode === "brdf" ? "flex" : "none";
+  }
+  const azEl = document.getElementById("anisoViewLightAz");
+  const azVal = document.getElementById("anisoViewLightAzVal");
+  if (azEl) azEl.value = String(Math.round(state.anisoViewLightAz));
+  if (azVal) azVal.textContent = `${Math.round(state.anisoViewLightAz)}°`;
+
+  const elEl = document.getElementById("anisoViewLightEl");
+  const elVal = document.getElementById("anisoViewLightElVal");
+  if (elEl) elEl.value = String(Math.round(state.anisoViewLightEl));
+  if (elVal) elVal.textContent = `${Math.round(state.anisoViewLightEl)}°`;
+
+  const cEl = document.getElementById("anisoViewContrast");
+  const cVal = document.getElementById("anisoViewContrastVal");
+  if (cEl) cEl.value = String(state.anisoViewContrast);
+  if (cVal) cVal.textContent = Number(state.anisoViewContrast).toFixed(2);
+}
+
+function updateAnisoShaderUniforms() {
+  const mat = state.anisoShaderMat;
+  if (!mat || !mat.uniforms) return;
+  mat.uniforms.uMode.value = state.anisoPreviewMode === "colorwheel" ? 1 : 0;
+  mat.uniforms.uLightAz.value = (state.anisoViewLightAz * Math.PI) / 180.0;
+  mat.uniforms.uLightEl.value = (state.anisoViewLightEl * Math.PI) / 180.0;
+  mat.uniforms.uContrast.value = state.anisoViewContrast;
+  mat.uniformsNeedUpdate = true;
+}
+
+function buildAnisotropicCoinShaderMaterial(field, matCfg, coinRadius) {
+  const w = Math.max(2, Number(field?.width) || 0);
+  const h = Math.max(2, Number(field?.height) || 0);
+  const thetaU8 = field?.theta_u8 || decodeUint8B64(field?.theta_b64);
+  const maskU8 = field?.mask_u8 || decodeUint8B64(field?.mask_b64);
+  const lumU8 = field?.luminance_u8 || decodeUint8B64(field?.luminance_b64);
+  if (!thetaU8 || thetaU8.length < w * h) return null;
+
+  // Pack (0.5 + 0.5*cos(2*theta), 0.5 + 0.5*sin(2*theta), mask, luminance) into RGBA
+  // so hardware LinearFilter interpolates groove angles smoothly without 0/PI seam artifacts!
+  const packed = new Uint8Array(w * h * 4);
+  const hasMask = maskU8 && maskU8.length >= w * h;
+  const hasLum = lumU8 && lumU8.length >= w * h;
+  for (let i = 0; i < w * h; i++) {
+    const theta = (thetaU8[i] / 255.0) * Math.PI;
+    const twoTheta = theta * 2.0;
+    const o = i * 4;
+    packed[o] = Math.max(0, Math.min(255, Math.round((0.5 + 0.5 * Math.cos(twoTheta)) * 255)));
+    packed[o + 1] = Math.max(0, Math.min(255, Math.round((0.5 + 0.5 * Math.sin(twoTheta)) * 255)));
+    packed[o + 2] = hasMask ? (maskU8[i] > 0 ? 255 : 0) : 255;
+    packed[o + 3] = hasLum ? lumU8[i] : 180;
+  }
+
+  const tex = new THREE.DataTexture(packed, w, h, THREE.RGBAFormat, THREE.UnsignedByteType);
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.flipY = false;
+  tex.needsUpdate = true;
+
+  const fieldRadius = Math.max(0.5, Number(field?.radius_mm) || coinRadius || 20.0);
+  const xMin = Number.isFinite(Number(field?.x_min)) ? Number(field.x_min) : -fieldRadius;
+  const xMax = Number.isFinite(Number(field?.x_max)) ? Number(field.x_max) : fieldRadius;
+  const yMin = Number.isFinite(Number(field?.y_min)) ? Number(field.y_min) : -fieldRadius;
+  const yMax = Number.isFinite(Number(field?.y_max)) ? Number(field.y_max) : fieldRadius;
+  const baseColor = matCfg?.base ? matCfg.base.clone() : new THREE.Color(0xd9a84e);
+
+  const mat = new THREE.ShaderMaterial({
+    side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
+    uniforms: {
+      uAnisoTex: { value: tex },
+      uAnisoBounds: { value: new THREE.Vector4(xMin, xMax, yMin, yMax) },
+      uAnisoSize: { value: new THREE.Vector2(w, h) },
+      uBaseColor: { value: baseColor },
+      uMetalness: { value: matCfg?.metalness ?? 0.65 },
+      uRoughness: { value: matCfg?.roughness ?? 0.32 },
+      uLightAz: { value: (state.anisoViewLightAz * Math.PI) / 180.0 },
+      uLightEl: { value: (state.anisoViewLightEl * Math.PI) / 180.0 },
+      uContrast: { value: state.anisoViewContrast },
+      uMode: { value: state.anisoPreviewMode === "colorwheel" ? 1 : 0 },
+    },
+    vertexShader: `
+      attribute vec3 color;
+      varying vec3 vColor;
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+      void main() {
+        vColor = color;
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
+        vWorldNormal = normalize(mat3(modelMatrix) * normal);
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: `
+      uniform sampler2D uAnisoTex;
+      uniform vec4 uAnisoBounds;
+      uniform vec2 uAnisoSize;
+      uniform vec3 uBaseColor;
+      uniform float uMetalness;
+      uniform float uRoughness;
+      uniform float uLightAz;
+      uniform float uLightEl;
+      uniform float uContrast;
+      uniform int uMode;
+
+      varying vec3 vColor;
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+
+      vec3 hsv2rgb(vec3 c) {
+        vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+        vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+        return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+      }
+
+      void main() {
+        vec3 N = normalize(vWorldNormal);
+        if (!gl_FrontFacing) N = -N;
+        vec3 V = normalize(cameraPosition - vWorldPos);
+
+        // Primary controllable virtual light + subtle cool fill light
+        vec3 L = normalize(vec3(
+          cos(uLightEl) * cos(uLightAz),
+          cos(uLightEl) * sin(uLightAz),
+          sin(uLightEl)
+        ));
+        vec3 L2 = normalize(vec3(-L.x * 0.65, -L.y * 0.65, 0.72));
+        vec3 H = normalize(L + V);
+        vec3 H2 = normalize(L2 + V);
+
+        float ndl = max(dot(N, L), 0.0);
+        float ndl2 = max(dot(N, L2), 0.0);
+        float ndv = max(dot(N, V), 0.02);
+        float ndh = max(dot(N, H), 0.0);
+        float ndh2 = max(dot(N, H2), 0.0);
+
+        // Isotropic PBR-like metallic shading (for raised 3D relief outside mask on hybrid coins)
+        vec3 metalTint = mix(vec3(1.0), uBaseColor, uMetalness);
+        float isoExp = mix(12.0, 72.0, clamp(1.0 - uRoughness, 0.0, 1.0));
+        float isoSpec = pow(ndh, isoExp) * (0.55 + 0.55 * uMetalness)
+                      + pow(ndh2, isoExp * 0.5) * 0.18;
+        vec3 isoColor = vColor * (0.24 + 0.68 * ndl + 0.20 * ndl2) + metalTint * isoSpec * 0.72;
+
+        // Sample orientation field at exact coin world XY using grid bounds (x_min, x_max, y_min, y_max)
+        // with half-texel center alignment so the BRDF texture aligns sub-pixel with the coin geometry & rim.
+        vec2 uvNorm = (vWorldPos.xy - uAnisoBounds.xz) / max(uAnisoBounds.yw - uAnisoBounds.xz, vec2(1e-5));
+        float inBounds = step(0.0, uvNorm.x) * step(uvNorm.x, 1.0) * step(0.0, uvNorm.y) * step(uvNorm.y, 1.0);
+        vec2 uv = (0.5 + clamp(uvNorm, 0.0, 1.0) * (uAnisoSize - 1.0)) / uAnisoSize;
+        vec4 f = texture2D(uAnisoTex, uv);
+        vec2 cs2 = f.rg * 2.0 - 1.0;
+        float theta = 0.5 * atan(cs2.y, cs2.x);
+        if (theta < 0.0) theta += 3.14159265;
+        float mask = smoothstep(0.15, 0.85, f.b) * inBounds;
+
+        if (uMode == 1) {
+          // Orientation Color-Wheel: map theta in [0, PI] smoothly to HSV hue (2*theta / 2*PI)
+          float hue = fract(theta / 3.14159265);
+          vec3 wheel = hsv2rgb(vec3(hue, 0.82, 0.88)) * (0.72 + 0.28 * ndl);
+          gl_FragColor = vec4(mix(isoColor, wheel, mask), 1.0);
+          return;
+        }
+
+        // Kajiya-Kay / anisotropic GGX brushed-metal reflection
+        // Project groove tangent T0 = (cos(theta), sin(theta), 0) onto surface normal N
+        vec3 T0 = vec3(cos(theta), sin(theta), 0.0);
+        vec3 T = T0 - N * dot(T0, N);
+        float tLen = length(T);
+        T = tLen > 1e-4 ? T / tLen : vec3(1.0, 0.0, 0.0);
+
+        float dotTH = clamp(dot(T, H), -1.0, 1.0);
+        float sinTH = sqrt(max(0.0, 1.0 - dotTH * dotTH));
+        float dotTH2 = clamp(dot(T, H2), -1.0, 1.0);
+        float sinTH2 = sqrt(max(0.0, 1.0 - dotTH2 * dotTH2));
+
+        // Specular lobe peaks sharply when H is perpendicular to groove tangent T
+        float sharpExp = mix(6.0, 44.0, clamp(uContrast * 0.42, 0.0, 1.0));
+        float broadExp = mix(2.0, 10.0, clamp(uContrast * 0.35, 0.0, 1.0));
+        float anisoSpec1 = pow(sinTH, sharpExp) * (0.45 + 0.75 * uContrast);
+        float anisoSpec2 = pow(sinTH, broadExp) * 0.38;
+        float anisoFill = pow(sinTH2, broadExp) * 0.16;
+
+        // Subtle grazing Fresnel boost
+        float fresnel = pow(1.0 - ndv, 3.0) * 0.22;
+
+        // Modulate brushed-metal color with blank metal tint
+        vec3 brushedBase = uBaseColor * (0.16 + 0.28 * ndl + 0.08 * ndl2);
+        vec3 brushedSpec = mix(uBaseColor, vec3(1.0), 0.32) * (anisoSpec1 + anisoSpec2 + anisoFill) * (0.35 + 0.65 * ndl);
+        vec3 anisoColor = brushedBase + brushedSpec + uBaseColor * fresnel;
+
+        // Soft contrast curve around midtone for crisp readability
+        anisoColor = clamp((anisoColor - 0.5) * (0.85 + 0.25 * uContrast) + 0.5, 0.0, 1.35);
+
+        gl_FragColor = vec4(mix(isoColor, anisoColor, mask), 1.0);
+      }
+    `,
+  });
+  mat._anisoTexture = tex;
+  return mat;
+}
+
+function scheduleAnisotropicFieldRefresh(delayMs = 90) {
+  updateAnisoViewportBarUI();
+  if (!shouldShowAnisoViewport()) {
+    state.anisoField = null;
+    if (state.anisoShaderMat) {
+      rebuildCoinMesh();
+    }
+    return;
+  }
+  if (state.anisoFieldTimer) clearTimeout(state.anisoFieldTimer);
+  state.anisoFieldTimer = setTimeout(() => {
+    runCoalescedAnisotropicFieldRefresh();
+  }, delayMs);
+}
+
+async function runCoalescedAnisotropicFieldRefresh() {
+  if (!shouldShowAnisoViewport()) return;
+  if (state.anisoFieldInFlight) {
+    state.anisoFieldQueued = true;
+    return;
+  }
+  state.anisoFieldInFlight = true;
+  try {
+    readFormIntoProject();
+    const activeBackend = typeof getActiveBackend === "function" ? getActiveBackend() : null;
+    const opId = getActiveAnisoPreviewOpId();
+    let fieldData = null;
+    if (activeBackend && typeof activeBackend.getAnisotropicField === "function") {
+      if (activeBackend.mode === "server") {
+        // Ensure server has the latest project settings before GET /api/preview/anisotropic-field/{side}
+        try {
+          await activeBackend.saveProject(state.project);
+        } catch (_) {
+          // Non-fatal; continue fetching field
+        }
+      }
+      fieldData = await activeBackend.getAnisotropicField(state.activeSide, opId, state.project);
+    }
+    if (fieldData && (fieldData.theta_b64 || fieldData.theta_u8)) {
+      state.anisoField = {
+        ...fieldData,
+        theta_u8: fieldData.theta_u8 || decodeUint8B64(fieldData.theta_b64),
+        mask_u8: fieldData.mask_u8 || decodeUint8B64(fieldData.mask_b64),
+        luminance_u8: fieldData.luminance_u8 || decodeUint8B64(fieldData.luminance_b64),
+      };
+      rebuildCoinMesh();
+    }
+  } catch (_) {
+    // Gracefully keep standard 3D view if backend endpoint is unavailable
+  } finally {
+    state.anisoFieldInFlight = false;
+    if (state.anisoFieldQueued) {
+      state.anisoFieldQueued = false;
+      runCoalescedAnisotropicFieldRefresh();
+    }
+  }
+}
+
 // Build circular coin 3D surface + raised rim geometry + cylindrical outer wall
 function rebuildCoinMesh() {
+  if (state.anisoShaderMat && state.anisoShaderMat._anisoTexture) {
+    try {
+      state.anisoShaderMat._anisoTexture.dispose();
+    } catch (_) {}
+  }
+  state.anisoShaderMat = null;
   disposeGroup(coinGroup);
   if (!state.project) return;
 
@@ -1088,11 +1530,14 @@ function rebuildCoinMesh() {
   );
   const rInner = hasRim ? cutR - sideSetup.rim_width : cutR;
 
+  const isFlatAnisoSide = sideSetup.surface_mode === "anisotropic";
   const zRimTopNominal = -(sideSetup.face_depth || 0);
-  const zReliefTopNominal = zRimTopNominal - (sideSetup.top_offset || 0);
-  const zBottomNominal = zReliefTopNominal - (sideSetup.relief_depth || 0);
+  const zReliefTopNominal = isFlatAnisoSide ? zRimTopNominal : zRimTopNominal - (sideSetup.top_offset || 0);
+  const zBottomNominal = isFlatAnisoSide ? zRimTopNominal : zReliefTopNominal - (sideSetup.relief_depth || 0);
   const rimHeightRatio = sideSetup.rim_height_ratio ?? 1.0;
-  const rimTopRaw = zBottomNominal + rimHeightRatio * (zRimTopNominal - zBottomNominal);
+  const rimTopRaw = isFlatAnisoSide
+    ? zRimTopNominal
+    : zBottomNominal + rimHeightRatio * (zRimTopNominal - zBottomNominal);
 
   const xMin = baseMeta.x_min;
   const xMax = baseMeta.x_max;
@@ -1416,12 +1861,62 @@ function rebuildCoinMesh() {
   topGeom.setIndex(indices);
   topGeom.computeVertexNormals();
 
-  const topMat = new THREE.MeshStandardMaterial({
-    vertexColors: true,
-    metalness: matCfg.metalness,
-    roughness: matCfg.roughness,
-    side: THREE.DoubleSide,
-  });
+  // Check whether the rest heatmap actually has visible uncut material (> 0.02 mm);
+  // a flat faced anisotropic coin has rest_thickness == 0 everywhere, which should not suppress the BRDF shader.
+  let hasVisibleRestHeatmap = false;
+  if (restArr) {
+    for (let k = 0; k < restArr.length; k++) {
+      if (restArr[k] > 0.02) {
+        hasVisibleRestHeatmap = true;
+        break;
+      }
+    }
+  }
+
+  // On simulated stock stages ("After N"), show anisotropic BRDF shimmer only once an anisotropic_engrave op has run.
+  let stageHasAnisoGrooves = isTargetStage;
+  if (!isTargetStage && !isBlankStage && camSide && Array.isArray(camSide.operations)) {
+    const activeOpIdx = camSide.operations.findIndex((o) => o.op_id === state.activeStage);
+    if (activeOpIdx >= 0) {
+      const sideOps = getSideOps();
+      for (let oi = 0; oi <= activeOpIdx; oi++) {
+        const opEntry = camSide.operations[oi];
+        const opCfg = sideOps.find((x) => x.id === opEntry.op_id);
+        if ((opCfg?.strategy || opEntry.stats?.strategy) === "anisotropic_engrave") {
+          stageHasAnisoGrooves = true;
+          break;
+        }
+      }
+    }
+  }
+
+  let topMat = null;
+  const useAnisoShader =
+    !isBlankStage &&
+    stageHasAnisoGrooves &&
+    !hasVisibleRestHeatmap &&
+    shouldShowAnisoViewport() &&
+    state.anisoPreviewMode !== "standard" &&
+    state.anisoField &&
+    (state.anisoField.theta_u8 || state.anisoField.theta_b64);
+
+  if (useAnisoShader) {
+    topMat = buildAnisotropicCoinShaderMaterial(state.anisoField, matCfg, radius);
+    if (topMat) {
+      state.anisoShaderMat = topMat;
+    }
+  }
+  if (!topMat) {
+    topMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      metalness: matCfg.metalness,
+      roughness: matCfg.roughness,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1,
+    });
+  }
   coinGroup.add(new THREE.Mesh(topGeom, topMat));
 
   // Polar rim cap and inner rim wall on "target" stage and simulated-stock stages
@@ -1938,6 +2433,7 @@ function rebuildToolpathLines() {
       opacity,
     });
     const lineSeg = new THREE.LineSegments(geom, mat);
+    lineSeg.renderOrder = 2;
     toolpathGroup.add(lineSeg);
     return { role, lineSeg, positions: arr, segCount };
   };
@@ -1954,12 +2450,59 @@ function rebuildToolpathLines() {
   let totalSegs = 0;
   camSide.operations.forEach((op, idx) => {
     const opCfg = sideOps.find((x) => x.id === op.op_id);
-    const isChamferOp = opCfg?.strategy === "chamfer_rim";
+    const strategy = opCfg?.strategy || op.stats?.strategy;
+    const isChamferOp = strategy === "chamfer_rim";
+    const isAnisoOp = strategy === "anisotropic_engrave";
     const cutCol = isChamferOp ? rolePalette.chamfer : cutPalette[idx % cutPalette.length];
     const segments = [];
 
+    // Anisotropic micro-grooves sit below the nominal coin surface (z_base - engrave_depth - depth_mod * lum)
+    // while simulated stock preserves the nominal surface. Lift cut segments above the surface mesh by the
+    // scaled groove depth so the opaque coin mesh never Z-occludes the toolpaths.
+    let anisoZLift = 0;
+    if (isAnisoOp) {
+      anisoZLift =
+        ((Number(opCfg?.aniso_engrave_depth_mm) || 0.03) +
+          Math.max(0, Number(opCfg?.aniso_depth_mod_mm) || 0.0)) *
+          zExag +
+        0.06;
+      // Lift anisotropic cut segments cleanly above the currently rendered coin surface
+      // (Target Relief or active simulated-stock stage, e.g. when Face Top was omitted).
+      if (op.paths?.cut_b64) {
+        const activeOpEntry =
+          state.activeStage && state.activeStage !== "target" && state.activeStage !== "blank"
+            ? camSide.operations.find((o) => o.op_id === state.activeStage)
+            : null;
+        const surfaceB64 =
+          state.activeStage === "target"
+            ? camSide.target_z_b64
+            : activeOpEntry?.stock_after_b64 || op.stock_after_b64;
+        if (surfaceB64) {
+          const surfArr = decodeFloat32B64(surfaceB64);
+          const cutArr = decodeFloat32B64(op.paths.cut_b64);
+          if (surfArr.length > 0 && cutArr.length >= 6) {
+            const surfCenter = surfArr[Math.floor(surfArr.length / 2)];
+            let cutMin = Infinity;
+            for (let k = 2; k < cutArr.length; k += 3) {
+              if (cutArr[k] < cutMin) cutMin = cutArr[k];
+            }
+            if (Number.isFinite(surfCenter) && Number.isFinite(cutMin)) {
+              const surfDispZ = surfCenter < 0 ? surfCenter * zExag : surfCenter;
+              const cutDispZ = cutMin < 0 ? cutMin * zExag : cutMin;
+              if (state.project?.[state.activeSide]?.surface_mode === "anisotropic") {
+                anisoZLift = Math.max(0.06, surfDispZ - cutDispZ + 0.06);
+              } else {
+                anisoZLift = Math.max(anisoZLift, surfDispZ - cutDispZ + 0.06);
+              }
+            }
+          }
+        }
+      }
+    }
+    const cutZLift = isChamferOp ? 0.022 : isAnisoOp ? anisoZLift : 0.015;
+
     if (showCut && op.paths?.cut_b64) {
-      const seg = buildRoleSegments("cut", op.paths.cut_b64, cutCol, isChamferOp ? 0.96 : 0.9, isChamferOp ? 0.022 : 0.015);
+      const seg = buildRoleSegments("cut", op.paths.cut_b64, cutCol, isChamferOp ? 0.96 : 0.9, cutZLift);
       if (seg) segments.push(seg);
     }
     if (showCut && op.paths?.overload_b64) {
@@ -3189,6 +3732,9 @@ function syncFormFromProject({ force = false } = {}) {
   if (p.blank) {
     p.blank.finish_surface_mode = normalizeFinishSurfaceMode(p.blank.finish_surface_mode);
   }
+  ensureDiamondDragTools(p);
+  normalizeSideAnisoFields(p.obverse);
+  normalizeSideAnisoFields(p.reverse);
   for (const op of [...(p.operations_obverse || []), ...(p.operations_reverse || [])]) {
     normalizeOpEnabledFlag(op);
     op.finish_unreachable_regions = op.finish_unreachable_regions ?? true;
@@ -3196,6 +3742,7 @@ function syncFormFromProject({ force = false } = {}) {
     op.face_rim_mode = op.face_rim_mode || "single_ring";
     op.face_rim_stepover = op.face_rim_stepover ?? null;
     normalizeOpAreaMaskFields(op);
+    normalizeOpAnisoFields(op);
     if (typeof normalizeParametricOpFields === "function") {
       normalizeParametricOpFields(op);
     }
@@ -3214,7 +3761,9 @@ function syncFormFromProject({ force = false } = {}) {
   revBtn.textContent = `Reverse (Back · Flip ${p.blank.flip_axis})`;
 
   const s = getSideSetup();
+  normalizeSideAnisoFields(s);
   document.getElementById("reliefSideLabel").textContent = state.activeSide.toUpperCase();
+  syncAnisoSidePanelFromSetup(s, { force });
   updateAssetStatusUI();
 
   // Update slider max travel dynamically with blank diameter
@@ -3330,6 +3879,185 @@ function syncFormFromProject({ force = false } = {}) {
   renderOperationsList();
   renderToolLibrary();
   renderStagePills();
+  updateAnisoViewportBarUI();
+}
+
+function syncAnisoSidePanelFromSetup(s, { force = false } = {}) {
+  if (!s) return;
+  const isAniso = s.surface_mode === "anisotropic";
+  const toggleWrap = document.getElementById("surfaceModeToggle");
+  if (toggleWrap) {
+    toggleWrap.querySelectorAll("button[data-surface-mode]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.surfaceMode === (isAniso ? "anisotropic" : "relief"));
+    });
+  }
+  const panel = document.getElementById("anisoAppearancePanel");
+  if (panel) {
+    panel.style.display = isAniso ? "block" : "none";
+  }
+  if (!isAniso) return;
+
+  const mapMode = s.aniso_mapping_mode || "brightness";
+  setInputValueUnlessFocused("anisoMappingMode", mapMode, { force });
+  setInputValueUnlessFocused("anisoLightAzimuthNum", s.aniso_light_azimuth_deg ?? 90.0, { force });
+  setInputValueUnlessFocused("anisoLightAzimuthRange", s.aniso_light_azimuth_deg ?? 90.0, { force });
+  setInputValueUnlessFocused("anisoAngleMin", s.aniso_angle_min_deg ?? 0.0, { force });
+  setInputValueUnlessFocused("anisoAngleMax", s.aniso_angle_max_deg ?? 180.0, { force });
+  setInputValueUnlessFocused("anisoContourPerp", Boolean(s.aniso_contour_perpendicular), { force });
+
+  const lightAzRow = document.getElementById("anisoLightAzRow");
+  const directRow = document.getElementById("anisoDirectAngleRow");
+  const contourRow = document.getElementById("anisoContourFlowRow");
+  if (lightAzRow) lightAzRow.style.display = mapMode === "brightness" ? "block" : "none";
+  if (directRow) directRow.style.display = mapMode === "direct_angle" ? "grid" : "none";
+  if (contourRow) contourRow.style.display = mapMode === "contour_flow" ? "block" : "none";
+
+  // 3D Model Relighting Shader sub-panel: auto-shown when source is mesh, toggleable for heightmap/function
+  const relightBox = document.getElementById("anisoRelightBox");
+  const relightBody = document.getElementById("anisoRelightBody");
+  const relightBtn = document.getElementById("btnToggleAnisoRelight");
+  const showRelightBox =
+    s.source_type === "mesh" ||
+    s.source_type === "heightmap" ||
+    s.source_type === "function" ||
+    s.source_type === "procedural";
+  if (relightBox) relightBox.style.display = showRelightBox ? "block" : "none";
+  setInputValueUnlessFocused("anisoRelightEnabled", s.aniso_relight_enabled !== false, { force });
+  setInputValueUnlessFocused("anisoRelightAzimuth", s.aniso_relight_azimuth_deg ?? 45.0, { force });
+  setInputValueUnlessFocused("anisoRelightElevation", s.aniso_relight_elevation_deg ?? 45.0, { force });
+  setInputValueUnlessFocused("anisoRelightAmbient", s.aniso_relight_ambient ?? 0.15, { force });
+  setInputValueUnlessFocused("anisoRelightDiffuse", s.aniso_relight_diffuse ?? 0.70, { force });
+  setInputValueUnlessFocused("anisoRelightSpecular", s.aniso_relight_specular ?? 0.35, { force });
+  setInputValueUnlessFocused("anisoRelightShininess", s.aniso_relight_shininess ?? 24.0, { force });
+  setInputValueUnlessFocused("anisoRelightContrast", s.aniso_relight_contrast ?? 1.0, { force });
+
+  const expanded = s.source_type === "mesh" ? true : Boolean(state.anisoRelightExpanded);
+  if (relightBody) relightBody.style.display = expanded && s.aniso_relight_enabled !== false ? "block" : "none";
+  if (relightBtn) {
+    relightBtn.textContent = expanded ? "▾" : "▸";
+    relightBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
+  }
+
+  // Auto-suggest banner if side is Flat Anisotropic but ops still contain 3D relief ops & no anisotropic op
+  const suggestBanner = document.getElementById("anisoOpsSuggestBanner");
+  if (suggestBanner) {
+    const ops = getSideOps();
+    const hasAnisoOp = ops.some((o) => o && o.enabled && o.strategy === "anisotropic_engrave");
+    const has3dReliefOp = ops.some(
+      (o) =>
+        o &&
+        o.enabled &&
+        ["waterline_rough", "spiral_finish", "raster_finish", "rest_detail"].includes(o.strategy)
+    );
+    suggestBanner.style.display = !hasAnisoOp && has3dReliefOp ? "flex" : "none";
+  }
+}
+
+function configureFlatAnisotropicOps() {
+  if (!state.project) return;
+  ensureDiamondDragTools(state.project);
+  const sideKey = state.activeSide === "reverse" ? "operations_reverse" : "operations_obverse";
+  const prefix = state.activeSide === "reverse" ? "rev" : "obv";
+  const existingOps = getSideOps();
+  const s = getSideSetup();
+
+  const existingFace = existingOps.find((o) => o.strategy === "face_top");
+  const existingChamfer = existingOps.find((o) => o.strategy === "chamfer_rim");
+  const dragTool =
+    state.project.tools.find((t) => t.id === "diamond_drag_rigid") ||
+    state.project.tools.find((t) => t.tool_type === "diamond_drag") ||
+    state.project.tools[0];
+  const flatTool =
+    state.project.tools.find((t) => t.tool_type === "flat") || state.project.tools[0];
+
+  const faceOp = existingFace
+    ? JSON.parse(JSON.stringify(existingFace))
+    : {
+        id: `${prefix}_op_face`,
+        name: "1. Flat Facing Pass",
+        enabled: (s.face_depth || 0) > 1e-4,
+        tool_id: flatTool.id,
+        strategy: "face_top",
+        cut_direction: "default",
+        radial_direction: "default",
+        stepover: 1.4,
+        max_stepdown: 0.15,
+        stock_to_leave_z: 0.0,
+        stock_to_leave_xy: 0.0,
+        rest_machining: false,
+        smart_multi_depth: false,
+        skip_finished_areas: false,
+        finish_unreachable_regions: true,
+        chamfer_rim_to_edge: false,
+        face_rim_mode: "single_ring",
+        face_rim_stepover: null,
+        rest_threshold: 0.02,
+        raster_angle_deg: 0.0,
+        spiral_outside_in: false,
+        rpm: 12000,
+        feed_xy: 350.0,
+        feed_z: 100.0,
+      };
+  normalizeOpAreaMaskFields(faceOp);
+  normalizeOpAnisoFields(faceOp);
+
+  const anisoOp = {
+    id: `${prefix}_op_aniso`,
+    name: "2. Anisotropic Engrave",
+    enabled: true,
+    tool_id: dragTool.id,
+    strategy: "anisotropic_engrave",
+    cut_direction: "default",
+    radial_direction: "default",
+    stepover: 0.08,
+    max_stepdown: defaultAnisoDepthForTool(dragTool),
+    stock_to_leave_z: 0.0,
+    stock_to_leave_xy: 0.0,
+    rest_machining: false,
+    smart_multi_depth: false,
+    skip_finished_areas: false,
+    finish_unreachable_regions: false,
+    chamfer_rim_to_edge: false,
+    rest_threshold: 0.02,
+    raster_angle_deg: 0.0,
+    spiral_outside_in: false,
+    rpm: dragTool.tool_type === "diamond_drag" ? 0 : 12000,
+    feed_xy: parseNum(dragTool.default_feed_xy, 350.0),
+    feed_z: parseNum(dragTool.default_feed_z, 100.0),
+    aniso_algorithm: "stripe_phasor",
+    aniso_engrave_depth_mm: defaultAnisoDepthForTool(dragTool),
+    aniso_depth_mod_mm: 0.0,
+    aniso_region_mask: "all",
+    aniso_field_threshold: 0.08,
+    aniso_clearance_mm: 0.25,
+    aniso_source: "side_input",
+    aniso_preset: "sunburst",
+    aniso_preset_freq: 6.0,
+    aniso_image_filename: null,
+    aniso_mapping_mode: null,
+    aniso_light_azimuth_deg: null,
+    aniso_stitch_tol_mm: 0.15,
+    aniso_drape_on_relief: false,
+  };
+  normalizeOpAreaMaskFields(anisoOp);
+  normalizeOpAnisoFields(anisoOp);
+
+  const nextOps = [faceOp, anisoOp];
+  if (existingChamfer) {
+    const chCopy = JSON.parse(JSON.stringify(existingChamfer));
+    normalizeOpAreaMaskFields(chCopy);
+    normalizeOpAnisoFields(chCopy);
+    nextOps.push(chCopy);
+  }
+
+  state.project[sideKey] = nextOps;
+  syncActiveOpsToOppositeIfLinked();
+  clearSideCamData(state.activeSide);
+  if (isOpsSynced()) clearAllCamData();
+  syncFormFromProject({ force: true });
+  syncProjectToServer();
+  scheduleAnisotropicFieldRefresh(40);
+  showToast("Configured Flat Anisotropic ops (Rigid Diamond Drag @ 0.03 mm)");
 }
 
 function parseNum(val, fallback) {
@@ -3512,18 +4240,19 @@ function getToolCutPreset(tool, materialKey) {
   if (!tool) {
     return { rpm: 12000, feed_xy: 300, feed_z: 100, stepdown: 0.15, stepover: 0.15 };
   }
+  const isDrag = tool.tool_type === "diamond_drag";
   const fallback = {
-    rpm: Math.round(parseNum(tool.default_rpm, 12000)),
+    rpm: isDrag ? 0 : Math.round(parseNum(tool.default_rpm, 12000)),
     feed_xy: parseNum(tool.default_feed_xy, 300),
     feed_z: parseNum(tool.default_feed_z, 100),
-    stepdown: parseNum(tool.default_stepdown, 0.15),
-    stepover: parseNum(tool.default_stepover, 0.15),
+    stepdown: parseNum(tool.default_stepdown, isDrag ? (tool.spring_loaded ? 0.50 : 0.03) : 0.15),
+    stepover: parseNum(tool.default_stepover, isDrag ? 0.08 : 0.15),
   };
   const matPreset =
     materialKey && materialKey !== "default" ? tool.material_presets?.[materialKey] : null;
   if (!matPreset) return fallback;
   return {
-    rpm: Math.round(parseNum(matPreset.rpm, fallback.rpm)),
+    rpm: isDrag ? 0 : Math.round(parseNum(matPreset.rpm, fallback.rpm)),
     feed_xy: parseNum(matPreset.feed_xy, fallback.feed_xy),
     feed_z: parseNum(matPreset.feed_z, fallback.feed_z),
     stepdown: parseNum(matPreset.stepdown, fallback.stepdown),
@@ -3535,7 +4264,7 @@ function applyToolPresetToOp(op, tool, materialKey) {
   if (!op || !tool) return;
   const matKey = materialKey || state.project?.blank?.material_preset || "brass";
   const preset = getToolCutPreset(tool, matKey);
-  op.rpm = preset.rpm;
+  op.rpm = tool.tool_type === "diamond_drag" ? 0 : preset.rpm;
   op.feed_xy = preset.feed_xy;
   op.feed_z = preset.feed_z;
   op.max_stepdown = preset.stepdown;
@@ -3543,6 +4272,9 @@ function applyToolPresetToOp(op, tool, materialKey) {
     op.strategy === "face_top"
       ? Math.max(0.5, +(parseNum(tool.diameter, 3.175) * 0.48).toFixed(2))
       : preset.stepover;
+  if (op.strategy === "anisotropic_engrave") {
+    op.aniso_engrave_depth_mm = defaultAnisoDepthForTool(tool);
+  }
 }
 
 function updateToolPresetValue(tool, presetKey, field, newVal) {
@@ -4155,6 +4887,87 @@ function readFormIntoProject({ commitFocused = false } = {}) {
   s.invert_z = document.getElementById("invertZ").checked;
   s.tile_input = Boolean(document.getElementById("tileInput")?.checked);
   s.tile_mirror = Boolean(document.getElementById("tileMirror")?.checked);
+
+  // Anisotropic Appearance fields
+  const anisoMapEl = document.getElementById("anisoMappingMode");
+  if (anisoMapEl) {
+    s.aniso_mapping_mode = anisoMapEl.value || "brightness";
+  }
+  s.aniso_light_azimuth_deg = readBoundedNum("anisoLightAzimuthNum", {
+    fallback: 90.0,
+    min: 0.0,
+    max: 360.0,
+    currentVal: s.aniso_light_azimuth_deg ?? 90.0,
+    commitFocused,
+  });
+  s.aniso_angle_min_deg = readBoundedNum("anisoAngleMin", {
+    fallback: 0.0,
+    min: 0.0,
+    max: 180.0,
+    currentVal: s.aniso_angle_min_deg ?? 0.0,
+    commitFocused,
+  });
+  s.aniso_angle_max_deg = readBoundedNum("anisoAngleMax", {
+    fallback: 180.0,
+    min: 0.0,
+    max: 180.0,
+    currentVal: s.aniso_angle_max_deg ?? 180.0,
+    commitFocused,
+  });
+  const anisoContourEl = document.getElementById("anisoContourPerp");
+  if (anisoContourEl) s.aniso_contour_perpendicular = Boolean(anisoContourEl.checked);
+  const anisoRelightEl = document.getElementById("anisoRelightEnabled");
+  if (anisoRelightEl) s.aniso_relight_enabled = Boolean(anisoRelightEl.checked);
+  s.aniso_relight_azimuth_deg = readBoundedNum("anisoRelightAzimuth", {
+    fallback: 45.0,
+    min: 0.0,
+    max: 360.0,
+    currentVal: s.aniso_relight_azimuth_deg ?? 45.0,
+    commitFocused,
+  });
+  s.aniso_relight_elevation_deg = readBoundedNum("anisoRelightElevation", {
+    fallback: 45.0,
+    min: 5.0,
+    max: 90.0,
+    currentVal: s.aniso_relight_elevation_deg ?? 45.0,
+    commitFocused,
+  });
+  s.aniso_relight_ambient = readBoundedNum("anisoRelightAmbient", {
+    fallback: 0.15,
+    min: 0.0,
+    max: 1.0,
+    currentVal: s.aniso_relight_ambient ?? 0.15,
+    commitFocused,
+  });
+  s.aniso_relight_diffuse = readBoundedNum("anisoRelightDiffuse", {
+    fallback: 0.70,
+    min: 0.0,
+    max: 2.0,
+    currentVal: s.aniso_relight_diffuse ?? 0.70,
+    commitFocused,
+  });
+  s.aniso_relight_specular = readBoundedNum("anisoRelightSpecular", {
+    fallback: 0.35,
+    min: 0.0,
+    max: 2.0,
+    currentVal: s.aniso_relight_specular ?? 0.35,
+    commitFocused,
+  });
+  s.aniso_relight_shininess = readBoundedNum("anisoRelightShininess", {
+    fallback: 24.0,
+    min: 1.0,
+    max: 128.0,
+    currentVal: s.aniso_relight_shininess ?? 24.0,
+    commitFocused,
+  });
+  s.aniso_relight_contrast = readBoundedNum("anisoRelightContrast", {
+    fallback: 1.0,
+    min: 0.2,
+    max: 3.0,
+    currentVal: s.aniso_relight_contrast ?? 1.0,
+    commitFocused,
+  });
+
   if (typeof readFuncOverlayFromDOM === "function") {
     readFuncOverlayFromDOM(s);
   }
@@ -4285,7 +5098,9 @@ function renderOperationsList() {
     const isCollapsed = state.collapsedOps.has(op.id);
     const isChamfer = op.strategy === "chamfer_rim";
     const isParametric = op.strategy === "parametric_curve";
+    const isAniso = op.strategy === "anisotropic_engrave";
     const isRadial = isRadialStrategy(op.strategy);
+    if (isAniso) normalizeOpAnisoFields(op);
     const opCutDir = op.cut_direction || "default";
     const effectiveCutDir =
       op.cut_direction === "default" || !op.cut_direction ? globalDir : op.cut_direction;
@@ -4355,6 +5170,17 @@ function renderOperationsList() {
       summaryBadgeText = opStat
         ? `${tSlot} · Parametric (${pTag}) · ${formatDuration(opStat.estimated_time_sec)}`
         : `${tSlot} · Parametric (${pTag})`;
+    } else if (isAniso) {
+      const algoTag = op.aniso_algorithm === "streamlines" ? "Streamlines" : "Phasor";
+      const regTag =
+        op.aniso_region_mask === "field_only"
+          ? "Field"
+          : op.aniso_region_mask === "model_only"
+          ? "Model"
+          : "Full";
+      summaryBadgeText = opStat
+        ? `${tSlot} · Aniso (${algoTag} · ${regTag}) · ${formatDuration(opStat.estimated_time_sec)}`
+        : `${tSlot} · Aniso (${algoTag} · ${regTag} · ${fmtCompactNum(op.stepover, 0.08)}mm)`;
     } else {
       summaryBadgeText = opStat
         ? `${tSlot} · ${stratShort} · ${formatDuration(opStat.estimated_time_sec)}`
@@ -4454,7 +5280,139 @@ function renderOperationsList() {
       `;
     }
 
-    const strategySpecificHtml = isParametric
+    const isDragTool = assignedTool?.tool_type === "diamond_drag";
+    const isReliefSide = sideSetup.surface_mode !== "anisotropic";
+    const anisoReg = op.aniso_region_mask || "all";
+    const anisoSrc = op.aniso_source || "side_input";
+
+    const anisoSpecificHtml = isAniso
+      ? `
+        <div class="aniso-op-box">
+          <div class="aniso-op-section-title">✦ Anisotropic Engrave Settings</div>
+          <label class="field">
+            <span>Curve Algorithm <span class="help-tip" data-tip="Stripe Field / Phasor (Inria) generates dense parallel grating stripes aligned to the orientation field; Evenly-Spaced Streamlines integrates continuous curves along the field.">?</span></span>
+            <select class="op-aniso-algo">
+              <option value="stripe_phasor" ${op.aniso_algorithm !== "streamlines" ? "selected" : ""}>Stripe Field / Phasor (Inria)</option>
+              <option value="streamlines" ${op.aniso_algorithm === "streamlines" ? "selected" : ""}>Evenly-Spaced Streamlines</option>
+            </select>
+          </label>
+          <div class="grid-2">
+            <label class="field">
+              <span>Line Spacing (Stepover mm) <span class="help-tip" data-tip="Center-to-center spacing between adjacent micro-grooves (typically 0.05–0.12 mm for brushed-metal luster).">?</span></span>
+              <input type="number" class="op-stepover" step="0.005" min="0.01" max="2.0" value="${parseNum(op.stepover, 0.08)}" />
+            </label>
+            <label class="field">
+              <span>Engrave Depth (mm) <span class="help-tip" data-tip="Cut/scribe depth below surface. Auto-defaults to 0.03 mm for Rigid Diamond Drag, 0.50 mm for Spring-Loaded Diamond Drag, and 0.05 mm for spinning V-bit/ballnose.">?</span></span>
+              <input type="number" class="op-aniso-depth" step="0.005" min="0.005" max="3.0" value="${parseNum(op.aniso_engrave_depth_mm, defaultAnisoDepthForTool(assignedTool))}" />
+            </label>
+            <label class="field">
+              <span>Depth Modulation (mm) <span class="help-tip" data-tip="Optional extra depth modulation proportional to input luminance (0.0 for pure orientation-driven reflection).">?</span></span>
+              <input type="number" class="op-aniso-depth-mod" step="0.005" min="0" max="0.5" value="${parseNum(op.aniso_depth_mod_mm, 0.0)}" />
+            </label>
+            <label class="field">
+              <span>Endpoint Stitch Tol (mm) <span class="help-tip" data-tip="Connects nearby curve endpoints within this distance without retracting to reduce rapids.">?</span></span>
+              <input type="number" class="op-aniso-stitch" step="0.01" min="0" max="2.0" value="${parseNum(op.aniso_stitch_tol_mm, 0.15)}" />
+            </label>
+          </div>
+
+          <div class="aniso-op-section-title">Hybrid / Region Mask</div>
+          <label class="field">
+            <span>Region Mask <span class="help-tip" data-tip="Engrave the entire coin face, only the flat background field around a 3D relief, or only on top of the raised 3D model.">?</span></span>
+            <select class="op-aniso-region">
+              <option value="all" ${anisoReg === "all" ? "selected" : ""}>All / Full Coin</option>
+              <option value="field_only" ${anisoReg === "field_only" ? "selected" : ""}>Field / Background Only</option>
+              <option value="model_only" ${anisoReg === "model_only" ? "selected" : ""}>Model Only</option>
+            </select>
+          </label>
+          ${
+            anisoReg !== "all"
+              ? `
+          <div class="grid-2">
+            <label class="field">
+              <span>Field Threshold <span class="help-tip" data-tip="Normalized relief height (0–1) separating flat background field from raised 3D model.">?</span></span>
+              <input type="number" class="op-aniso-thresh" step="0.01" min="0" max="1" value="${parseNum(op.aniso_field_threshold, 0.08)}" />
+            </label>
+            <label class="field">
+              <span>Edge Clearance (mm) <span class="help-tip" data-tip="Safety inset around the raised relief walls and coin rim so grooves stay crisp without hitting relief walls.">?</span></span>
+              <input type="number" class="op-aniso-clearance" step="0.02" min="0" max="5.0" value="${parseNum(op.aniso_clearance_mm, 0.25)}" />
+            </label>
+          </div>
+          `
+              : ""
+          }
+          ${
+            isReliefSide
+              ? `
+          <label class="check-row small-check" style="margin-top:2px; margin-bottom:6px;">
+            <input type="checkbox" class="op-aniso-drape" ${op.aniso_drape_on_relief !== false ? "checked" : ""} />
+            <span>Drape grooves onto 3D Relief surface <span class="help-tip" data-tip="Projects Z along the 3D relief heightmap instead of engraving at a constant flat Z.">?</span></span>
+          </label>
+          `
+              : ""
+          }
+
+          <div class="aniso-op-section-title">Orientation Source</div>
+          <label class="field">
+            <span>Orientation Source <span class="help-tip" data-tip="Use the side's main design input, a built-in procedural guilloché/sunburst pattern, or upload a separate image just for this anisotropic pass.">?</span></span>
+            <select class="op-aniso-source">
+              <option value="side_input" ${anisoSrc === "side_input" ? "selected" : ""}>Use Side Input</option>
+              <option value="preset" ${anisoSrc === "preset" ? "selected" : ""}>Procedural Preset</option>
+              <option value="image" ${anisoSrc === "image" ? "selected" : ""}>Separate Image</option>
+            </select>
+          </label>
+          ${
+            anisoSrc === "preset"
+              ? `
+          <div class="grid-2">
+            <label class="field" style="margin-bottom:0;">
+              <span>Preset Pattern</span>
+              <select class="op-aniso-preset">
+                <option value="sunburst" ${op.aniso_preset === "sunburst" ? "selected" : ""}>Sunburst</option>
+                <option value="concentric" ${op.aniso_preset === "concentric" ? "selected" : ""}>Concentric</option>
+                <option value="swirl" ${op.aniso_preset === "swirl" ? "selected" : ""}>Swirl</option>
+                <option value="wave" ${op.aniso_preset === "wave" ? "selected" : ""}>Wave</option>
+                <option value="checker" ${op.aniso_preset === "checker" ? "selected" : ""}>Checker</option>
+                <option value="guilloche" ${op.aniso_preset === "guilloche" ? "selected" : ""}>Guilloché</option>
+              </select>
+            </label>
+            <label class="field" style="margin-bottom:0;">
+              <span>Frequency</span>
+              <input type="number" class="op-aniso-preset-freq" step="0.5" min="0.5" max="40" value="${parseNum(op.aniso_preset_freq, 6.0)}" />
+            </label>
+          </div>
+          `
+              : anisoSrc === "image"
+              ? `
+          <div class="aniso-img-row">
+            <input type="file" class="op-aniso-img-input" accept=".png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,image/*" hidden />
+            <span class="aniso-img-name" title="${escapeHtml(op.aniso_image_filename || "No image uploaded")}">${escapeHtml(op.aniso_image_filename || "No separate image loaded")}</span>
+            <button type="button" class="btn btn-secondary btn-xs op-aniso-img-btn">📂 Upload Image</button>
+          </div>
+          <div class="grid-2">
+            <label class="field" style="margin-bottom:0;">
+              <span>Mapping Override</span>
+              <select class="op-aniso-map-override">
+                <option value="" ${!op.aniso_mapping_mode ? "selected" : ""}>Inherit Side</option>
+                <option value="brightness" ${op.aniso_mapping_mode === "brightness" ? "selected" : ""}>Brightness → Shading</option>
+                <option value="direct_angle" ${op.aniso_mapping_mode === "direct_angle" ? "selected" : ""}>Direct Angle</option>
+                <option value="contour_flow" ${op.aniso_mapping_mode === "contour_flow" ? "selected" : ""}>Edge / Contour Flow</option>
+              </select>
+            </label>
+            <label class="field" style="margin-bottom:0;">
+              <span>Light Az Override (°)</span>
+              <input type="number" class="op-aniso-az-override" step="1" min="0" max="360" placeholder="Inherit" value="${op.aniso_light_azimuth_deg != null ? escapeHtml(op.aniso_light_azimuth_deg) : ""}" />
+            </label>
+          </div>
+          `
+              : ""
+          }
+        </div>
+      `
+      : "";
+
+    const strategySpecificHtml = isAniso
+      ? anisoSpecificHtml
+      : isParametric
       ? (typeof buildParametricOpHtml === "function" ? buildParametricOpHtml(op) : "")
       : isChamfer
       ? `
@@ -4750,6 +5708,7 @@ function renderOperationsList() {
               <option value="rest_detail" ${op.strategy === "rest_detail" ? "selected" : ""}>Rest-Only Micro-Engraving</option>
               <option value="chamfer_rim" ${op.strategy === "chamfer_rim" ? "selected" : ""}>Rim Chamfer (Inner / Outer)</option>
               <option value="parametric_curve" ${op.strategy === "parametric_curve" ? "selected" : ""}>Parametric Curve (f(t))</option>
+              <option value="anisotropic_engrave" ${op.strategy === "anisotropic_engrave" ? "selected" : ""}>✦ Anisotropic Engrave</option>
             </select>
           </label>
         </div>
@@ -4785,8 +5744,8 @@ function renderOperationsList() {
 
         <div class="grid-3">
           <label class="field">
-            <span>Spindle RPM <span class="help-tip" data-tip="Spindle rotation speed in RPM (up to ~12,000–13,000 RPM on Makera Z1).">?</span></span>
-            <input type="number" class="op-rpm" step="500" min="1000" max="30000" value="${op.rpm}" />
+            <span>${isDragTool ? 'Spindle RPM <span class="rpm-disabled-note">(OFF / M5)</span>' : 'Spindle RPM <span class="help-tip" data-tip="Spindle rotation speed in RPM (up to ~12,000–13,000 RPM on Makera Z1).">?</span>'}</span>
+            <input type="number" class="op-rpm${isDragTool ? " op-rpm-disabled" : ""}" step="500" min="${isDragTool ? "0" : "1000"}" max="30000" value="${isDragTool ? 0 : op.rpm}" ${isDragTool ? 'disabled title="0 (Spindle OFF / M5) — Diamond Drag bits run with spindle OFF"' : ""} />
           </label>
           <label class="field">
             <span>Feed XY (mm/m) <span class="help-tip" data-tip="Horizontal cutting feedrate in mm/min.">?</span></span>
@@ -4866,6 +5825,10 @@ function renderOperationsList() {
       syncCommonChamferInputsFromOps();
       renderOperationsList();
       rebuildParametricPreviewLines();
+      updateAnisoViewportBarUI();
+      if (op.strategy === "anisotropic_engrave") {
+        scheduleAnisotropicFieldRefresh(60);
+      }
       syncProjectToServer();
     });
 
@@ -4939,6 +5902,25 @@ function renderOperationsList() {
           scheduleParametricPreview(op, { delayMs: 80, runScript: true });
         }
       }
+      if (op.strategy === "anisotropic_engrave") {
+        normalizeOpAnisoFields(op);
+        ensureDiamondDragTools(state.project);
+        const curTool = state.project.tools.find((x) => x.id === op.tool_id);
+        if (!curTool || curTool.tool_type !== "diamond_drag") {
+          const dragTool =
+            state.project.tools.find((x) => x.id === "diamond_drag_rigid") ||
+            state.project.tools.find((x) => x.tool_type === "diamond_drag");
+          if (dragTool) {
+            op.tool_id = dragTool.id;
+            applyToolPresetToOp(op, dragTool, state.project.blank.material_preset);
+          }
+        }
+        const finalTool = state.project.tools.find((x) => x.id === op.tool_id);
+        op.aniso_engrave_depth_mm = defaultAnisoDepthForTool(finalTool);
+        if (!Number.isFinite(Number(op.stepover)) || Number(op.stepover) > 0.5) {
+          op.stepover = 0.08;
+        }
+      }
       if (op.strategy === "chamfer_rim") {
         op.chamfer_inner ??= true;
         op.chamfer_outer ??= false;
@@ -5000,6 +5982,10 @@ function renderOperationsList() {
       syncCommonChamferInputsFromOps();
       renderOperationsList();
       rebuildParametricPreviewLines();
+      updateAnisoViewportBarUI();
+      if (op.strategy === "anisotropic_engrave") {
+        scheduleAnisotropicFieldRefresh(60);
+      }
       syncProjectToServer();
     });
 
@@ -5086,14 +6072,17 @@ function renderOperationsList() {
         syncProjectToServer();
       });
     }
-    card.querySelector(".op-stepdown").addEventListener("change", (e) => {
-      op.max_stepdown = Math.max(0.005, parseNum(e.target.value, 0.1));
-      e.target.value = op.max_stepdown;
-      syncActiveOpsToOppositeIfLinked();
-      invalidateActiveAndSyncedOpsFrom(idx);
-      renderOperationsList();
-      syncProjectToServer();
-    });
+    const std = card.querySelector(".op-stepdown");
+    if (std) {
+      std.addEventListener("change", (e) => {
+        op.max_stepdown = Math.max(0.005, parseNum(e.target.value, 0.1));
+        e.target.value = op.max_stepdown;
+        syncActiveOpsToOppositeIfLinked();
+        invalidateActiveAndSyncedOpsFrom(idx);
+        renderOperationsList();
+        syncProjectToServer();
+      });
+    }
     const lvz = card.querySelector(".op-leavez");
     if (lvz) {
       lvz.addEventListener("change", (e) => {
@@ -5357,6 +6346,112 @@ function renderOperationsList() {
       });
     }
 
+    if (isAniso) {
+      const commitAnisoOp = ({ rerender = false, refreshField = true } = {}) => {
+        syncActiveOpsToOppositeIfLinked();
+        invalidateActiveAndSyncedOpsFrom(idx);
+        if (rerender) renderOperationsList();
+        syncProjectToServer();
+        if (refreshField) scheduleAnisotropicFieldRefresh(80);
+      };
+
+      const bindAnisoField = (selector, handler, opts = {}) => {
+        const el = card.querySelector(selector);
+        if (!el) return;
+        el.addEventListener("change", (e) => {
+          handler(e);
+          commitAnisoOp(opts);
+        });
+      };
+
+      bindAnisoField(".op-aniso-algo", (e) => {
+        op.aniso_algorithm = e.target.value === "streamlines" ? "streamlines" : "stripe_phasor";
+      }, { rerender: false, refreshField: false });
+
+      bindAnisoField(".op-aniso-depth", (e) => {
+        op.aniso_engrave_depth_mm = clampNum(parseNum(e.target.value, 0.03), 0.005, 3.0);
+        e.target.value = op.aniso_engrave_depth_mm;
+      }, { rerender: false, refreshField: false });
+
+      bindAnisoField(".op-aniso-depth-mod", (e) => {
+        op.aniso_depth_mod_mm = clampNum(parseNum(e.target.value, 0.0), 0.0, 0.5);
+        e.target.value = op.aniso_depth_mod_mm;
+      }, { rerender: false, refreshField: false });
+
+      bindAnisoField(".op-aniso-stitch", (e) => {
+        op.aniso_stitch_tol_mm = clampNum(parseNum(e.target.value, 0.15), 0.0, 2.0);
+        e.target.value = op.aniso_stitch_tol_mm;
+      }, { rerender: false, refreshField: false });
+
+      bindAnisoField(".op-aniso-region", (e) => {
+        op.aniso_region_mask = ["all", "field_only", "model_only"].includes(e.target.value)
+          ? e.target.value
+          : "all";
+      }, { rerender: true, refreshField: true });
+
+      bindAnisoField(".op-aniso-thresh", (e) => {
+        op.aniso_field_threshold = clampNum(parseNum(e.target.value, 0.08), 0.0, 1.0);
+        e.target.value = op.aniso_field_threshold;
+      }, { rerender: false, refreshField: true });
+
+      bindAnisoField(".op-aniso-clearance", (e) => {
+        op.aniso_clearance_mm = clampNum(parseNum(e.target.value, 0.25), 0.0, 5.0);
+        e.target.value = op.aniso_clearance_mm;
+      }, { rerender: false, refreshField: true });
+
+      bindAnisoField(".op-aniso-drape", (e) => {
+        op.aniso_drape_on_relief = Boolean(e.target.checked);
+      }, { rerender: false, refreshField: false });
+
+      bindAnisoField(".op-aniso-source", (e) => {
+        op.aniso_source = ["side_input", "preset", "image"].includes(e.target.value)
+          ? e.target.value
+          : "side_input";
+      }, { rerender: true, refreshField: true });
+
+      bindAnisoField(".op-aniso-preset", (e) => {
+        op.aniso_preset = e.target.value || "sunburst";
+      }, { rerender: false, refreshField: true });
+
+      bindAnisoField(".op-aniso-preset-freq", (e) => {
+        op.aniso_preset_freq = clampNum(parseNum(e.target.value, 6.0), 0.5, 40.0);
+        e.target.value = op.aniso_preset_freq;
+      }, { rerender: false, refreshField: true });
+
+      bindAnisoField(".op-aniso-map-override", (e) => {
+        op.aniso_mapping_mode = e.target.value ? e.target.value : null;
+      }, { rerender: false, refreshField: true });
+
+      bindAnisoField(".op-aniso-az-override", (e) => {
+        const raw = String(e.target.value || "").trim();
+        op.aniso_light_azimuth_deg = raw === "" ? null : clampNum(parseNum(raw, 90.0), 0.0, 360.0);
+      }, { rerender: false, refreshField: true });
+
+      const anisoImgBtn = card.querySelector(".op-aniso-img-btn");
+      const anisoImgInput = card.querySelector(".op-aniso-img-input");
+      if (anisoImgBtn && anisoImgInput) {
+        anisoImgBtn.addEventListener("click", () => anisoImgInput.click());
+        anisoImgInput.addEventListener("change", async (e) => {
+          const file = e.target.files?.[0];
+          if (!file) return;
+          e.target.value = "";
+          const activeBackend = typeof getActiveBackend === "function" ? getActiveBackend() : null;
+          if (!activeBackend || typeof activeBackend.uploadAnisoImage !== "function") {
+            showToast("Anisotropic image upload is not supported by active backend", "error");
+            return;
+          }
+          try {
+            const res = await activeBackend.uploadAnisoImage(state.activeSide, op.id, file);
+            op.aniso_image_filename = res?.filename || file.name;
+            commitAnisoOp({ rerender: true, refreshField: true });
+            showToast(`Loaded anisotropic image: ${op.aniso_image_filename}`);
+          } catch (err) {
+            showToast(`Anisotropic image upload failed: ${err?.message || err}`, "error");
+          }
+        });
+      }
+    }
+
     if (op.area_mask_enabled) {
       card.addEventListener("mouseenter", () => {
         if (state.activeAreaMaskOpId !== op.id) {
@@ -5383,7 +6478,12 @@ function renderOperationsList() {
       });
     }
     card.querySelector(".op-rpm").addEventListener("change", (e) => {
-      op.rpm = Math.max(1000, Math.min(30000, Math.round(parseNum(e.target.value, 12000))));
+      const curTool = state.project.tools.find((x) => x.id === op.tool_id);
+      if (curTool && curTool.tool_type === "diamond_drag") {
+        op.rpm = 0;
+      } else {
+        op.rpm = Math.max(1000, Math.min(30000, Math.round(parseNum(e.target.value, 12000))));
+      }
       e.target.value = op.rpm;
       syncActiveOpsToOppositeIfLinked();
       invalidateActiveAndSyncedOpsFrom(idx);
@@ -5688,6 +6788,7 @@ function buildToolItemElement(t, idx, blankMat) {
               <option value="tapered_ball" ${selectedTypeVal === "tapered_ball" ? "selected" : ""}>Tapered Ball</option>
               <option value="v_engrave" ${selectedTypeVal === "v_engrave" ? "selected" : ""}>V-Bit / Engrave</option>
               <option value="chamfer" ${selectedTypeVal === "chamfer" ? "selected" : ""}>Chamfer Bit</option>
+              <option value="diamond_drag" ${selectedTypeVal === "diamond_drag" ? "selected" : ""}>Diamond Drag Bit</option>
             </select>
           </label>
           <label class="field">
@@ -5695,6 +6796,16 @@ function buildToolItemElement(t, idx, blankMat) {
             <input type="number" class="tl-diam" step="0.05" min="0.05" value="${t.diameter}" />
           </label>
         </div>
+        ${
+          t.tool_type === "diamond_drag"
+            ? `
+        <label class="check-row" style="margin-top:2px; margin-bottom:6px;">
+          <input type="checkbox" class="tl-spring-loaded" ${t.spring_loaded ? "checked" : ""} />
+          <span><strong>Spring-Loaded</strong> (preloaded diamond stylus; default depth 0.50 mm vs 0.03 mm rigid)</span>
+        </label>
+        `
+            : ""
+        }
         <div class="grid-2">
           <label class="field" style="margin-bottom:${t.tool_type === "v_engrave" || t.tool_type === "tapered_ball" ? "6px" : "0"};">
             <span>Flute Len (mm) <span class="help-tip" data-tip="Maximum cutting flute length in mm.">?</span></span>
@@ -5734,8 +6845,8 @@ function buildToolItemElement(t, idx, blankMat) {
         <div class="mat-preset-bar">${presetPillsHtml}</div>
         <div class="grid-3">
           <label class="field">
-            <span>Spindle RPM</span>
-            <input type="number" class="tl-rpm" step="500" min="1000" max="30000" value="${activePreset.rpm}" />
+            <span>${t.tool_type === "diamond_drag" ? 'Spindle RPM <span class="rpm-disabled-note">(OFF / M5)</span>' : "Spindle RPM"}</span>
+            <input type="number" class="tl-rpm${t.tool_type === "diamond_drag" ? " tl-rpm-disabled" : ""}" step="500" min="${t.tool_type === "diamond_drag" ? "0" : "1000"}" max="30000" value="${t.tool_type === "diamond_drag" ? 0 : activePreset.rpm}" ${t.tool_type === "diamond_drag" ? 'disabled title="0 (Spindle OFF / M5) — Diamond Drag bits run with spindle OFF"' : ""} />
           </label>
           <label class="field">
             <span>Feed XY (mm/m)</span>
@@ -5902,6 +7013,19 @@ function buildToolItemElement(t, idx, blankMat) {
       if (parseNum(cur.included_angle_deg, 0) <= 0) {
         cur.included_angle_deg = 30;
       }
+    } else if (val === "diamond_drag") {
+      cur.tool_type = "diamond_drag";
+      cur.category = "engraving";
+      cur.spring_loaded = Boolean(cur.spring_loaded);
+      cur.default_rpm = 0;
+      if (cur.material_presets && typeof cur.material_presets === "object") {
+        for (const k of Object.keys(cur.material_presets)) {
+          if (cur.material_presets[k]) cur.material_presets[k].rpm = 0;
+        }
+      }
+      if (parseNum(cur.included_angle_deg, 0) <= 0) {
+        cur.included_angle_deg = 120;
+      }
     } else if (val === "flat") {
       cur.tool_type = "flat";
       cur.category = "end_mill";
@@ -5918,6 +7042,19 @@ function buildToolItemElement(t, idx, blankMat) {
     renderOperationsList();
     saveToolsLibrary();
   });
+  const springEl = div.querySelector(".tl-spring-loaded");
+  if (springEl) {
+    springEl.addEventListener("change", (e) => {
+      const cur = getLiveTool();
+      cur.spring_loaded = Boolean(e.target.checked);
+      const defDepth = cur.spring_loaded ? 0.50 : 0.03;
+      cur.default_stepdown = defDepth;
+      invalidateOpsUsingTool(cur.id);
+      renderToolLibrary();
+      renderOperationsList();
+      saveToolsLibrary();
+    });
+  }
   div.querySelector(".tl-diam").addEventListener("change", (e) => {
     const cur = getLiveTool();
     cur.diameter = Math.max(0.05, parseNum(e.target.value, 3.175));
@@ -5972,7 +7109,10 @@ function buildToolItemElement(t, idx, blankMat) {
   div.querySelector(".tl-rpm").addEventListener("change", (e) => {
     const cur = getLiveTool();
     const curPreset = getToolCutPreset(cur, activePresetKey);
-    const val = Math.max(1000, Math.min(30000, Math.round(parseNum(e.target.value, curPreset.rpm))));
+    const val =
+      cur.tool_type === "diamond_drag"
+        ? 0
+        : Math.max(1000, Math.min(30000, Math.round(parseNum(e.target.value, curPreset.rpm))));
     updateToolPresetValue(cur, activePresetKey, "rpm", val);
     saveToolsLibrary();
   });
@@ -6114,6 +7254,8 @@ function renderStagePills() {
       raster_finish: "Raster Finish",
       rest_detail: "Rest Detail",
       chamfer_rim: "Rim Chamfer",
+      parametric_curve: "Parametric",
+      anisotropic_engrave: "Anisotropic",
     };
     camSide.operations.forEach((o, i) => {
       const cfg = sideOps.find((x) => x.id === o.op_id);
@@ -6377,6 +7519,9 @@ async function runCoalescedReliefPreview() {
       updateCoverageLabel();
       updateHudSummary();
       rebuildCoinMesh();
+      if (shouldShowAnisoViewport()) {
+        scheduleAnisotropicFieldRefresh(40);
+      }
     }
   } catch (err) {
     if (err?.code === "WASM_NOT_BUILT") {
@@ -7958,6 +9103,7 @@ function bindEvents() {
       stopTimelinePlayback();
       stopPathOptPolling();
       state.activeSide = btn.dataset.side;
+      state.anisoField = null;
       document.querySelectorAll(".side-btn").forEach((b) => b.classList.toggle("active", b === btn));
       state.activeStage = state.camData[state.activeSide]?.operations?.slice(-1)[0]?.op_id || "target";
       state.timelineFrac = 1.0;
@@ -7969,6 +9115,123 @@ function bindEvents() {
         startPathOptPolling(state.activeSide);
       }
     });
+  });
+
+  // Side Surface Mode Toggle (3D Relief vs Flat Anisotropic)
+  const surfaceModeToggle = document.getElementById("surfaceModeToggle");
+  if (surfaceModeToggle) {
+    surfaceModeToggle.querySelectorAll("button[data-surface-mode]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (!state.project) return;
+        const nextMode = btn.dataset.surfaceMode === "anisotropic" ? "anisotropic" : "relief";
+        const s = getSideSetup();
+        if (s.surface_mode === nextMode) return;
+        s.surface_mode = nextMode;
+        state.anisoField = null;
+        clearSideCamData(state.activeSide);
+        state.activeStage = "target";
+        syncFormFromProject({ force: true });
+        await syncProjectToServer();
+        await refreshReliefPreview();
+        rebuildToolpathLines();
+        if (nextMode === "anisotropic") {
+          scheduleAnisotropicFieldRefresh(30);
+        }
+      });
+    });
+  }
+
+  const onSetFlatAnisoOps = () => configureFlatAnisotropicOps();
+  document.getElementById("btnSetFlatAnisoOps")?.addEventListener("click", onSetFlatAnisoOps);
+  document.getElementById("btnApplySuggestedAnisoOps")?.addEventListener("click", onSetFlatAnisoOps);
+
+  const onAnisoSideParamChanged = ({ syncPanel = false } = {}) => {
+    readFormIntoProject();
+    const s = getSideSetup();
+    if (syncPanel) {
+      syncAnisoSidePanelFromSetup(s, { force: false });
+    }
+    clearSideCamData(state.activeSide);
+    scheduleSyncProjectToServer(140);
+    scheduleAnisotropicFieldRefresh(90);
+  };
+
+  document.getElementById("anisoMappingMode")?.addEventListener("change", () =>
+    onAnisoSideParamChanged({ syncPanel: true })
+  );
+  bindSliderPair("anisoLightAzimuthRange", "anisoLightAzimuthNum", () => {
+    const az = parseNum(document.getElementById("anisoLightAzimuthNum")?.value, 90.0);
+    state.anisoViewLightAz = az;
+    updateAnisoViewportBarUI();
+    updateAnisoShaderUniforms();
+    onAnisoSideParamChanged({ syncPanel: false });
+  });
+  ["anisoAngleMin", "anisoAngleMax"].forEach((id) => {
+    document.getElementById(id)?.addEventListener("change", () => onAnisoSideParamChanged());
+  });
+  document.getElementById("anisoContourPerp")?.addEventListener("change", () =>
+    onAnisoSideParamChanged()
+  );
+
+  document.getElementById("anisoRelightEnabled")?.addEventListener("change", () =>
+    onAnisoSideParamChanged({ syncPanel: true })
+  );
+  document.getElementById("btnToggleAnisoRelight")?.addEventListener("click", () => {
+    state.anisoRelightExpanded = !state.anisoRelightExpanded;
+    syncAnisoSidePanelFromSetup(getSideSetup(), { force: false });
+  });
+  [
+    "anisoRelightAzimuth",
+    "anisoRelightElevation",
+    "anisoRelightAmbient",
+    "anisoRelightDiffuse",
+    "anisoRelightSpecular",
+    "anisoRelightShininess",
+    "anisoRelightContrast",
+  ].forEach((id) => {
+    document.getElementById(id)?.addEventListener("input", () => onAnisoSideParamChanged());
+    document.getElementById(id)?.addEventListener("change", () => onAnisoSideParamChanged());
+  });
+
+  // Interactive 3D Viewport Anisotropic BRDF Preview Controls
+  const anisoPreviewToggle = document.getElementById("anisoPreviewModeToggle");
+  if (anisoPreviewToggle) {
+    anisoPreviewToggle.querySelectorAll("button[data-aniso-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextMode = btn.dataset.anisoMode || "brdf";
+        if (state.anisoPreviewMode === nextMode) return;
+        const wasStandard = state.anisoPreviewMode === "standard";
+        state.anisoPreviewMode = nextMode;
+        updateAnisoViewportBarUI();
+        if (nextMode === "standard" || wasStandard || !state.anisoShaderMat) {
+          rebuildCoinMesh();
+          if (nextMode !== "standard" && !state.anisoField) {
+            scheduleAnisotropicFieldRefresh(20);
+          }
+        } else {
+          updateAnisoShaderUniforms();
+        }
+      });
+    });
+  }
+
+  document.getElementById("anisoViewLightAz")?.addEventListener("input", (e) => {
+    state.anisoViewLightAz = parseNum(e.target.value, 90.0);
+    const valEl = document.getElementById("anisoViewLightAzVal");
+    if (valEl) valEl.textContent = `${Math.round(state.anisoViewLightAz)}°`;
+    updateAnisoShaderUniforms();
+  });
+  document.getElementById("anisoViewLightEl")?.addEventListener("input", (e) => {
+    state.anisoViewLightEl = parseNum(e.target.value, 42.0);
+    const valEl = document.getElementById("anisoViewLightElVal");
+    if (valEl) valEl.textContent = `${Math.round(state.anisoViewLightEl)}°`;
+    updateAnisoShaderUniforms();
+  });
+  document.getElementById("anisoViewContrast")?.addEventListener("input", (e) => {
+    state.anisoViewContrast = parseNum(e.target.value, 1.15);
+    const valEl = document.getElementById("anisoViewContrastVal");
+    if (valEl) valEl.textContent = Number(state.anisoViewContrast).toFixed(2);
+    updateAnisoShaderUniforms();
   });
 
   // Live Move / Scale / Rotate / Z-Clip Slider Pairs
@@ -9665,6 +10928,12 @@ function bindEvents() {
       syncZ1ProbeInputs();
     });
   }
+  const btnZ1CancelUpload = document.getElementById("btnZ1CancelUpload");
+  if (btnZ1CancelUpload) {
+    btnZ1CancelUpload.addEventListener("click", () => {
+      cancelActiveZ1Upload();
+    });
+  }
   const btnZ1UploadOnly = document.getElementById("btnZ1UploadOnly");
   if (btnZ1UploadOnly) {
     btnZ1UploadOnly.addEventListener("click", () => {
@@ -10586,6 +11855,162 @@ function setZ1SendFeedback(text, level = "info") {
   el.style.display = "block";
 }
 
+function setZ1UploadProgress(info) {
+  if (typeof document === "undefined") return;
+  const box = document.getElementById("z1UploadProgress");
+  if (!box) return;
+  if (!info) {
+    box.style.display = "none";
+    const fill = document.getElementById("z1UploadBarFill");
+    if (fill) {
+      fill.style.width = "0%";
+      fill.classList.remove("is-indeterminate", "is-success", "is-warn", "is-error");
+    }
+    return;
+  }
+  const stageEl = document.getElementById("z1UploadStage");
+  const pctEl = document.getElementById("z1UploadPct");
+  const fillEl = document.getElementById("z1UploadBarFill");
+  const metaEl = document.getElementById("z1UploadMeta");
+
+  const indeterminate = Boolean(info.indeterminate);
+  const rawPct = Number(info.pct);
+  const clampedPct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : 0;
+
+  if (stageEl) stageEl.textContent = String(info.stageText || "Uploading…");
+  if (pctEl) pctEl.textContent = indeterminate ? "…" : `${Math.round(clampedPct)}%`;
+  if (fillEl) {
+    fillEl.classList.remove("is-indeterminate", "is-success", "is-warn", "is-error");
+    if (indeterminate) {
+      fillEl.classList.add("is-indeterminate");
+      fillEl.style.width = "100%";
+    } else {
+      fillEl.style.width = `${clampedPct.toFixed(1)}%`;
+    }
+    if (info.tone === "success") fillEl.classList.add("is-success");
+    else if (info.tone === "warn") fillEl.classList.add("is-warn");
+    else if (info.tone === "error") fillEl.classList.add("is-error");
+  }
+  if (metaEl) {
+    const meta = String(info.metaText || "").trim();
+    metaEl.textContent = meta;
+    metaEl.style.display = meta ? "block" : "none";
+  }
+  box.style.display = "block";
+}
+
+function formatZ1Bytes(n) {
+  const num = Number(n);
+  if (!Number.isFinite(num) || num < 0) return "0 B";
+  return typeof formatByteSize === "function" ? formatByteSize(num) : `${Math.round(num)} B`;
+}
+
+function describeZ1UploadProgress(task, { start = false, filename = "", fallbackBytesTotal = 0 } = {}) {
+  const stage = String(task?.stage || task?.status || "").toLowerCase();
+  const fname = String(task?.filename || filename || "").trim();
+  const bytesSent = Math.max(0, Number(task?.bytes_sent) || 0);
+  const bytesTotal = Math.max(0, Number(task?.bytes_total) || Number(fallbackBytesTotal) || 0);
+  const blocksDone = Math.max(0, Number(task?.blocks_done) || 0);
+  const blocksTotal = Math.max(0, Number(task?.blocks_total) || 0);
+  const rawPct = Number(task?.pct);
+  const pct = Number.isFinite(rawPct)
+    ? Math.max(0, Math.min(100, rawPct))
+    : bytesTotal > 0
+      ? Math.max(0, Math.min(100, (bytesSent / bytesTotal) * 100))
+      : 0;
+
+  if ((task?.cancel_requested || state.z1CancelRequested) && stage !== "cancelled" && stage !== "completed" && stage !== "failed") {
+    return {
+      stageText: "Cancelling upload…",
+      pct,
+      indeterminate: true,
+      tone: "warn",
+      metaText:
+        bytesTotal > 0
+          ? `${formatZ1Bytes(bytesSent)} / ${formatZ1Bytes(bytesTotal)} · waiting for Makera Z1 transfer to abort`
+          : "Waiting for Makera Z1 transfer to abort",
+    };
+  }
+
+  if (stage === "checking_md5") {
+    return {
+      stageText: "Checking MD5…",
+      pct: 0,
+      indeterminate: true,
+      metaText: fname
+        ? `Checking if ${fname}${bytesTotal > 0 ? ` (${formatZ1Bytes(bytesTotal)})` : ""} already matches Z1 SD card`
+        : "Checking MD5 hash on Makera Z1 SD card",
+    };
+  }
+
+  if (stage === "uploading") {
+    const pctInt = Math.round(pct);
+    const stageText =
+      bytesTotal > 0
+        ? `Uploading ${pctInt}% (${formatZ1Bytes(bytesSent)} / ${formatZ1Bytes(bytesTotal)})…`
+        : `Uploading ${pctInt}%…`;
+    const metaParts = [];
+    if (fname) metaParts.push(fname);
+    if (blocksTotal > 0) metaParts.push(`Block ${blocksDone} / ${blocksTotal}`);
+    return {
+      stageText,
+      pct,
+      indeterminate: false,
+      metaText: metaParts.join(" · "),
+    };
+  }
+
+  if (stage === "starting") {
+    return {
+      stageText: "Starting job on Makera Z1…",
+      pct: 100,
+      indeterminate: true,
+      metaText: fname ? `Starting ${fname} on Makera Z1` : "Starting playback on Makera Z1",
+    };
+  }
+
+  if (stage === "completed") {
+    return {
+      stageText: task?.skipped_md5
+        ? "MD5 matched — upload skipped"
+        : task?.started
+          ? "Uploaded & started on Makera Z1"
+          : "Upload complete",
+      pct: 100,
+      indeterminate: false,
+      tone: "success",
+      metaText: fname && bytesTotal > 0 ? `${fname} (${formatZ1Bytes(bytesTotal)})` : fname,
+    };
+  }
+
+  if (stage === "cancelled") {
+    return {
+      stageText: "Upload cancelled",
+      pct,
+      indeterminate: false,
+      tone: "warn",
+      metaText: fname ? `Aborted upload of ${fname}` : "Upload aborted",
+    };
+  }
+
+  if (stage === "failed") {
+    return {
+      stageText: "Upload failed",
+      pct,
+      indeterminate: false,
+      tone: "error",
+      metaText: String(task?.error || ""),
+    };
+  }
+
+  return {
+    stageText: start ? "Uploading .NC & starting job on Makera Z1…" : "Uploading .NC to Makera Z1 SD card…",
+    pct,
+    indeterminate: true,
+    metaText: fname,
+  };
+}
+
 function updateZ1StatusUI(st) {
   if (typeof document === "undefined") return;
   const status = st || state.z1Status || {};
@@ -10623,6 +12048,17 @@ function updateZ1StatusUI(st) {
     btn.classList.remove("is-idle", "is-busy", "is-offline");
     btn.classList.add(statusClass);
     btn.title = `Send .NC job to Makera Z1 — ${tipSuffix}`;
+  }
+
+  const btnCancelUpload = document.getElementById("btnZ1CancelUpload");
+  if (btnCancelUpload) {
+    const showCancel = Boolean(state.z1Sending && state.z1ActiveJobId);
+    btnCancelUpload.style.display = showCancel ? "" : "none";
+    const canCancel = Boolean(
+      showCancel && state.z1ActiveJobCancelable !== false && !state.z1CancelRequested
+    );
+    btnCancelUpload.disabled = !canCancel;
+    btnCancelUpload.textContent = state.z1CancelRequested ? "Cancelling…" : "✕ Cancel Upload";
   }
 
   const btnUploadOnly = document.getElementById("btnZ1UploadOnly");
@@ -10725,7 +12161,10 @@ function openZ1SendModal({ source = "topbar" } = {}) {
   if (urlEl) {
     urlEl.value = getSavedZ1MonitorUrl();
   }
-  setZ1SendFeedback("");
+  if (!state.z1Sending) {
+    setZ1SendFeedback("");
+    setZ1UploadProgress(null);
+  }
   syncZ1ProbeInputs();
   renderZ1ExportScopeSummary();
   updateZ1StatusUI(state.z1Status);
@@ -10737,6 +12176,41 @@ function closeZ1SendModal() {
   if (typeof document === "undefined") return;
   const modal = document.getElementById("z1SendModal");
   if (modal) modal.style.display = "none";
+}
+
+async function cancelActiveZ1Upload() {
+  const jobId = state.z1ActiveJobId;
+  if (!state.z1Sending || !jobId || state.z1CancelRequested) return;
+  state.z1CancelRequested = true;
+  updateZ1StatusUI(state.z1Status);
+  setZ1SendFeedback("Cancelling upload on Makera Z1…", "warn");
+
+  try {
+    const monitorUrl = state.z1ActiveJobMonitorUrl || getSavedZ1MonitorUrl();
+    const activeBackend = typeof getActiveBackend === "function" ? getActiveBackend() : null;
+    let res;
+    if (activeBackend && typeof activeBackend.cancelZ1Job === "function") {
+      res = await activeBackend.cancelZ1Job(jobId, monitorUrl);
+    } else {
+      const cleanUrl = monitorUrl ? String(monitorUrl).trim() : "";
+      const qs = cleanUrl ? `?url=${encodeURIComponent(cleanUrl)}` : "";
+      const httpRes = await fetch(`/api/z1/job-cancel/${encodeURIComponent(String(jobId))}${qs}`, {
+        method: "POST",
+        headers: { Accept: "application/json" },
+      });
+      res = await httpRes.json().catch(() => ({}));
+      if (!httpRes.ok) {
+        throw new Error(res?.detail || res?.error || `Cancel failed (HTTP ${httpRes.status})`);
+      }
+    }
+    if (res && res.ok === false && res.error) {
+      setZ1SendFeedback(`Cancel notice: ${res.error}`, "warn");
+    }
+  } catch (err) {
+    setZ1SendFeedback(`Cancel request error: ${err?.message || "Failed to cancel upload"}`, "warn");
+  } finally {
+    updateZ1StatusUI(state.z1Status);
+  }
 }
 
 async function submitZ1Job({ start = false } = {}) {
@@ -10814,7 +12288,17 @@ async function submitZ1Job({ start = false } = {}) {
   };
 
   state.z1Sending = true;
+  state.z1ActiveJobId = null;
+  state.z1ActiveJobMonitorUrl = monitorUrl;
+  state.z1CancelRequested = false;
+  state.z1ActiveJobCancelable = false;
   updateZ1StatusUI(state.z1Status);
+  setZ1UploadProgress({
+    stageText: "Preparing .NC job…",
+    pct: 0,
+    indeterminate: true,
+    metaText: "Exporting G-code & submitting to z1-monitor",
+  });
   setZ1SendFeedback(
     start ? "Uploading .NC & starting job on Makera Z1…" : "Uploading .NC to Makera Z1 SD card…",
     "info"
@@ -10822,8 +12306,167 @@ async function submitZ1Job({ start = false } = {}) {
 
   try {
     const activeBackend = typeof getActiveBackend === "function" ? getActiveBackend() : null;
+    const useAsyncApi = activeBackend
+      ? typeof activeBackend.sendZ1JobAsync === "function" &&
+        typeof activeBackend.getZ1JobStatus === "function"
+      : true;
+
     let res;
-    if (activeBackend && typeof activeBackend.sendZ1Job === "function") {
+    if (useAsyncApi) {
+      let initRes;
+      if (activeBackend && typeof activeBackend.sendZ1JobAsync === "function") {
+        initRes = await activeBackend.sendZ1JobAsync(payload);
+      } else {
+        const httpRes = await fetch("/api/z1/send-job-async", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const json = await httpRes.json().catch(() => ({}));
+        if (!httpRes.ok) {
+          throw new Error(json?.detail || json?.error || `Send to Z1 failed (HTTP ${httpRes.status})`);
+        }
+        initRes = json;
+      }
+
+      if (!initRes || !initRes.ok) {
+        const errMsg =
+          initRes?.error ||
+          `z1-monitor rejected job${initRes?.status_code ? ` (HTTP ${initRes.status_code})` : ""}`;
+        setZ1UploadProgress({
+          stageText: "Upload failed",
+          pct: 0,
+          indeterminate: false,
+          tone: "error",
+          metaText: errMsg,
+        });
+        setZ1SendFeedback(`Error: ${errMsg}`, "error");
+        return;
+      }
+
+      const jobMeta = {
+        filename: initRes.filename,
+        bytes_total: Number(initRes.bytes_total) || Number(initRes.bytes_sent) || 0,
+        probe_mode: initRes.probe_mode,
+        probe_x: initRes.probe_x,
+        probe_y: initRes.probe_y,
+        xmin: initRes.xmin,
+        ymin: initRes.ymin,
+        z_probe_offset_x: initRes.z_probe_offset_x,
+        z_probe_offset_y: initRes.z_probe_offset_y,
+        z1_monitor_url: initRes.z1_monitor_url || monitorUrl,
+      };
+
+      const initStatus = String(initRes.status || initRes.stage || "").toLowerCase();
+      const isInitTerminal =
+        !initRes.job_id ||
+        initStatus === "completed" ||
+        initStatus === "cancelled" ||
+        initStatus === "failed";
+
+      if (isInitTerminal) {
+        res = {
+          ...jobMeta,
+          ...initRes,
+          bytes_sent: Number(initRes.bytes_total) || Number(initRes.bytes_sent) || jobMeta.bytes_total,
+        };
+      } else {
+        state.z1ActiveJobId = initRes.job_id;
+        state.z1ActiveJobMonitorUrl = jobMeta.z1_monitor_url;
+        state.z1CancelRequested = Boolean(initRes.cancel_requested);
+        state.z1ActiveJobCancelable = initRes.cancelable !== false;
+        updateZ1StatusUI(state.z1Status);
+
+        const initProgress = describeZ1UploadProgress(initRes, {
+          start,
+          filename: jobMeta.filename,
+          fallbackBytesTotal: jobMeta.bytes_total,
+        });
+        setZ1UploadProgress(initProgress);
+        setZ1SendFeedback(initProgress.stageText, state.z1CancelRequested ? "warn" : "info");
+
+        const pollJobStatus = async (jobId, url) => {
+          if (activeBackend && typeof activeBackend.getZ1JobStatus === "function") {
+            return activeBackend.getZ1JobStatus(jobId, url);
+          }
+          const cleanUrl = url ? String(url).trim() : "";
+          const qs = cleanUrl ? `?url=${encodeURIComponent(cleanUrl)}` : "";
+          const httpRes = await fetch(
+            `/api/z1/job-status/${encodeURIComponent(String(jobId))}${qs}`,
+            { method: "GET", headers: { Accept: "application/json" } }
+          );
+          const json = await httpRes.json().catch(() => ({}));
+          if (!httpRes.ok) {
+            throw new Error(json?.detail || json?.error || `Poll failed (HTTP ${httpRes.status})`);
+          }
+          return json;
+        };
+
+        let consecutivePollErrors = 0;
+        let lastPoll = initRes;
+        while (true) {
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          let pollRes;
+          try {
+            pollRes = await pollJobStatus(state.z1ActiveJobId, jobMeta.z1_monitor_url);
+            consecutivePollErrors = 0;
+          } catch (pollErr) {
+            consecutivePollErrors += 1;
+            if (consecutivePollErrors >= 5) {
+              throw pollErr;
+            }
+            continue;
+          }
+
+          if (!pollRes) {
+            consecutivePollErrors += 1;
+            if (consecutivePollErrors >= 5) {
+              throw new Error("Lost contact with z1-monitor while polling upload progress.");
+            }
+            continue;
+          }
+
+          // Transient network error wrapped by z1_client (status_code === null)
+          if (pollRes.ok === false && pollRes.status_code == null && pollRes.status === "failed") {
+            consecutivePollErrors += 1;
+            if (consecutivePollErrors < 5) {
+              continue;
+            }
+          }
+
+          lastPoll = pollRes;
+          if (pollRes.cancel_requested) {
+            state.z1CancelRequested = true;
+          }
+          state.z1ActiveJobCancelable = pollRes.cancelable !== false;
+          updateZ1StatusUI(state.z1Status);
+
+          const progressView = describeZ1UploadProgress(pollRes, {
+            start,
+            filename: jobMeta.filename,
+            fallbackBytesTotal: jobMeta.bytes_total,
+          });
+          setZ1UploadProgress(progressView);
+
+          const stLower = String(pollRes.status || pollRes.stage || "").toLowerCase();
+          if (stLower === "completed" || stLower === "cancelled" || stLower === "failed") {
+            res = {
+              ...jobMeta,
+              ...pollRes,
+              filename: pollRes.filename || jobMeta.filename,
+              bytes_sent:
+                Number(pollRes.bytes_total) || Number(pollRes.bytes_sent) || jobMeta.bytes_total,
+            };
+            break;
+          }
+          setZ1SendFeedback(progressView.stageText, state.z1CancelRequested ? "warn" : "info");
+        }
+        if (!res) {
+          res = { ...jobMeta, ...lastPoll };
+        }
+      }
+    } else if (activeBackend && typeof activeBackend.sendZ1Job === "function") {
+      // Clean fallback for backends/mocks that only implement synchronous sendZ1Job
       res = await activeBackend.sendZ1Job(payload);
     } else {
       const httpRes = await fetch("/api/z1/send-job", {
@@ -10838,18 +12481,45 @@ async function submitZ1Job({ start = false } = {}) {
       res = json;
     }
 
-    if (!res || !res.ok) {
+    if (res && (res.cancelled || String(res.status || "").toLowerCase() === "cancelled")) {
+      setZ1UploadProgress(
+        describeZ1UploadProgress(
+          { ...res, status: "cancelled", stage: "cancelled" },
+          { start, filename: res.filename, fallbackBytesTotal: res.bytes_total || res.bytes_sent }
+        )
+      );
+      setZ1SendFeedback("Upload cancelled. No job was started on Makera Z1.", "warn");
+      if (typeof showToast === "function") {
+        showToast("Makera Z1 upload cancelled", "warn");
+      }
+      refreshZ1Status({ silent: true });
+      return;
+    }
+
+    if (!res || !res.ok || String(res.status || "").toLowerCase() === "failed") {
       const errMsg =
         res?.error ||
         `z1-monitor rejected job${res?.status_code ? ` (HTTP ${res.status_code})` : ""}`;
+      setZ1UploadProgress(
+        describeZ1UploadProgress(
+          { ...res, status: "failed", stage: "failed", error: errMsg },
+          { start, filename: res?.filename, fallbackBytesTotal: res?.bytes_total || res?.bytes_sent }
+        )
+      );
       setZ1SendFeedback(`Error: ${errMsg}`, "error");
       return;
     }
 
-    const bytesLabel =
-      typeof formatByteSize === "function" && Number.isFinite(Number(res.bytes_sent))
-        ? formatByteSize(Number(res.bytes_sent))
-        : `${res.bytes_sent || 0} B`;
+    const displayBytes =
+      Number(res.bytes_total) || Number(res.bytes_sent) || 0;
+    setZ1UploadProgress(
+      describeZ1UploadProgress(
+        { ...res, status: "completed", stage: "completed", pct: 100 },
+        { start, filename: res.filename, fallbackBytesTotal: displayBytes }
+      )
+    );
+
+    const bytesLabel = formatZ1Bytes(displayBytes);
     const uploadLine = res.skipped_md5
       ? `✓ Skipped upload — identical file already on SD (MD5 match): ${res.filename} (${bytesLabel})`
       : `✓ Uploaded to Z1 SD card: ${res.filename} (${bytesLabel})`;
@@ -10871,9 +12541,21 @@ async function submitZ1Job({ start = false } = {}) {
       refreshZ1Status({ silent: true });
     }
   } catch (err) {
-    setZ1SendFeedback(`Error: ${err?.message || "Failed to send job to Makera Z1"}`, "error");
+    const errMsg = err?.message || "Failed to send job to Makera Z1";
+    setZ1UploadProgress({
+      stageText: "Upload failed",
+      pct: 0,
+      indeterminate: false,
+      tone: "error",
+      metaText: errMsg,
+    });
+    setZ1SendFeedback(`Error: ${errMsg}`, "error");
   } finally {
     state.z1Sending = false;
+    state.z1ActiveJobId = null;
+    state.z1ActiveJobMonitorUrl = null;
+    state.z1CancelRequested = false;
+    state.z1ActiveJobCancelable = false;
     updateZ1StatusUI(state.z1Status);
   }
 }

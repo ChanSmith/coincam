@@ -1,11 +1,17 @@
 /* tslint:disable */
 /* eslint-disable */
 
+export function build_anisotropic_region_mask_wasm(cut_mask: Uint8Array | number[], base_relief_norm: Float32Array | number[], w: number, h: number, res_mm: number, region_mask: string, threshold: number, clearance_mm: number): Uint8Array;
+
 export function clear_func_raster(): void;
 
 export function clear_overlay_image(side: string): void;
 
 export function clear_overlay_image_for_layer(side: string, layer_id: string): void;
+
+export function compute_anisotropic_field_json(project_json: string, side: string, op_id?: string | null, asset_bytes?: Uint8Array | number[] | null, filename?: string | null): string;
+
+export function compute_anisotropic_field_wasm(scalar: Float32Array | number[], cut_mask: Uint8Array | number[], w: number, h: number, res_mm: number, relief_depth_mm: number, config_json: string): object;
 
 /**
  * Return current compute engine string ("webgpu" if initialized, else "wasm-cpu").
@@ -32,6 +38,8 @@ export function func_prelude_names(mode: string): any;
 
 export function func_raster_key(mode: string, code: string, param_names_json: string, param_values: Float32Array | number[]): string;
 
+export function generate_anisotropic_paths_wasm(theta: Float32Array | number[], mask: Uint8Array | number[], w: number, h: number, res_mm: number, algorithm: string, stepover_mm: number, stitch_tol_mm: number): any;
+
 export function generate_toolpaths_stream(req_json: string, obverse_bytes: Uint8Array | number[] | null | undefined, obverse_name: string | null | undefined, reverse_bytes: Uint8Array | number[] | null | undefined, reverse_name: string | null | undefined, on_event: Function): Promise<void>;
 
 /**
@@ -57,6 +65,8 @@ export function probe_gcode_json(req_json: string): string;
 
 export function reset_procedural_json(project_json: string, side: string): string;
 
+export function set_aniso_image(side: string, op_id: string, width: number, height: number, data: Float32Array): void;
+
 export function set_func_raster(key: string, width: number, height: number, data: Float32Array | number[]): void;
 
 export function set_overlay_image(side: string, width: number, height: number, data: Float32Array): void;
@@ -71,9 +81,12 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
+    readonly build_anisotropic_region_mask_wasm: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number];
     readonly clear_func_raster: () => void;
     readonly clear_overlay_image: (a: number, b: number) => void;
     readonly clear_overlay_image_for_layer: (a: number, b: number, c: number, d: number) => void;
+    readonly compute_anisotropic_field_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
+    readonly compute_anisotropic_field_wasm: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
     readonly compute_engine: () => [number, number];
     readonly default_project_json: () => [number, number];
     readonly default_tools_json: () => [number, number];
@@ -85,6 +98,7 @@ export interface InitOutput {
     readonly func_gpu_available: () => number;
     readonly func_prelude_names: (a: number, b: number) => [number, number, number];
     readonly func_raster_key: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
+    readonly generate_anisotropic_paths_wasm: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number];
     readonly generate_toolpaths_stream: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: any) => any;
     readonly gpu_gaussian_blur_f32: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly init_gpu: () => any;
@@ -94,6 +108,7 @@ export interface InitOutput {
     readonly preview_relief_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly probe_gcode_json: (a: number, b: number) => [number, number, number, number];
     readonly reset_procedural_json: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly set_aniso_image: (a: number, b: number, c: number, d: number, e: number, f: number, g: any) => [number, number];
     readonly set_func_raster: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
     readonly set_overlay_image: (a: number, b: number, c: number, d: number, e: any) => [number, number];
     readonly set_overlay_image_for_layer: (a: number, b: number, c: number, d: number, e: number, f: number, g: any) => [number, number];

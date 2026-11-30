@@ -1048,7 +1048,7 @@ def test_makera_metal_tool_library_presets_and_legacy_migration(tmp_path: Path):
        preserves custom user tools, adds `T7..T18`, and writes `tools_library.json` cleanly.
     """
     tools = build_default_tools()
-    assert len(tools) == 18
+    assert len(tools) == 20
 
     ids = [t.id for t in tools]
     slots = [t.tool_number for t in tools]
@@ -1066,12 +1066,15 @@ def test_makera_metal_tool_library_presets_and_legacy_migration(tmp_path: Path):
     }
     assert legacy_ids.issubset(by_id.keys())
 
-    # Every tool must carry aluminum, brass, copper, silver, gold presets at Z1-safe RPM (12,000)
+    # Every tool must carry aluminum, brass, copper, silver, gold presets at Z1-safe RPM (12,000, or 0 for diamond drag)
     for t in tools:
         assert {"aluminum", "brass", "copper", "silver", "gold"}.issubset(t.material_presets.keys())
         for mat_key in ("aluminum", "brass", "copper", "silver", "gold"):
             p = t.material_presets[mat_key]
-            assert 1000 <= p.rpm <= 13000, f"{t.id} {mat_key} RPM {p.rpm} exceeds Makera Z1 spindle limit!"
+            if t.tool_type == ToolType.DIAMOND_DRAG:
+                assert p.rpm == 0, f"{t.id} {mat_key} Diamond Drag RPM must be 0, got {p.rpm}!"
+            else:
+                assert 1000 <= p.rpm <= 13000, f"{t.id} {mat_key} RPM {p.rpm} exceeds Makera Z1 spindle limit!"
         br = t.material_presets["brass"]
         assert t.default_rpm == br.rpm
         assert t.default_feed_xy == pytest.approx(br.feed_xy)
@@ -1173,7 +1176,7 @@ def test_makera_metal_tool_library_presets_and_legacy_migration(tmp_path: Path):
     mig_ws = WorkspaceSession(cache_dir=mig_dir, persist=True)
     try:
         mig_by_id = {t.id: t for t in mig_ws.project.tools}
-        assert len(mig_ws.project.tools) == 19  # 18 Makera defaults + 1 preserved custom user tool
+        assert len(mig_ws.project.tools) == 21  # 20 Makera defaults (incl. 2 Diamond Drag) + 1 preserved custom user tool
         assert mig_by_id["t1_flat_3175"].default_rpm == 12000
         assert "brass" in mig_by_id["t1_flat_3175"].material_presets
         assert "tool_user_legacy_custom" in mig_by_id
@@ -1216,11 +1219,11 @@ def test_global_persistent_tools_api_and_project_import_merge(isolated_workspace
     # Customize t1_flat_3175 inside this archived project
     proj_to_save["tools"][0]["default_feed_xy"] = 275.0
     proj_to_save["tools"][0]["material_presets"]["brass"]["feed_xy"] = 275.0
-    # Add a project-specific tool referenced by obverse detail pass (using slot T19)
+    # Add a project-specific tool referenced by obverse detail pass (using slot T21)
     proj_special_tool = {
         "id": "tool_proj_die_vbit",
         "name": "Project Die 15deg Engraver",
-        "tool_number": 19,
+        "tool_number": 21,
         "tool_type": "v_engrave",
         "diameter": 3.175,
         "tip_diameter": 0.08,
@@ -1254,7 +1257,7 @@ def test_global_persistent_tools_api_and_project_import_merge(isolated_workspace
     global_dup_tool = {
         "id": "tool_global_dup_ball03",
         "name": "0.3mm Ultra-Fine Ball (Global Custom)",
-        "tool_number": 19,  # intentionally collides with tool_proj_die_vbit's T19!
+        "tool_number": 21,  # intentionally collides with tool_proj_die_vbit's T21!
         "tool_type": "ball",
         "diameter": 0.30,
         "tip_diameter": 0.0,
@@ -1433,7 +1436,9 @@ def test_reset_default_tools_merge_and_replace_modes(isolated_workspace_cache: P
     assert "tool_custom_active_engraver" in rep_tools, (
         "mode=replace must retain custom tool referenced by active operations!"
     )
-    assert len(rep_tools) == 19  # 18 Makera defaults + 1 retained active custom tool
+    assert len(rep_tools) == 21  # 20 defaults (18 Makera + 2 Diamond Drag) + 1 retained active custom tool
+    assert "diamond_drag_rigid" in rep_tools
+    assert "diamond_drag_spring" in rep_tools
 
     # Active operation referencing `tool_custom_active_engraver` still generates toolpaths cleanly!
     r_gen = client.post("/api/generate-toolpaths", json={"project": rep_data["project"], "side": "obverse"})
@@ -1452,7 +1457,7 @@ def test_tool_library_categories_and_legacy_inference(tmp_path: Path):
        without breaking `tools_library.json`.
     """
     tools = build_default_tools()
-    assert len(tools) == 18
+    assert len(tools) == 20
     by_id = {t.id: t for t in tools}
 
     expected_end_mills = {"t1_flat_3175", "t2_flat_150", "t7_flat_250", "t8_flat_200", "t9_flat_100"}
@@ -1471,6 +1476,8 @@ def test_tool_library_categories_and_legacy_inference(tmp_path: Path):
         "t15_vbit_030_30deg",
         "t16_vbit_040_30deg",
         "t17_vbit_050_30deg",
+        "diamond_drag_rigid",
+        "diamond_drag_spring",
     }
     expected_chamfer = {"t18_chamfer_010_90deg"}
 
@@ -1899,12 +1906,12 @@ def test_custom_tool_sequential_rename_and_property_persistence(isolated_workspa
     """
     client = TestClient(app)
     initial_tools = client.get("/api/tools").json()["tools"]
-    assert len(initial_tools) == 18
+    assert len(initial_tools) == 20
 
     new_custom = {
         "id": "tool_custom_seq_vbit",
-        "name": "Engraving V-Bit T19",
-        "tool_number": 19,
+        "name": "Engraving V-Bit T21",
+        "tool_number": 21,
         "tool_type": "v_engrave",
         "category": "engraving",
         "diameter": 3.175,
@@ -7122,6 +7129,7 @@ function getOrCreateEl(id) {
         return false;
       },
       querySelector() { return null; },
+      querySelectorAll() { return []; },
       click() {},
     };
     elements.set(id, el);
@@ -7206,6 +7214,13 @@ const sandbox = {
   isRadialStrategy: (st) => st === "spiral_finish" || st === "chamfer_rim",
   getOpRadialMode: (op) => (op && op.radial_direction) || "default",
   getToolCategory: () => "end_mill",
+  ensureDiamondDragTools: () => {},
+  normalizeSideAnisoFields: () => {},
+  normalizeOpAnisoFields: () => {},
+  syncAnisoUI: () => {},
+  scheduleAnisoFieldRefresh: () => {},
+  updateAnisoViewportControls: () => {},
+  updateAnisoViewportBarUI: () => {},
   generateUniqueId: (p) => p + "_new",
   renderOperationsList: () => {},
   renderToolLibrary: () => {},
@@ -7858,6 +7873,7 @@ const sandbox = {
     reliefPreview: null,
   },
   getSideSetup: () => sandbox.state.project.obverse,
+  getSideOps: () => [],
   document: {
     getElementById(id) {
       if (id === "visualZExag") return { value: "1" };

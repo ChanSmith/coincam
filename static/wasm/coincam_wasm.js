@@ -1,5 +1,43 @@
 /* @ts-self-types="./coincam_wasm.d.ts" */
 
+/**
+ * @param {Uint8Array | number[]} cut_mask
+ * @param {Float32Array | number[]} base_relief_norm
+ * @param {number} w
+ * @param {number} h
+ * @param {number} res_mm
+ * @param {string} region_mask
+ * @param {number} threshold
+ * @param {number} clearance_mm
+ * @returns {Uint8Array}
+ */
+export function build_anisotropic_region_mask_wasm(cut_mask, base_relief_norm, w, h, res_mm, region_mask, threshold, clearance_mm) {
+    const val4 = +w;
+    const val5 = +h;
+    const val6 = +res_mm;
+    const val7 = +threshold;
+    const val8 = +clearance_mm;
+    let ptr0, len0, ptr1, len1, ptr2, len2;
+    try {
+        ptr0 = passArray8ToWasm0(cut_mask, wasm.__wbindgen_malloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passArrayF32ToWasm0(base_relief_norm, wasm.__wbindgen_malloc);
+        len1 = WASM_VECTOR_LEN;
+        ptr2 = passStringToWasm0(region_mask, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len2 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 4, 4); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.build_anisotropic_region_mask_wasm(ptr0, len0, ptr1, len1, val4, val5, val6, ptr2, len2, val7, val8);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
 export function clear_func_raster() {
     wasm.clear_func_raster();
 }
@@ -30,6 +68,89 @@ export function clear_overlay_image_for_layer(side, layer_id) {
         throw e;
     }
     wasm.clear_overlay_image_for_layer(ptr0, len0, ptr1, len1);
+}
+
+/**
+ * @param {string} project_json
+ * @param {string} side
+ * @param {string | null} [op_id]
+ * @param {Uint8Array | number[] | null} [asset_bytes]
+ * @param {string | null} [filename]
+ * @returns {string}
+ */
+export function compute_anisotropic_field_json(project_json, side, op_id, asset_bytes, filename) {
+    let deferred7_0;
+    let deferred7_1;
+    try {
+        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4;
+        try {
+            ptr0 = passStringToWasm0(project_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(side, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = isLikeNone(op_id) ? 0 : passStringToWasm0(op_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+            ptr3 = isLikeNone(asset_bytes) ? 0 : passArray8ToWasm0(asset_bytes, wasm.__wbindgen_malloc);
+            len3 = WASM_VECTOR_LEN;
+            ptr4 = isLikeNone(filename) ? 0 : passStringToWasm0(filename, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len4 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr4) { wasm.__wbindgen_free(ptr4, len4 * 1, 1); }
+            if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.compute_anisotropic_field_json(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4);
+        var ptr6 = ret[0];
+        var len6 = ret[1];
+        if (ret[3]) {
+            ptr6 = 0; len6 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred7_0 = ptr6;
+        deferred7_1 = len6;
+        return getStringFromWasm0(ptr6, len6);
+    } finally {
+        wasm.__wbindgen_free(deferred7_0, deferred7_1, 1);
+    }
+}
+
+/**
+ * @param {Float32Array | number[]} scalar
+ * @param {Uint8Array | number[]} cut_mask
+ * @param {number} w
+ * @param {number} h
+ * @param {number} res_mm
+ * @param {number} relief_depth_mm
+ * @param {string} config_json
+ * @returns {object}
+ */
+export function compute_anisotropic_field_wasm(scalar, cut_mask, w, h, res_mm, relief_depth_mm, config_json) {
+    const val4 = +w;
+    const val5 = +h;
+    const val6 = +res_mm;
+    const val7 = +relief_depth_mm;
+    let ptr0, len0, ptr1, len1, ptr2, len2;
+    try {
+        ptr0 = passArrayF32ToWasm0(scalar, wasm.__wbindgen_malloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passArray8ToWasm0(cut_mask, wasm.__wbindgen_malloc);
+        len1 = WASM_VECTOR_LEN;
+        ptr2 = passStringToWasm0(config_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len2 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 4, 4); }
+        throw e;
+    }
+    const ret = wasm.compute_anisotropic_field_wasm(ptr0, len0, ptr1, len1, val4, val5, val6, val7, ptr2, len2);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
 }
 
 /**
@@ -289,6 +410,44 @@ export function func_raster_key(mode, code, param_names_json, param_values) {
     } finally {
         wasm.__wbindgen_free(deferred6_0, deferred6_1, 1);
     }
+}
+
+/**
+ * @param {Float32Array | number[]} theta
+ * @param {Uint8Array | number[]} mask
+ * @param {number} w
+ * @param {number} h
+ * @param {number} res_mm
+ * @param {string} algorithm
+ * @param {number} stepover_mm
+ * @param {number} stitch_tol_mm
+ * @returns {any}
+ */
+export function generate_anisotropic_paths_wasm(theta, mask, w, h, res_mm, algorithm, stepover_mm, stitch_tol_mm) {
+    const val4 = +w;
+    const val5 = +h;
+    const val6 = +res_mm;
+    const val7 = +stepover_mm;
+    const val8 = +stitch_tol_mm;
+    let ptr0, len0, ptr1, len1, ptr2, len2;
+    try {
+        ptr0 = passArrayF32ToWasm0(theta, wasm.__wbindgen_malloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passArray8ToWasm0(mask, wasm.__wbindgen_malloc);
+        len1 = WASM_VECTOR_LEN;
+        ptr2 = passStringToWasm0(algorithm, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len2 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 4, 4); }
+        throw e;
+    }
+    const ret = wasm.generate_anisotropic_paths_wasm(ptr0, len0, ptr1, len1, val4, val5, val6, ptr2, len2, val7, val8);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
 }
 
 /**
@@ -559,6 +718,33 @@ export function reset_procedural_json(project_json, side) {
         return getStringFromWasm0(ptr3, len3);
     } finally {
         wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
+/**
+ * @param {string} side
+ * @param {string} op_id
+ * @param {number} width
+ * @param {number} height
+ * @param {Float32Array} data
+ */
+export function set_aniso_image(side, op_id, width, height, data) {
+    const val3 = +width;
+    const val4 = +height;
+    let ptr0, len0, ptr1, len1;
+    try {
+        ptr0 = passStringToWasm0(side, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passStringToWasm0(op_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len1 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.set_aniso_image(ptr0, len0, ptr1, len1, val3, val4, data);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
     }
 }
 
@@ -1315,12 +1501,12 @@ function __wbg_get_imports() {
             arg0.writeBuffer(arg1, arg2, arg3, arg4, arg5);
         }, arguments); },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 788, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 798, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_a62a1870ace3ce20___convert__closures_____invoke___wasm_bindgen_a62a1870ace3ce20___JsValue______true_);
             return ret;
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 831, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 841, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_a62a1870ace3ce20___convert__closures_____invoke___wasm_bindgen_a62a1870ace3ce20___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_a62a1870ace3ce20___JsError___true_);
             return ret;
         },

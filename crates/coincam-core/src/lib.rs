@@ -1,3 +1,4 @@
+pub mod anisotropic;
 pub mod autolevel;
 pub mod bvh;
 pub mod gcode;

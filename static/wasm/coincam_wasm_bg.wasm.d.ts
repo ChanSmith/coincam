@@ -1,9 +1,12 @@
 /* tslint:disable */
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
+export const build_anisotropic_region_mask_wasm: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number];
 export const clear_func_raster: () => void;
 export const clear_overlay_image: (a: number, b: number) => void;
 export const clear_overlay_image_for_layer: (a: number, b: number, c: number, d: number) => void;
+export const compute_anisotropic_field_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
+export const compute_anisotropic_field_wasm: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
 export const compute_engine: () => [number, number];
 export const default_project_json: () => [number, number];
 export const default_tools_json: () => [number, number];
@@ -15,6 +18,7 @@ export const func_eval_grid: (a: number, b: number, c: number, d: number, e: num
 export const func_gpu_available: () => number;
 export const func_prelude_names: (a: number, b: number) => [number, number, number];
 export const func_raster_key: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
+export const generate_anisotropic_paths_wasm: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number];
 export const generate_toolpaths_stream: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: any) => any;
 export const gpu_gaussian_blur_f32: (a: number, b: number, c: number, d: number, e: number) => any;
 export const init_gpu: () => any;
@@ -24,6 +28,7 @@ export const preview_autolevel_json: (a: number, b: number) => [number, number, 
 export const preview_relief_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
 export const probe_gcode_json: (a: number, b: number) => [number, number, number, number];
 export const reset_procedural_json: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+export const set_aniso_image: (a: number, b: number, c: number, d: number, e: number, f: number, g: any) => [number, number];
 export const set_func_raster: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
 export const set_overlay_image: (a: number, b: number, c: number, d: number, e: any) => [number, number];
 export const set_overlay_image_for_layer: (a: number, b: number, c: number, d: number, e: number, f: number, g: any) => [number, number];

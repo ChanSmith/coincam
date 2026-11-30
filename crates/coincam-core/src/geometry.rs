@@ -1178,6 +1178,18 @@ pub fn build_target_surface_z(
     grid: &CoinGrid,
     setup: &SideReliefSetup,
 ) -> Vec<f32> {
+    let z_rim_top = -setup.face_depth;
+    if setup.surface_mode == "anisotropic" {
+        let mut z_surf = vec![0.0_f32; norm_relief.len()];
+        let z_flat = z_rim_top as f32;
+        for idx in 0..norm_relief.len() {
+            if grid.cut_mask[idx] {
+                z_surf[idx] = z_flat;
+            }
+        }
+        return z_surf;
+    }
+
     let mut rel: Vec<f32> = if setup.invert_z {
         norm_relief.iter().map(|&v| 1.0 - v).collect()
     } else {
@@ -1188,7 +1200,6 @@ pub fn build_target_surface_z(
         rel = gaussian_filter_2d(&rel, grid.ny, grid.nx, setup.smoothing_sigma);
     }
 
-    let z_rim_top = -setup.face_depth;
     let z_relief_top = -(setup.face_depth + setup.top_offset);
     let z_bottom = z_relief_top - setup.relief_depth;
     let z_span = z_relief_top - z_bottom;
