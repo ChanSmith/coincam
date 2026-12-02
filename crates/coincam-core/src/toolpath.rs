@@ -3106,7 +3106,19 @@ fn plan_anisotropic_engrave_moves(
         tmp
     };
 
-    // Build cut_mask_u8 respecting optional polar/cartesian area mask
+    // Build cut_mask_u8 respecting raised coin rim (and rim wall clearance in "all" mode) and optional area mask
+    let exclude_rim = side_setup.is_some_and(|s| s.add_coin_rim && s.rim_width > 0.0);
+    let r_inner = if exclude_rim {
+        let rim_w = side_setup.map(|s| s.rim_width).unwrap_or(0.0);
+        let rim_clear = if op.aniso_region_mask == "all" {
+            op.aniso_clearance_mm.max(0.0)
+        } else {
+            0.0
+        };
+        (grid.cut_radius() - rim_w - rim_clear).max(0.0)
+    } else {
+        grid.cut_radius()
+    };
     let mut cut_mask_u8 = vec![0_u8; n];
     for iy in 0..h {
         let y = grid.ys[iy] as f64;
@@ -3114,6 +3126,9 @@ fn plan_anisotropic_engrave_moves(
         for ix in 0..w {
             let idx = row_off + ix;
             if !grid.cut_mask[idx] {
+                continue;
+            }
+            if exclude_rim && (grid.radius_map[idx] as f64) >= r_inner {
                 continue;
             }
             if op.area_mask_enabled {
@@ -3145,20 +3160,16 @@ fn plan_anisotropic_engrave_moves(
     }
 
     // Build region mask (all / field_only / model_only with Euclidean clearance)
-    let region_mask = if is_flat_aniso_side {
-        cut_mask_u8.clone()
-    } else {
-        build_region_mask(
-            &cut_mask_u8,
-            &base_norm,
-            w,
-            h,
-            dx,
-            &op.aniso_region_mask,
-            op.aniso_field_threshold as f32,
-            op.aniso_clearance_mm as f32,
-        )
-    };
+    let region_mask = build_region_mask(
+        &cut_mask_u8,
+        &base_norm,
+        w,
+        h,
+        dx,
+        &op.aniso_region_mask,
+        op.aniso_field_threshold as f32,
+        op.aniso_clearance_mm as f32,
+    );
 
     // Build AnisoFieldConfig from side_setup + per-op overrides
     let mapping_mode = op
@@ -3228,8 +3239,14 @@ fn plan_anisotropic_engrave_moves(
 
     let safe_z = blank.safe_z.max(0.5);
     let skim_clear = blank.skim_clearance.max(0.2);
+    let has_flat_proud_rim = is_flat_aniso_side
+        && side_setup.is_some_and(|s| s.add_coin_rim && s.rim_width > 0.0 && s.top_offset > 0.0);
     let flat_ref_z = if is_flat_aniso_side {
-        -eff_face_depth
+        if has_flat_proud_rim {
+            -(eff_face_depth + top_offset)
+        } else {
+            -eff_face_depth
+        }
     } else {
         z_relief_top
     };
@@ -3264,7 +3281,7 @@ fn plan_anisotropic_engrave_moves(
             let link_max_z = if drape_on_relief {
                 max_z_along_link(target_z, h, w, x0, y0, dx, px, py, sx, sy) as f64
             } else {
-                flat_ref_z
+                flat_ref_z.max(-eff_face_depth)
             };
             let travel_z = (link_max_z + skim_clear).min(safe_z);
             moves.push(ToolpathMove::new(MoveKind::Rapid, px, py, travel_z, ChainRole::Finish));
@@ -6493,6 +6510,98 @@ mod tests {
             assert!(
                 r >= 2.0,
                 "field_only with clearance should avoid raised center island (r={r})"
+            );
+        }
+
+        // 3. Flat anisotropic side with proud rim (`add_coin_rim=true`, `rim_width=1.5`, `top_offset=0.40`)
+        side.surface_mode = "anisotropic".to_string();
+        side.add_coin_rim = true;
+        side.rim_width = 1.5;
+        side.face_depth = 0.10;
+        side.top_offset = 0.40;
+        let r_inner = (grid.cut_radius() - side.rim_width).max(0.0);
+        let target_z_proud = build_target_surface_z(&norm, &grid, &side);
+        let mut saw_rim = false;
+        let mut saw_inner = false;
+        for (idx, &in_cut) in grid.cut_mask.iter().enumerate() {
+            if !in_cut {
+                continue;
+            }
+            if (grid.radius_map[idx] as f64) >= r_inner {
+                saw_rim = true;
+                assert!(
+                    (target_z_proud[idx] - (-0.10_f32)).abs() < 1e-5,
+                    "proud rim pixel should be at -0.10, got {}",
+                    target_z_proud[idx]
+                );
+            } else {
+                saw_inner = true;
+                assert!(
+                    (target_z_proud[idx] - (-0.50_f32)).abs() < 1e-5,
+                    "recessed inner field pixel should be at -0.50, got {}",
+                    target_z_proud[idx]
+                );
+            }
+        }
+        assert!(saw_rim && saw_inner);
+
+        let op_proud = OperationParams {
+            id: "op_aniso_proud".into(),
+            name: "Proud Rim Drag".into(),
+            tool_id: tool.id.clone(),
+            strategy: StrategyType::AnisotropicEngrave,
+            stepover: 0.35,
+            rpm: 0,
+            aniso_algorithm: "stripe_phasor".into(),
+            aniso_source: "preset".into(),
+            aniso_preset: "sunburst".into(),
+            aniso_region_mask: "all".into(),
+            aniso_clearance_mm: 0.25,
+            aniso_engrave_depth_mm: 0.03,
+            ..OperationParams::default()
+        };
+        let res_proud = plan_operation(
+            &op_proud,
+            &tool,
+            &target_z_proud,
+            &target_z_proud,
+            &grid,
+            &blank,
+            side.face_depth,
+            Some(&side),
+            None,
+            None,
+            None,
+        );
+        let cut_moves_proud: Vec<&ToolpathMove> = res_proud
+            .moves
+            .iter()
+            .filter(|m| m.kind == MoveKind::Cut)
+            .collect();
+        assert!(!cut_moves_proud.is_empty());
+        for mv in &cut_moves_proud {
+            assert!(
+                (mv.z - (-0.53)).abs() < 1e-4,
+                "proud-rim aniso cut Z should be -0.53, got {}",
+                mv.z
+            );
+            let r = mv.x.hypot(mv.y);
+            assert!(
+                r <= r_inner - 0.25 + grid.dx + 1e-3,
+                "cut move at r={r:.3} intruded into proud rim wall (r_inner={r_inner:.3})"
+            );
+        }
+        let skim_moves_proud: Vec<&ToolpathMove> = res_proud
+            .moves
+            .iter()
+            .filter(|m| m.kind == MoveKind::Skim)
+            .collect();
+        assert!(!skim_moves_proud.is_empty());
+        for mv in &skim_moves_proud {
+            assert!(
+                mv.z > -0.10 + 1e-3,
+                "skim move Z={} must clear proud rim top (-0.10)",
+                mv.z
             );
         }
     }

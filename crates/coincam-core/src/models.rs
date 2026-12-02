@@ -199,9 +199,6 @@ fn default_40_f64() -> f64 {
 fn default_3_f64() -> f64 {
     3.0
 }
-fn default_0_5_f64() -> f64 {
-    0.5
-}
 fn default_0_01_f64() -> f64 {
     0.01
 }
@@ -211,8 +208,14 @@ fn default_5_f64() -> f64 {
 fn default_0_6_f64() -> f64 {
     0.6
 }
-fn default_0_8_f64() -> f64 {
-    0.8
+fn default_0_9_f64() -> f64 {
+    0.9
+}
+fn default_0_175_f64() -> f64 {
+    0.175
+}
+fn default_0_125_f64() -> f64 {
+    0.125
 }
 fn default_90_f64() -> f64 {
     90.0
@@ -220,8 +223,8 @@ fn default_90_f64() -> f64 {
 fn default_1_f64() -> f64 {
     1.0
 }
-fn default_1_6_f64() -> f64 {
-    1.6
+fn default_1_3_f64() -> f64 {
+    1.3
 }
 fn default_0_35_f64() -> f64 {
     0.35
@@ -360,7 +363,7 @@ pub struct BlankSetup {
     pub diameter: f64,
     #[serde(default = "default_3_f64")]
     pub thickness: f64,
-    #[serde(default = "default_0_5_f64")]
+    #[serde(default)]
     pub rim_margin: f64,
     #[serde(default = "default_0_01_f64")]
     pub grid_resolution: f64,
@@ -387,7 +390,7 @@ impl Default for BlankSetup {
         Self {
             diameter: 40.0,
             thickness: 3.0,
-            rim_margin: 0.5,
+            rim_margin: 0.0,
             grid_resolution: 0.01,
             two_sided: true,
             flip_axis: "Y".to_string(),
@@ -540,8 +543,8 @@ impl Default for OverlayLayer {
 fn default_relief() -> String {
     "relief".to_string()
 }
-fn default_brightness() -> String {
-    "brightness".to_string()
+fn default_direct_angle() -> String {
+    "direct_angle".to_string()
 }
 fn default_180_f64() -> f64 {
     180.0
@@ -586,13 +589,13 @@ pub struct SideReliefSetup {
     pub mesh_info: Option<String>,
     #[serde(default)]
     pub shared_two_sided: bool,
-    #[serde(default = "default_0_8_f64")]
+    #[serde(default = "default_0_9_f64")]
     pub relief_depth: f64,
-    #[serde(default)]
+    #[serde(default = "default_0_175_f64")]
     pub face_depth: f64,
-    #[serde(default = "default_0_10_f64")]
+    #[serde(default = "default_0_125_f64")]
     pub top_offset: f64,
-    #[serde(default = "default_90_f64")]
+    #[serde(default = "default_100_f64")]
     pub scale_pct: f64,
     #[serde(default = "default_1_f64")]
     pub aspect_ratio_x: f64,
@@ -618,11 +621,11 @@ pub struct SideReliefSetup {
     pub tile_mirror: bool,
     #[serde(default = "default_true")]
     pub add_coin_rim: bool,
-    #[serde(default = "default_1_6_f64")]
+    #[serde(default = "default_1_3_f64")]
     pub rim_width: f64,
     #[serde(default = "default_1_f64")]
     pub rim_height_ratio: f64,
-    #[serde(default = "default_0_35_f64")]
+    #[serde(default = "default_0_10_f64")]
     pub smoothing_sigma: f64,
     #[serde(default = "default_simple")]
     pub func_mode: String,
@@ -691,7 +694,7 @@ pub struct SideReliefSetup {
     // Anisotropic Appearance Fabrication fields
     #[serde(default = "default_relief")]
     pub surface_mode: String,
-    #[serde(default = "default_brightness")]
+    #[serde(default = "default_direct_angle")]
     pub aniso_mapping_mode: String,
     #[serde(default = "default_90_f64")]
     pub aniso_light_azimuth_deg: f64,
@@ -701,7 +704,7 @@ pub struct SideReliefSetup {
     pub aniso_angle_max_deg: f64,
     #[serde(default)]
     pub aniso_contour_perpendicular: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub aniso_relight_enabled: bool,
     #[serde(default = "default_45_f64")]
     pub aniso_relight_azimuth_deg: f64,
@@ -798,10 +801,10 @@ impl Default for SideReliefSetup {
             source_filename: None,
             mesh_info: None,
             shared_two_sided: false,
-            relief_depth: 0.8,
-            face_depth: 0.0,
-            top_offset: 0.10,
-            scale_pct: 90.0,
+            relief_depth: 0.9,
+            face_depth: 0.175,
+            top_offset: 0.125,
+            scale_pct: 100.0,
             aspect_ratio_x: 1.0,
             offset_x: 0.0,
             offset_y: 0.0,
@@ -814,9 +817,9 @@ impl Default for SideReliefSetup {
             tile_input: false,
             tile_mirror: false,
             add_coin_rim: true,
-            rim_width: 1.6,
+            rim_width: 1.3,
             rim_height_ratio: 1.0,
-            smoothing_sigma: 0.35,
+            smoothing_sigma: 0.1,
             func_mode: default_simple(),
             func_code: default_func_code(),
             func_params: Vec::new(),
@@ -850,12 +853,12 @@ impl Default for SideReliefSetup {
             func_overlay_supersample: 1,
             func_overlays: Vec::new(),
             surface_mode: default_relief(),
-            aniso_mapping_mode: default_brightness(),
+            aniso_mapping_mode: default_direct_angle(),
             aniso_light_azimuth_deg: 90.0,
             aniso_angle_min_deg: 0.0,
             aniso_angle_max_deg: 180.0,
             aniso_contour_perpendicular: false,
-            aniso_relight_enabled: true,
+            aniso_relight_enabled: false,
             aniso_relight_azimuth_deg: 45.0,
             aniso_relight_elevation_deg: 45.0,
             aniso_relight_ambient: 0.15,
@@ -1710,22 +1713,34 @@ pub fn default_makera_tools() -> Vec<ToolDefinition> {
             0.0,
             30.0,
         ),
-        make_makera_metal_tool(
-            "t14_vbit_010_60deg",
-            "0.1mm×60° Engraving Bit (Metal)",
-            14,
-            ToolType::VEngrave,
-            ToolCategory::Engraving,
-            3.175,
-            8.0,
-            1,
-            0.05,
-            (12000, 500.0, 200.0, 0.20),
-            (12000, 300.0, 100.0, 0.10),
-            (12000, 300.0, 100.0, 0.10),
-            0.10,
-            60.0,
-        ),
+        {
+            let mut t14 = make_makera_metal_tool(
+                "t14_vbit_010_60deg",
+                "0.1mm×60° Engraving Bit (Metal)",
+                14,
+                ToolType::VEngrave,
+                ToolCategory::Engraving,
+                3.175,
+                2.6,
+                1,
+                0.05,
+                (12000, 500.0, 200.0, 0.05),
+                (9000, 250.0, 50.0, 0.0125),
+                (12000, 300.0, 50.0, 0.025),
+                0.10,
+                60.0,
+            );
+            let ag_au = MaterialCutPreset {
+                rpm: 12000,
+                feed_xy: 300.0,
+                feed_z: 100.0,
+                stepdown: 0.10,
+                stepover: 0.05,
+            };
+            t14.material_presets.insert("silver".to_string(), ag_au.clone());
+            t14.material_presets.insert("gold".to_string(), ag_au);
+            t14
+        },
         make_makera_metal_tool(
             "t15_vbit_030_30deg",
             "0.3mm×30° Engraving Bit (Metal)",
@@ -1790,6 +1805,42 @@ pub fn default_makera_tools() -> Vec<ToolDefinition> {
             0.10,
             90.0,
         ),
+        make_makera_metal_tool(
+            "diamond_drag_rigid",
+            "Diamond Drag (Rigid / Non-Spring)",
+            19,
+            ToolType::DiamondDrag,
+            ToolCategory::Engraving,
+            3.175,
+            10.0,
+            1,
+            0.10,
+            (0, 600.0, 150.0, 0.03),
+            (0, 600.0, 150.0, 0.03),
+            (0, 600.0, 150.0, 0.03),
+            0.05,
+            90.0,
+        ),
+        {
+            let mut t20 = make_makera_metal_tool(
+                "diamond_drag_spring",
+                "Diamond Drag (Spring-Loaded)",
+                20,
+                ToolType::DiamondDrag,
+                ToolCategory::Engraving,
+                3.175,
+                10.0,
+                1,
+                0.10,
+                (0, 800.0, 200.0, 0.50),
+                (0, 800.0, 200.0, 0.50),
+                (0, 800.0, 200.0, 0.50),
+                0.05,
+                90.0,
+            );
+            t20.spring_loaded = true;
+            t20
+        },
     ]
 }
 
@@ -1803,10 +1854,10 @@ pub fn default_operations(prefix: &str) -> Vec<OperationParams> {
         OperationParams {
             id: format!("{prefix}_op0_face"),
             name: "Face Blank Top (1/8\" Flat)".to_string(),
-            enabled: false,
+            enabled: true,
             tool_id: "t1_flat_3175".to_string(),
             strategy: StrategyType::FaceTop,
-            stepover: 1.50,
+            stepover: 1.25,
             max_stepdown: 0.10,
             stock_to_leave_z: 0.0,
             stock_to_leave_xy: 0.0,
@@ -1827,8 +1878,8 @@ pub fn default_operations(prefix: &str) -> Vec<OperationParams> {
             strategy: StrategyType::WaterlineRough,
             stepover: 1.25,
             max_stepdown: 0.10,
-            stock_to_leave_z: 0.08,
-            stock_to_leave_xy: 0.10,
+            stock_to_leave_z: 0.05,
+            stock_to_leave_xy: 0.05,
             rest_machining: true,
             smart_multi_depth: true,
             skip_finished_areas: false,
@@ -1840,14 +1891,14 @@ pub fn default_operations(prefix: &str) -> Vec<OperationParams> {
         },
         OperationParams {
             id: format!("{prefix}_op2_finish"),
-            name: "Spiral Semi/Finish (1.0mm Ball)".to_string(),
+            name: "Spiral Semi/Finish (2.0mm Ball)".to_string(),
             enabled: true,
-            tool_id: "t3_ball_100".to_string(),
+            tool_id: "t12_ball_200".to_string(),
             strategy: StrategyType::SpiralFinish,
-            stepover: 0.12,
-            max_stepdown: 0.10,
-            stock_to_leave_z: 0.0,
-            stock_to_leave_xy: 0.0,
+            stepover: 0.24,
+            max_stepdown: 0.1,
+            stock_to_leave_z: 0.0125,
+            stock_to_leave_xy: 0.0125,
             rest_machining: true,
             smart_multi_depth: true,
             skip_finished_areas: false,
@@ -1859,21 +1910,21 @@ pub fn default_operations(prefix: &str) -> Vec<OperationParams> {
         },
         OperationParams {
             id: format!("{prefix}_op3_detail"),
-            name: "Rest Micro-Engrave (0.2mm 30°)".to_string(),
+            name: "Rest Micro-Engrave (0.1mm 60°)".to_string(),
             enabled: true,
-            tool_id: "t5_vbit_020_30deg".to_string(),
+            tool_id: "t14_vbit_010_60deg".to_string(),
             strategy: StrategyType::RestDetail,
-            stepover: 0.07,
-            max_stepdown: 0.10,
+            stepover: 0.05,
+            max_stepdown: 0.0125,
             stock_to_leave_z: 0.0,
             stock_to_leave_xy: 0.0,
             rest_machining: true,
             smart_multi_depth: true,
             skip_finished_areas: true,
             rest_threshold: 0.025,
-            rpm: 12000,
-            feed_xy: 300.0,
-            feed_z: 100.0,
+            rpm: 9000,
+            feed_xy: 350.0,
+            feed_z: 50.0,
             ..OperationParams::default()
         },
         OperationParams {
@@ -1883,7 +1934,7 @@ pub fn default_operations(prefix: &str) -> Vec<OperationParams> {
             tool_id: "t18_chamfer_010_90deg".to_string(),
             strategy: StrategyType::ChamferRim,
             stepover: 0.08,
-            max_stepdown: 0.10,
+            max_stepdown: 0.1,
             stock_to_leave_z: 0.0,
             stock_to_leave_xy: 0.0,
             rest_machining: true,
@@ -1907,11 +1958,11 @@ pub fn default_coin_project() -> CoinProject {
         name: "Makera Z1 Medallion 40mm".to_string(),
         sync_common_relief: true,
         sync_operations: true,
-        min_thickness_warn: 0.20,
+        min_thickness_warn: 0.2,
         blank: BlankSetup {
             diameter: 40.0,
             thickness: 3.0,
-            rim_margin: 0.6,
+            rim_margin: 0.0,
             grid_resolution: 0.01,
             two_sided: true,
             flip_axis: "Y".to_string(),
@@ -1921,21 +1972,27 @@ pub fn default_coin_project() -> CoinProject {
         obverse: SideReliefSetup {
             enabled: true,
             source_type: "procedural".to_string(),
-            relief_depth: 0.90,
-            face_depth: 0.0,
-            top_offset: 0.10,
+            relief_depth: 0.9,
+            face_depth: 0.175,
+            top_offset: 0.125,
+            scale_pct: 100.0,
             add_coin_rim: true,
-            rim_width: 1.6,
+            rim_width: 1.3,
+            rim_height_ratio: 1.0,
+            smoothing_sigma: 0.1,
             ..SideReliefSetup::default()
         },
         reverse: SideReliefSetup {
             enabled: true,
             source_type: "procedural".to_string(),
-            relief_depth: 0.90,
-            face_depth: 0.0,
-            top_offset: 0.10,
+            relief_depth: 0.9,
+            face_depth: 0.175,
+            top_offset: 0.125,
+            scale_pct: 100.0,
             add_coin_rim: true,
-            rim_width: 1.6,
+            rim_width: 1.3,
+            rim_height_ratio: 1.0,
+            smoothing_sigma: 0.1,
             ..SideReliefSetup::default()
         },
         tools: default_makera_tools(),

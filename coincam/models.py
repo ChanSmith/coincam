@@ -123,7 +123,7 @@ class BlankSetup(BaseModel):
     diameter: float = Field(default=40.0, gt=5.0, le=200.0, description="Circular coin blank diameter (mm)")
     thickness: float = Field(default=3.0, gt=0.5, le=50.0, description="Coin blank thickness (mm)")
     rim_margin: float = Field(
-        default=0.5,
+        default=0.0,
         ge=0.0,
         le=20.0,
         description="Unmachined outer radial clamp/edge margin inside blank radius (mm)",
@@ -174,22 +174,22 @@ class SideReliefSetup(BaseModel):
         default=False,
         description="Whether this side shares a single 2-sided mesh file with the opposite side",
     )
-    relief_depth: float = Field(default=0.8, gt=0.02, le=20.0, description="Total relief Z span (mm)")
+    relief_depth: float = Field(default=0.9, gt=0.02, le=20.0, description="Total relief Z span (mm)")
     face_depth: float = Field(
-        default=0.0,
+        default=0.175,
         ge=0.0,
         le=10.0,
         description="Depth skimmed off raw blank top Z=0 by flat facing pass to establish flat rim/reference plane (mm)",
     )
     top_offset: float = Field(
-        default=0.10,
+        default=0.125,
         ge=0.0,
         le=10.0,
         description="Vertical distance from faced/rim top surface down to highest relief peak (mm)",
     )
     # 2D Placement & Scaling Transform (applies to Mesh & Heightmap inputs)
     scale_pct: float = Field(
-        default=90.0,
+        default=100.0,
         gt=5.0,
         le=400.0,
         description="Uniform XY scale as % of machinable coin diameter (100% = full cut diameter)",
@@ -226,14 +226,14 @@ class SideReliefSetup(BaseModel):
         description="Mirror alternating tiles for seamless continuity on non-seamless textures (active when tile_input=True)",
     )
     add_coin_rim: bool = Field(default=True, description="Add raised protective coin rim around perimeter")
-    rim_width: float = Field(default=1.6, ge=0.0, le=10.0, description="Raised coin rim width (mm)")
+    rim_width: float = Field(default=1.3, ge=0.0, le=10.0, description="Raised coin rim width (mm)")
     rim_height_ratio: float = Field(
         default=1.0,
         ge=0.0,
         le=1.2,
         description="Rim height relative to relief top (1.0 = flush with highest relief)",
     )
-    smoothing_sigma: float = Field(default=0.35, ge=0.0, le=5.0, description="Gaussian smoothing in pixels")
+    smoothing_sigma: float = Field(default=0.1, ge=0.0, le=5.0, description="Gaussian smoothing in pixels")
     # Function-based heightmap source (source_type == "function")
     func_mode: Literal["simple", "wgsl", "glsl"] = Field(
         default="simple",
@@ -367,12 +367,12 @@ class SideReliefSetup(BaseModel):
     )
     # Anisotropic Appearance Fabrication fields
     surface_mode: Literal["relief", "anisotropic"] = "relief"
-    aniso_mapping_mode: Literal["brightness", "direct_angle", "contour_flow"] = "brightness"
+    aniso_mapping_mode: Literal["brightness", "direct_angle", "contour_flow"] = "direct_angle"
     aniso_light_azimuth_deg: float = Field(default=90.0, ge=0.0, le=360.0)
     aniso_angle_min_deg: float = Field(default=0.0, ge=0.0, le=180.0)
     aniso_angle_max_deg: float = Field(default=180.0, ge=0.0, le=180.0)
     aniso_contour_perpendicular: bool = False
-    aniso_relight_enabled: bool = True
+    aniso_relight_enabled: bool = False
     aniso_relight_azimuth_deg: float = Field(default=45.0, ge=0.0, le=360.0)
     aniso_relight_elevation_deg: float = Field(default=45.0, ge=5.0, le=90.0)
     aniso_relight_ambient: float = Field(default=0.15, ge=0.0, le=1.0)

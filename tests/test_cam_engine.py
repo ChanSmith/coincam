@@ -1134,11 +1134,11 @@ def test_makera_metal_tool_library_presets_and_legacy_migration(tmp_path: Path):
     assert t18.material_presets["aluminum"].feed_xy == pytest.approx(600.0)
     assert t18.material_presets["brass"].feed_xy == pytest.approx(500.0)
 
-    # Default operations reference valid tools and Z1 12,000 RPM speeds
+    # Default operations reference valid tools and Z1-safe RPM speeds (9,000–12,000 RPM)
     for side_ops in (build_default_operations("obv"), build_default_operations("rev")):
         for op in side_ops:
             assert op.tool_id in by_id
-            assert op.rpm == 12000
+            assert 9000 <= op.rpm <= 12000
 
     # First-run migration check on a legacy project.json without tools_library.json
     mig_dir = tmp_path / "legacy_migration_cache"
@@ -1322,7 +1322,7 @@ def test_global_persistent_tools_api_and_project_import_merge(isolated_workspace
         **global_dup_tool,
         "id": "tool_global_dup_chamfer60",
         "name": "60deg Micro Chamfer (Global Custom)",
-        "tool_number": 22,
+        "tool_number": 24,
     }
     assert (
         client.post("/api/tools", json={"tools": [*base_tools, global_dup_tool, global_dup_tool_2]}).status_code

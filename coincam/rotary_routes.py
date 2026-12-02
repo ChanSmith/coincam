@@ -307,6 +307,18 @@ class RotarySession:
             if self._cancel_event is ev:
                 self._cancel_event = None
 
+    def is_cancel_owner(self, ev: Optional[threading.Event]) -> bool:
+        if ev is None:
+            return True
+        with self._lock:
+            return self._cancel_event is ev
+
+    def is_cancel_active(self, ev: Optional[threading.Event]) -> bool:
+        if ev is None:
+            return True
+        with self._lock:
+            return (not ev.is_set()) and (self._cancel_event is ev)
+
     def cancel_generation(self) -> bool:
         with self._lock:
             if self._cancel_event is not None:
@@ -625,22 +637,31 @@ async def rotary_generate_toolpaths_stream(request: Request) -> StreamingRespons
                 return
 
             # Longest matching upstream cache prefix
+            with ROTARY_SESSION._lock:
+                existing_steps = list(cache.steps)
+
             prefix_len = 0
             if not force_regenerate:
                 for i, op in enumerate(run_ops):
                     if force_target_op and up_to_op_id is not None and op.id == up_to_op_id:
                         break
-                    if i >= len(cache.steps) or cache.steps[i].step_sig != step_sigs[i]:
+                    if i >= len(existing_steps) or existing_steps[i].step_sig != step_sigs[i]:
                         break
                     prefix_len += 1
 
-            cache.steps = cache.steps[:prefix_len]
+            local_steps: List[CachedRotaryStep] = list(existing_steps[:prefix_len])
+            with ROTARY_SESSION._lock:
+                if not ROTARY_SESSION.is_cancel_active(cancel_event):
+                    ev_queue.put({"event": "cancelled", "message": "Generation cancelled"})
+                    return
+                cache.steps = list(local_steps)
+                ROTARY_SESSION.cam_cache = cache
 
             # Emit cached prefix passes instantly
             for idx in range(prefix_len):
                 op = run_ops[idx]
                 tool = tools_by_id[op.tool_id]
-                step = cache.steps[idx]
+                step = local_steps[idx]
                 results.append(step.result)
                 reused_op_ids.append(op.id)
                 computed_cycle_time_sec += _extract_cycle_time(step.result)
@@ -664,16 +685,22 @@ async def rotary_generate_toolpaths_stream(request: Request) -> StreamingRespons
                 )
 
             if prefix_len > 0:
-                virtual_stock = cache.steps[prefix_len - 1].stock_after.copy()
+                virtual_stock = local_steps[prefix_len - 1].stock_after.copy()
             else:
                 virtual_stock = np.full(grid.radii.shape, float(grid.stock_radius), dtype=np.float32)
+
+            def _commit_rotary_if_user_cancelled() -> None:
+                with ROTARY_SESSION._lock:
+                    if ROTARY_SESSION.is_cancel_owner(cancel_event):
+                        cache.steps = list(local_steps)
+                        ROTARY_SESSION.cam_cache = cache
+                        ROTARY_SESSION.cached_results = list(results)
 
             # Compute remaining uncached / downstream passes
             for idx in range(prefix_len, total_ops):
                 op = run_ops[idx]
-                if cancel_event.is_set():
-                    with ROTARY_SESSION._lock:
-                        ROTARY_SESSION.cached_results = list(results)
+                if not ROTARY_SESSION.is_cancel_active(cancel_event):
+                    _commit_rotary_if_user_cancelled()
                     ev_queue.put({"event": "cancelled", "message": "Generation cancelled"})
                     return
 
@@ -717,9 +744,8 @@ async def rotary_generate_toolpaths_stream(request: Request) -> StreamingRespons
                     cancel_event=cancel_event,
                 )
 
-                if cancel_event.is_set():
-                    with ROTARY_SESSION._lock:
-                        ROTARY_SESSION.cached_results = list(results)
+                if not ROTARY_SESSION.is_cancel_active(cancel_event):
+                    _commit_rotary_if_user_cancelled()
                     ev_queue.put({"event": "cancelled", "message": "Generation cancelled"})
                     return
 
@@ -748,15 +774,27 @@ async def rotary_generate_toolpaths_stream(request: Request) -> StreamingRespons
                     ),
                     "moves": pack_rotary_moves_soa(res.moves),
                 }
-                cache.steps.append(
-                    CachedRotaryStep(
-                        op_id=op.id,
-                        step_sig=step_sigs[idx],
-                        result=res,
-                        stock_after=virtual_stock.copy(),
-                        client_payload=client_payload,
-                    )
+                new_step = CachedRotaryStep(
+                    op_id=op.id,
+                    step_sig=step_sigs[idx],
+                    result=res,
+                    stock_after=virtual_stock.copy(),
+                    client_payload=client_payload,
                 )
+                for s_idx, existing in enumerate(local_steps):
+                    if existing.op_id == op.id:
+                        local_steps[s_idx] = new_step
+                        break
+                else:
+                    local_steps.append(new_step)
+
+                with ROTARY_SESSION._lock:
+                    if not ROTARY_SESSION.is_cancel_active(cancel_event):
+                        _commit_rotary_if_user_cancelled()
+                        ev_queue.put({"event": "cancelled", "message": "Generation cancelled"})
+                        return
+                    cache.steps = list(local_steps)
+                    ROTARY_SESSION.cam_cache = cache
 
                 ev_queue.put(client_payload)
 
@@ -771,6 +809,11 @@ async def rotary_generate_toolpaths_stream(request: Request) -> StreamingRespons
                 )
 
             with ROTARY_SESSION._lock:
+                if not ROTARY_SESSION.is_cancel_active(cancel_event):
+                    _commit_rotary_if_user_cancelled()
+                    ev_queue.put({"event": "cancelled", "message": "Generation cancelled"})
+                    return
+                cache.steps = list(local_steps)
                 ROTARY_SESSION.cached_results = list(results)
                 ROTARY_SESSION.cam_cache = cache
 
@@ -786,7 +829,8 @@ async def rotary_generate_toolpaths_stream(request: Request) -> StreamingRespons
             )
         except InterruptedError:
             with ROTARY_SESSION._lock:
-                ROTARY_SESSION.cached_results = list(results)
+                if ROTARY_SESSION.is_cancel_owner(cancel_event):
+                    ROTARY_SESSION.cached_results = list(results)
             ev_queue.put({"event": "cancelled", "message": "Generation cancelled"})
         except HTTPException as exc:
             ev_queue.put({"event": "error", "detail": str(exc.detail)})
@@ -829,7 +873,18 @@ def _export_rotary_files(
     z_offset: float = 0.0,
 ) -> Tuple[Dict[str, str], str]:
     with ROTARY_SESSION._lock:
-        op_results = list(ROTARY_SESSION.cached_results)
+        raw_results = list(ROTARY_SESSION.cached_results)
+
+    # Defensive deduplication by op_id (keep latest entry per op_id while preserving order)
+    op_results: List[RotaryOperationResult] = []
+    seen_op_idx: Dict[str, int] = {}
+    for r in raw_results:
+        prev_idx = seen_op_idx.get(r.op_id)
+        if prev_idx is not None:
+            op_results[prev_idx] = r
+        else:
+            seen_op_idx[r.op_id] = len(op_results)
+            op_results.append(r)
 
     if not op_results:
         if only_cached or selected_op_ids is not None:

@@ -6305,8 +6305,7 @@ def compute_anisotropic_region_mask(
         r_inner = max(0.0, float(grid.cut_radius) - float(side_setup.rim_width))
         mask &= grid.radius_map < r_inner
 
-    is_flat_aniso = getattr(side_setup, "surface_mode", "relief") == "anisotropic"
-    region_mode = "all" if is_flat_aniso else (op.aniso_region_mask if op is not None else "all")
+    region_mode = op.aniso_region_mask if op is not None else "all"
     thresh = float(op.aniso_field_threshold) if op is not None else 0.08
     clearance_mm = float(op.aniso_clearance_mm) if op is not None else 0.25
 
@@ -6346,6 +6345,10 @@ def compute_anisotropic_region_mask(
             if clearance_mm > 1e-5 and side_setup.add_coin_rim and float(side_setup.rim_width) > 0.0:
                 r_inner = max(0.0, float(grid.cut_radius) - float(side_setup.rim_width) - clearance_mm)
                 mask &= grid.radius_map <= r_inner
+
+    if used_rust_mask and region_mode == "all" and clearance_mm > 1e-5 and side_setup.add_coin_rim and float(side_setup.rim_width) > 0.0:
+        r_inner_clear = max(0.0, float(grid.cut_radius) - float(side_setup.rim_width) - clearance_mm)
+        mask &= grid.radius_map <= r_inner_clear
 
     if op is not None and getattr(op, "area_mask_enabled", False):
         mode = getattr(op, "area_mask_mode", "polar")
@@ -6665,9 +6668,15 @@ def _generate_anisotropic_engrave(
     is_flat_side = getattr(setup, "surface_mode", "relief") == "anisotropic"
     drape_3d = (not is_flat_side) and bool(op.aniso_drape_on_relief)
     if is_flat_side:
-        # Flat anisotropic coins have no roughing pass to clear top_offset;
-        # the faced blank surface sits at Z = -face_depth.
-        flat_z = -float(face_depth)
+        # Flat anisotropic coins: if a proud coin rim is enabled with top_offset > 0,
+        # the inner flat field is recessed to -(face_depth + top_offset) below the
+        # proud rim at -face_depth. Otherwise the blank is flush at -face_depth.
+        has_proud_rim = bool(
+            setup.add_coin_rim
+            and float(setup.rim_width) > 0.0
+            and float(setup.top_offset) > 0.0
+        )
+        flat_z = -(float(face_depth) + (float(setup.top_offset) if has_proud_rim else 0.0))
     elif not drape_3d:
         mask_b = mask_u8 > 0
         if np.any(mask_b):
@@ -6681,6 +6690,7 @@ def _generate_anisotropic_engrave(
     depth_mod = float(op.aniso_depth_mod_mm)
     safe_z = float(blank.safe_z)
     surface_top_z = float(np.max(target_z[grid.cut_mask])) if np.any(grid.cut_mask) else 0.0
+    surface_top_z = max(surface_top_z, -float(face_depth))
     skim_z = min(safe_z, max(surface_top_z + float(blank.skim_clearance), float(blank.skim_clearance)))
 
     xs_list: List[float] = []

@@ -1997,9 +1997,16 @@ async function generateRotaryToolpaths({
             `${elapsedStr}Computed cycle time: ${cycleStr}`
           );
         } else if (ev.event === "op_result") {
-          state.opResults.push(ev);
-          const opCycle = ev.stats?.estimated_time_sec ?? ev.stats?.cycle_time_sec ?? 0;
-          state.totalCycleTimeSec += opCycle;
+          const existingIdx = state.opResults.findIndex((o) => o && o.op_id === ev.op_id);
+          if (existingIdx >= 0) {
+            state.opResults[existingIdx] = ev;
+          } else {
+            state.opResults.push(ev);
+          }
+          state.totalCycleTimeSec = state.opResults.reduce(
+            (acc, o) => acc + (Number(o?.stats?.estimated_time_sec ?? o?.stats?.cycle_time_sec) || 0),
+            0
+          );
           state.activeStage = ev.op_id;
           renderStagePills();
           renderOperationsList();

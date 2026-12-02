@@ -653,9 +653,20 @@ def export_side_gcode(
     """
     if selected_op_ids is not None:
         selected_set = set(selected_op_ids)
-        effective_results = [r for r in op_results if r.op_id in selected_set]
+        raw_results = [r for r in op_results if r.op_id in selected_set]
     else:
-        effective_results = list(op_results)
+        raw_results = list(op_results)
+
+    # Defensive deduplication by op_id (keep latest result per op_id while preserving order)
+    effective_results: List[OperationResult] = []
+    seen_op_idx: Dict[str, int] = {}
+    for r in raw_results:
+        prev_idx = seen_op_idx.get(r.op_id)
+        if prev_idx is not None:
+            effective_results[prev_idx] = r
+        else:
+            seen_op_idx[r.op_id] = len(effective_results)
+            effective_results.append(r)
 
     ops_cfg = project.operations_obverse if side == "obverse" else project.operations_reverse
     side_setup = project.obverse if side == "obverse" else project.reverse

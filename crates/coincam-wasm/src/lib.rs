@@ -2213,7 +2213,11 @@ pub fn compute_anisotropic_field_json(
     let h = grid.ny;
     let n = w * h;
     let r_inner = if side_setup.add_coin_rim && side_setup.rim_width > 0.0 {
-        (grid.cut_radius() - side_setup.rim_width).max(0.0)
+        let rim_clear = target_op
+            .filter(|o| o.aniso_region_mask == "all")
+            .map(|o| o.aniso_clearance_mm.max(0.0))
+            .unwrap_or(0.0);
+        (grid.cut_radius() - side_setup.rim_width - rim_clear).max(0.0)
     } else {
         grid.cut_radius()
     };
@@ -2232,9 +2236,7 @@ pub fn compute_anisotropic_field_json(
         .collect();
 
     let is_flat_aniso = side_setup.surface_mode == "anisotropic";
-    let region_mask_u8 = if is_flat_aniso {
-        cut_mask_u8.clone()
-    } else if let Some(op) = target_op {
+    let region_mask_u8 = if let Some(op) = target_op {
         core_build_region_mask(
             &cut_mask_u8,
             &norm,

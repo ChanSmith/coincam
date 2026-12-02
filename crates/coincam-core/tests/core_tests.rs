@@ -28,12 +28,16 @@ use coincam_core::models::{
 #[test]
 fn test_models_json_roundtrip_and_defaults() {
     let proj = default_coin_project();
-    assert_eq!(proj.tools.len(), 18);
+    assert_eq!(proj.tools.len(), 20);
     assert_eq!(proj.tools[0].id, "t1_flat_3175");
     assert_eq!(proj.tools[17].id, "t18_chamfer_010_90deg");
     assert_eq!(proj.tools[17].category, Some(ToolCategory::Chamfer));
     assert_eq!(proj.operations_obverse.len(), 5);
     assert_eq!(proj.operations_reverse.len(), 5);
+    assert_eq!(proj.operations_obverse[0].tool_id, "t1_flat_3175");
+    assert_eq!(proj.operations_obverse[1].tool_id, "t1_flat_3175");
+    assert_eq!(proj.operations_obverse[2].tool_id, "t12_ball_200");
+    assert_eq!(proj.operations_obverse[3].tool_id, "t14_vbit_010_60deg");
 
     let json = serde_json::to_string_pretty(&proj).expect("serialize CoinProject");
     let decoded: CoinProject = serde_json::from_str(&json).expect("deserialize CoinProject");

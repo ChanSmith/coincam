@@ -1181,10 +1181,22 @@ pub fn build_target_surface_z(
     let z_rim_top = -setup.face_depth;
     if setup.surface_mode == "anisotropic" {
         let mut z_surf = vec![0.0_f32; norm_relief.len()];
-        let z_flat = z_rim_top as f32;
+        let z_rim = z_rim_top as f32;
+        let has_proud_rim =
+            setup.add_coin_rim && setup.rim_width > 0.0 && setup.top_offset > 0.0;
+        let r_inner = if has_proud_rim {
+            (grid.cut_radius() - setup.rim_width).max(0.0) as f32
+        } else {
+            0.0_f32
+        };
+        let z_inner = -(setup.face_depth + setup.top_offset) as f32;
         for idx in 0..norm_relief.len() {
             if grid.cut_mask[idx] {
-                z_surf[idx] = z_flat;
+                if has_proud_rim && grid.radius_map[idx] < r_inner {
+                    z_surf[idx] = z_inner;
+                } else {
+                    z_surf[idx] = z_rim;
+                }
             }
         }
         return z_surf;

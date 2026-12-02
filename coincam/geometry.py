@@ -783,16 +783,22 @@ def build_target_surface_z(
     """
     Convert a [0, 1] normalized relief into physical Z coordinates (mm)
     where Z = 0.0 is top of circular coin blank, and cutting depths are Z <= 0.0.
-    When `setup.surface_mode == "anisotropic"`, returns a flat surface at
-    `-face_depth` (ignoring `top_offset`, since there is no roughing pass to clear
-    `top_offset` on a flat anisotropic blank), while callers retain `norm_relief`
-    as the raw [0, 1] anisotropic scalar field.
+    When `setup.surface_mode == "anisotropic"`:
+    - If `add_coin_rim` is True, `rim_width > 0`, and `top_offset > 0`:
+      creates a proud rim (`r >= r_inner`) at `-face_depth` and recesses the
+      inner flat field (`r < r_inner`) to `-(face_depth + top_offset)`.
+    - Otherwise returns a flush flat surface at `-face_depth`.
+    Callers retain `norm_relief` as the raw [0, 1] anisotropic scalar field.
     """
     z_rim_top = -float(setup.face_depth)
     z_relief_top = -(float(setup.face_depth) + float(setup.top_offset))
 
     if getattr(setup, "surface_mode", "relief") == "anisotropic":
         z_surf = np.full(grid.shape, np.float32(z_rim_top), dtype=np.float32)
+        if setup.add_coin_rim and float(setup.rim_width) > 0.0 and float(setup.top_offset) > 0.0:
+            r_inner = max(0.0, float(grid.cut_radius) - float(setup.rim_width))
+            inner_mask = grid.cut_mask & (grid.radius_map < r_inner)
+            z_surf = np.where(inner_mask, np.float32(z_relief_top), z_surf)
         z_surf = np.where(grid.cut_mask, z_surf, np.float32(0.0)).astype(np.float32)
         return z_surf
 

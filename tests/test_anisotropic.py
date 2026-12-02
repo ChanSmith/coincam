@@ -445,3 +445,277 @@ def test_anisotropic_api_preview_and_image_upload(isolated_workspace_cache: Path
     data2 = r_prev2.json()
     assert data2["op_id"] == op_id
     assert len(base64.b64decode(data2["theta_b64"])) == data2["width"] * data2["height"]
+
+
+def test_flat_anisotropic_model_only_region_mask_toolpath_and_preview(isolated_workspace_cache: Path):
+    """
+    Verify Flat Anisotropic (`surface_mode='anisotropic'`) honors `aniso_region_mask='model_only'`,
+    `aniso_field_threshold=0.20`, and `aniso_clearance_mm=0.0` in BOTH:
+    - Toolpath generation (`plan_operation`): cuts exist inside bright center shape (`norm > 0.20`)
+      and ZERO cuts occur in dark background (`norm <= 0.20`).
+    - Preview endpoint (`GET /api/preview/anisotropic-field/obverse`): `mask == 0` in dark
+      background and `mask == 255` inside the bright center shape.
+    """
+    # 1. Toolpath verification with synthetic dark-background + bright-center-shape norm_relief
+    blank = BlankSetup(diameter=24.0, thickness=3.0, rim_margin=1.0, grid_resolution=0.15)
+    grid = create_coin_grid(blank)
+    xx, yy = np.meshgrid(grid.xs, grid.ys)
+    rr = np.hypot(xx, yy)
+
+    shape_radius = 4.5
+    norm_relief = np.zeros(grid.shape, dtype=np.float32)
+    # Bright center shape (> 0.20) on dark background (0.0)
+    norm_relief[rr <= shape_radius] = np.clip(
+        0.55 + 0.35 * (xx[rr <= shape_radius] / shape_radius), 0.25, 1.0
+    ).astype(np.float32)
+
+    setup = SideReliefSetup(
+        source_type="heightmap",
+        surface_mode="anisotropic",
+        add_coin_rim=False,
+        face_depth=0.05,
+        top_offset=0.0,
+    )
+    target_z = build_target_surface_z(norm_relief, grid, setup)
+    stock0 = np.where(grid.cut_mask, np.float32(-setup.face_depth), np.float32(0.0)).astype(np.float32)
+    tool = {t.id: t for t in build_default_tools()}["diamond_drag_rigid"]
+
+    op = OperationParams(
+        id="op_flat_aniso_model_only",
+        name="Flat Aniso Model Only",
+        tool_id=tool.id,
+        strategy=StrategyType.ANISOTROPIC_ENGRAVE,
+        stepover=0.35,
+        rpm=0,
+        feed_xy=600.0,
+        feed_z=150.0,
+        aniso_algorithm="stripe_phasor",
+        aniso_engrave_depth_mm=0.03,
+        aniso_region_mask="model_only",
+        aniso_field_threshold=0.20,
+        aniso_clearance_mm=0.0,
+        aniso_source="side_input",
+    )
+
+    res = plan_operation(
+        op,
+        tool,
+        target_z,
+        stock0,
+        grid,
+        blank,
+        face_depth=setup.face_depth,
+        side_setup=setup,
+        norm_relief=norm_relief,
+    )
+
+    cut_moves = [m for m in res.moves if m.kind == "cut"]
+    assert len(cut_moves) > 0, "Expected non-empty cuts inside bright center shape!"
+
+    # Verify every cut point lies inside the bright shape (with tiny grid-interp tolerance)
+    # and ZERO cuts occur in the dark background (r > shape_radius + dx)
+    tol_mm = float(grid.dx) * 1.5
+    bg_cuts = [m for m in cut_moves if math.hypot(m.x, m.y) > shape_radius + tol_mm]
+    assert len(bg_cuts) == 0, (
+        f"Expected ZERO cuts in dark background (r > {shape_radius + tol_mm:.2f}), "
+        f"found {len(bg_cuts)} (max r={max(math.hypot(m.x, m.y) for m in bg_cuts):.3f})"
+    )
+    assert any(math.hypot(m.x, m.y) < shape_radius * 0.7 for m in cut_moves), (
+        "Expected cuts well inside the bright center shape!"
+    )
+
+    # 2. API preview verification via /api/preview/anisotropic-field/obverse
+    client = TestClient(app)
+    # Create 128x128 synthetic PNG: dark background (0) + bright center disk (230)
+    img_sz = 128
+    yy_i, xx_i = np.mgrid[0:img_sz, 0:img_sz]
+    cx = (img_sz - 1) * 0.5
+    cy = (img_sz - 1) * 0.5
+    rr_i = np.hypot(xx_i - cx, yy_i - cy)
+    img_arr = np.where(rr_i <= img_sz * 0.18, 230, 0).astype(np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(img_arr, mode="L").save(buf, format="PNG")
+    buf.seek(0)
+
+    r_up = client.post(
+        "/api/upload-relief?side=obverse",
+        files={"file": ("bright_shape.png", buf.read(), "image/png")},
+    )
+    assert r_up.status_code == 200
+
+    proj = client.get("/api/project").json()
+    proj["blank"]["diameter"] = 24.0
+    proj["blank"]["rim_margin"] = 1.0
+    proj["obverse"]["surface_mode"] = "anisotropic"
+    proj["obverse"]["add_coin_rim"] = False
+    proj["obverse"]["invert_z"] = False
+    proj["operations_obverse"] = [
+        {
+            "id": "op_flat_aniso_preview",
+            "name": "Flat Aniso Model Only Preview",
+            "enabled": True,
+            "tool_id": "diamond_drag_rigid",
+            "strategy": "anisotropic_engrave",
+            "stepover": 0.20,
+            "rpm": 0,
+            "feed_xy": 600.0,
+            "feed_z": 150.0,
+            "aniso_region_mask": "model_only",
+            "aniso_field_threshold": 0.20,
+            "aniso_clearance_mm": 0.0,
+            "aniso_source": "side_input",
+        }
+    ]
+    assert client.post("/api/project", json=proj).status_code == 200
+
+    r_prev = client.get("/api/preview/anisotropic-field/obverse")
+    assert r_prev.status_code == 200
+    pdata = r_prev.json()
+    assert pdata["surface_mode"] == "anisotropic"
+    assert pdata["op_id"] == "op_flat_aniso_preview"
+
+    pw = int(pdata["width"])
+    ph = int(pdata["height"])
+    mask_grid = np.frombuffer(base64.b64decode(pdata["mask_b64"]), dtype=np.uint8).reshape((ph, pw))
+    pxs = np.linspace(float(pdata["x_min"]), float(pdata["x_max"]), pw)
+    pys = np.linspace(float(pdata["y_min"]), float(pdata["y_max"]), ph)
+    pxx, pyy = np.meshgrid(pxs, pys)
+    prr = np.hypot(pxx, pyy)
+
+    # Center of coin is inside the bright shape -> mask MUST be 255
+    center_mask = mask_grid[prr <= 1.5]
+    assert center_mask.size > 0
+    assert np.all(center_mask == 255), (
+        f"Expected mask == 255 inside bright center shape, got unique={np.unique(center_mask)}"
+    )
+
+    # Outer dark background ring (well outside shape, inside cut radius 11.0 mm) -> mask MUST be 0
+    bg_mask = mask_grid[(prr >= 7.0) & (prr <= 10.0)]
+    assert bg_mask.size > 0
+    assert np.all(bg_mask == 0), (
+        f"Expected mask == 0 in dark background, got unique={np.unique(bg_mask)}"
+    )
+
+
+def test_flat_anisotropic_proud_rim_recess_and_engrave_z():
+    """
+    Verify Proud Rim support on a Flat Anisotropic side (`surface_mode='anisotropic'`):
+    - When `add_coin_rim=True`, `rim_width=1.5`, `top_offset=0.40`, `face_depth=0.10`:
+      - Rim pixels (`r >= r_inner`) have `target_z == -0.10`.
+      - Inner field pixels (`r < r_inner`) have `target_z == -0.50`.
+      - `Anisotropic Engrave` (`engrave_depth=0.03`, `clearance=0.25`) cuts at `Z == -0.53`
+        strictly inside `r < r_inner`, with all skim retracts safely above `-0.10`.
+    - When `top_offset=0.0` with `add_coin_rim=True`, surface stays flush at `-0.10`
+      and engrave cuts at `-0.13`.
+    """
+    blank = BlankSetup(
+        diameter=24.0,
+        thickness=3.0,
+        rim_margin=1.0,
+        grid_resolution=0.20,
+        safe_z=3.0,
+        skim_clearance=0.5,
+    )
+    grid = create_coin_grid(blank)
+    xx, yy = np.meshgrid(grid.xs, grid.ys)
+    norm_relief = np.clip(0.5 + 0.4 * (xx / max(grid.cut_radius, 1.0)), 0.0, 1.0).astype(np.float32)
+
+    face_depth = 0.10
+    top_offset = 0.40
+    rim_width = 1.5
+    engrave_depth = 0.03
+    clearance_mm = 0.25
+    r_inner = grid.cut_radius - rim_width
+
+    setup = SideReliefSetup(
+        source_type="heightmap",
+        surface_mode="anisotropic",
+        add_coin_rim=True,
+        rim_width=rim_width,
+        face_depth=face_depth,
+        top_offset=top_offset,
+        relief_depth=0.60,
+        aniso_mapping_mode="brightness",
+    )
+    target_z = build_target_surface_z(norm_relief, grid, setup)
+
+    rim_mask = grid.cut_mask & (grid.radius_map >= r_inner)
+    inner_mask = grid.cut_mask & (grid.radius_map < r_inner)
+    assert np.any(rim_mask) and np.any(inner_mask)
+    assert np.allclose(target_z[rim_mask], -face_depth, atol=1e-5), (
+        f"Proud rim pixels should be at {-face_depth:.3f}, got "
+        f"[{target_z[rim_mask].min():.4f}, {target_z[rim_mask].max():.4f}]"
+    )
+    assert np.allclose(target_z[inner_mask], -(face_depth + top_offset), atol=1e-5), (
+        f"Recessed inner field pixels should be at {-(face_depth + top_offset):.3f}, got "
+        f"[{target_z[inner_mask].min():.4f}, {target_z[inner_mask].max():.4f}]"
+    )
+
+    tool = {t.id: t for t in build_default_tools()}["diamond_drag_rigid"]
+    op = OperationParams(
+        id="op_proud_rim_aniso",
+        name="Proud Rim Aniso",
+        tool_id=tool.id,
+        strategy=StrategyType.ANISOTROPIC_ENGRAVE,
+        stepover=0.40,
+        rpm=0,
+        feed_xy=600.0,
+        feed_z=150.0,
+        aniso_algorithm="stripe_phasor",
+        aniso_engrave_depth_mm=engrave_depth,
+        aniso_depth_mod_mm=0.0,
+        aniso_region_mask="all",
+        aniso_clearance_mm=clearance_mm,
+        aniso_source="side_input",
+    )
+    stock0 = target_z.copy()
+    res = plan_operation(
+        op,
+        tool,
+        target_z,
+        stock0,
+        grid,
+        blank,
+        face_depth=face_depth,
+        side_setup=setup,
+        norm_relief=norm_relief,
+    )
+
+    cut_moves = [m for m in res.moves if m.kind == "cut"]
+    assert len(cut_moves) > 0, "Expected cut moves inside recessed inner field"
+    expected_cut_z = -(face_depth + top_offset + engrave_depth)
+    for m in cut_moves:
+        r = math.hypot(m.x, m.y)
+        assert abs(m.z - expected_cut_z) < 1e-3, (
+            f"Expected proud-rim aniso cut Z={expected_cut_z:.4f}, got {m.z:.4f}"
+        )
+        assert r <= r_inner - clearance_mm + grid.dx + 1e-3, (
+            f"Cut move at r={r:.3f} intruded into proud rim wall (r_inner={r_inner:.3f}, clearance={clearance_mm:.3f})"
+        )
+
+    skim_moves = [m for m in res.moves if m.kind == "skim"]
+    assert len(skim_moves) > 0, "Expected skim retract moves between grooves"
+    for m in skim_moves:
+        assert m.z > -face_depth + 1e-3, (
+            f"Skim retract Z={m.z:.4f} MUST clear proud rim top ({-face_depth:.4f})"
+        )
+
+    # Flush case: top_offset == 0.0 -> flush at -face_depth, cut at -(face_depth + engrave_depth)
+    setup_flush = setup.model_copy(update={"top_offset": 0.0})
+    target_z_flush = build_target_surface_z(norm_relief, grid, setup_flush)
+    assert np.allclose(target_z_flush[grid.cut_mask], -face_depth, atol=1e-5)
+    res_flush = plan_operation(
+        op,
+        tool,
+        target_z_flush,
+        target_z_flush.copy(),
+        grid,
+        blank,
+        face_depth=face_depth,
+        side_setup=setup_flush,
+        norm_relief=norm_relief,
+    )
+    cut_moves_flush = [m for m in res_flush.moves if m.kind == "cut"]
+    assert len(cut_moves_flush) > 0
+    for m in cut_moves_flush:
+        assert abs(m.z - (-(face_depth + engrave_depth))) < 1e-3

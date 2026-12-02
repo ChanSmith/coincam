@@ -139,11 +139,15 @@ def _make_makera_metal_tool(
     tip_diameter: float = 0.0,
     included_angle_deg: float = 30.0,
     spring_loaded: bool = False,
+    silver_preset: Optional[Tuple[int, float, float, float]] = None,
+    gold_preset: Optional[Tuple[int, float, float, float]] = None,
 ) -> ToolDefinition:
     """Build a Makera Z1 metal-cutting tool with official Wiki material presets and Brass defaults."""
     al_rpm, al_fxy, al_fz, al_doc = al_preset
     br_rpm, br_fxy, br_fz, br_doc = brass_preset
     cu_rpm, cu_fxy, cu_fz, cu_doc = copper_preset
+    ag_rpm, ag_fxy, ag_fz, ag_doc = silver_preset if silver_preset is not None else copper_preset
+    au_rpm, au_fxy, au_fz, au_doc = gold_preset if gold_preset is not None else copper_preset
 
     presets: Dict[str, MaterialCutPreset] = {
         "aluminum": MaterialCutPreset(
@@ -157,10 +161,10 @@ def _make_makera_metal_tool(
         ),
         # Fine/coin silver & gold machine softly like annealed copper/brass at Z1 spindle speeds
         "silver": MaterialCutPreset(
-            rpm=cu_rpm, feed_xy=cu_fxy, feed_z=cu_fz, stepdown=cu_doc, stepover=stepover
+            rpm=ag_rpm, feed_xy=ag_fxy, feed_z=ag_fz, stepdown=ag_doc, stepover=stepover
         ),
         "gold": MaterialCutPreset(
-            rpm=cu_rpm, feed_xy=cu_fxy, feed_z=cu_fz, stepdown=cu_doc, stepover=stepover
+            rpm=au_rpm, feed_xy=au_fxy, feed_z=au_fz, stepdown=au_doc, stepover=stepover
         ),
     }
 
@@ -391,12 +395,14 @@ def build_default_tools() -> List[ToolDefinition]:
             diameter=3.175,
             tip_diameter=0.10,
             included_angle_deg=60.0,
-            flute_length=8.0,
+            flute_length=2.6,
             flutes=1,
             stepover=0.05,
-            al_preset=(12000, 500.0, 200.0, 0.20),
-            brass_preset=(12000, 300.0, 100.0, 0.10),
-            copper_preset=(12000, 300.0, 100.0, 0.10),
+            al_preset=(12000, 500.0, 200.0, 0.05),
+            brass_preset=(9000, 250.0, 50.0, 0.0125),
+            copper_preset=(12000, 300.0, 50.0, 0.025),
+            silver_preset=(12000, 300.0, 100.0, 0.10),
+            gold_preset=(12000, 300.0, 100.0, 0.10),
         ),
         _make_makera_metal_tool(
             tool_id="t15_vbit_030_30deg",
@@ -508,10 +514,10 @@ def build_default_operations(prefix: str = "obv") -> List[OperationParams]:
         OperationParams(
             id=f"{prefix}_op0_face",
             name='Face Blank Top (1/8" Flat)',
-            enabled=False,
+            enabled=True,
             tool_id="t1_flat_3175",
             strategy=StrategyType.FACE_TOP,
-            stepover=1.50,
+            stepover=1.25,
             max_stepdown=0.10,
             stock_to_leave_z=0.0,
             stock_to_leave_xy=0.0,
@@ -531,8 +537,8 @@ def build_default_operations(prefix: str = "obv") -> List[OperationParams]:
             strategy=StrategyType.WATERLINE_ROUGH,
             stepover=1.25,
             max_stepdown=0.10,
-            stock_to_leave_z=0.08,
-            stock_to_leave_xy=0.10,
+            stock_to_leave_z=0.05,
+            stock_to_leave_xy=0.05,
             rest_machining=True,
             smart_multi_depth=True,
             skip_finished_areas=False,
@@ -543,14 +549,14 @@ def build_default_operations(prefix: str = "obv") -> List[OperationParams]:
         ),
         OperationParams(
             id=f"{prefix}_op2_finish",
-            name="Spiral Semi/Finish (1.0mm Ball)",
+            name="Spiral Semi/Finish (2.0mm Ball)",
             enabled=True,
-            tool_id="t3_ball_100",
+            tool_id="t12_ball_200",
             strategy=StrategyType.SPIRAL_FINISH,
-            stepover=0.12,
-            max_stepdown=0.10,
-            stock_to_leave_z=0.0,
-            stock_to_leave_xy=0.0,
+            stepover=0.24,
+            max_stepdown=0.1,
+            stock_to_leave_z=0.0125,
+            stock_to_leave_xy=0.0125,
             rest_machining=True,
             smart_multi_depth=True,
             skip_finished_areas=False,
@@ -561,21 +567,21 @@ def build_default_operations(prefix: str = "obv") -> List[OperationParams]:
         ),
         OperationParams(
             id=f"{prefix}_op3_detail",
-            name="Rest Micro-Engrave (0.2mm 30°)",
+            name="Rest Micro-Engrave (0.1mm 60°)",
             enabled=True,
-            tool_id="t5_vbit_020_30deg",
+            tool_id="t14_vbit_010_60deg",
             strategy=StrategyType.REST_DETAIL,
-            stepover=0.07,
-            max_stepdown=0.10,
+            stepover=0.05,
+            max_stepdown=0.0125,
             stock_to_leave_z=0.0,
             stock_to_leave_xy=0.0,
             rest_machining=True,
             smart_multi_depth=True,
             skip_finished_areas=True,
             rest_threshold=0.025,
-            rpm=12000,
-            feed_xy=300.0,
-            feed_z=100.0,
+            rpm=9000,
+            feed_xy=350.0,
+            feed_z=50.0,
         ),
         OperationParams(
             id=f"{prefix}_op_chamfer_rim" if prefix else "op_chamfer_rim",
@@ -584,7 +590,7 @@ def build_default_operations(prefix: str = "obv") -> List[OperationParams]:
             tool_id="t18_chamfer_010_90deg",
             strategy=StrategyType.CHAMFER_RIM,
             stepover=0.08,
-            max_stepdown=0.10,
+            max_stepdown=0.1,
             stock_to_leave_z=0.0,
             stock_to_leave_xy=0.0,
             rest_machining=True,
@@ -645,10 +651,11 @@ def build_default_project() -> CoinProject:
         name="Makera Z1 Medallion 40mm",
         sync_common_relief=True,
         sync_operations=True,
+        min_thickness_warn=0.2,
         blank=BlankSetup(
             diameter=40.0,
             thickness=3.0,
-            rim_margin=0.6,
+            rim_margin=0.0,
             grid_resolution=0.01,
             two_sided=True,
             flip_axis="Y",
@@ -657,20 +664,26 @@ def build_default_project() -> CoinProject:
         obverse=SideReliefSetup(
             enabled=True,
             source_type="procedural",
-            relief_depth=0.90,
-            face_depth=0.0,
-            top_offset=0.10,
+            relief_depth=0.9,
+            face_depth=0.175,
+            top_offset=0.125,
+            scale_pct=100.0,
             add_coin_rim=True,
-            rim_width=1.6,
+            rim_width=1.3,
+            rim_height_ratio=1.0,
+            smoothing_sigma=0.1,
         ),
         reverse=SideReliefSetup(
             enabled=True,
             source_type="procedural",
-            relief_depth=0.90,
-            face_depth=0.0,
-            top_offset=0.10,
+            relief_depth=0.9,
+            face_depth=0.175,
+            top_offset=0.125,
+            scale_pct=100.0,
             add_coin_rim=True,
-            rim_width=1.6,
+            rim_width=1.3,
+            rim_height_ratio=1.0,
+            smoothing_sigma=0.1,
         ),
         tools=build_default_tools(),
         operations_obverse=build_default_operations("obv"),
@@ -1485,6 +1498,20 @@ class WorkspaceSession:
         with self._lock:
             if self._gen_cancel_events.get(side) is ev:
                 self._gen_cancel_events.pop(side, None)
+
+    def is_gen_owner(self, side: str, ev: Optional[threading.Event]) -> bool:
+        """Return True if `ev` is still the latest registered generation token for `side`."""
+        if ev is None:
+            return True
+        with self._lock:
+            return self._gen_cancel_events.get(side) is ev
+
+    def is_gen_active(self, side: str, ev: Optional[threading.Event]) -> bool:
+        """Return True if `ev` is still the latest generation token for `side` and not cancelled."""
+        if ev is None:
+            return True
+        with self._lock:
+            return (not ev.is_set()) and (self._gen_cancel_events.get(side) is ev)
 
     def cancel_generation(self, side: Optional[str] = None) -> bool:
         with self._lock:
@@ -3819,256 +3846,306 @@ def _compute_step_sigs_and_lookahead(
     return step_sigs, later_ops_by_idx
 
 
+def _upsert_cached_step(steps: List[CachedOpStep], step: CachedOpStep) -> None:
+    """Append `step` to `steps`, replacing any existing entry with the same `op_id`."""
+    for idx, existing in enumerate(steps):
+        if existing.op_id == step.op_id:
+            steps[idx] = step
+            return
+    steps.append(step)
+
+
 def _iter_generate_toolpaths_events(
     req: GenerateToolpathsRequest,
     cancel_event: Optional[threading.Event] = None,
 ) -> Iterator[Dict]:
-    with SESSION._lock:
-        _ensure_tool_categories(req.project.tools)
-        SESSION.project = req.project
-        SESSION._save_persisted_session(sync_tools_library=True, sync_assets=False)
-    proj = req.project
-    side_setup = proj.obverse if req.side == "obverse" else proj.reverse
-    ops = proj.operations_obverse if req.side == "obverse" else proj.operations_reverse
-    tool_map: Dict[str, ToolDefinition] = {t.id: t for t in proj.tools}
-
-    enabled_ops = [op for op in ops if op.enabled]
-    if req.up_to_op_id is not None:
-        target_idx = next(
-            (idx for idx, op in enumerate(enabled_ops) if op.id == req.up_to_op_id),
-            None,
-        )
-        if target_idx is None:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Enabled operation '{req.up_to_op_id}' not found on {req.side}.",
-            )
-        run_ops = enabled_ops[: target_idx + 1]
-        tail_stale_ops = enabled_ops[target_idx + 1 :]
+    owned_cancel_event: Optional[threading.Event] = None
+    if cancel_event is None:
+        owned_cancel_event = SESSION.register_gen_cancel_event(req.side)
+        eff_cancel_event = owned_cancel_event
     else:
-        run_ops = enabled_ops
-        tail_stale_ops = []
+        eff_cancel_event = cancel_event
 
-    for op in run_ops:
-        if op.tool_id not in tool_map:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Unknown tool_id '{op.tool_id}' in operation '{op.name}'.",
+    try:
+        with SESSION._lock:
+            _ensure_tool_categories(req.project.tools)
+            SESSION.project = req.project
+            SESSION._save_persisted_session(sync_tools_library=True, sync_assets=False)
+        proj = req.project
+        side_setup = proj.obverse if req.side == "obverse" else proj.reverse
+        ops = proj.operations_obverse if req.side == "obverse" else proj.operations_reverse
+        tool_map: Dict[str, ToolDefinition] = {t.id: t for t in proj.tools}
+
+        enabled_ops = [op for op in ops if op.enabled]
+        if req.up_to_op_id is not None:
+            target_idx = next(
+                (idx for idx, op in enumerate(enabled_ops) if op.id == req.up_to_op_id),
+                None,
             )
+            if target_idx is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Enabled operation '{req.up_to_op_id}' not found on {req.side}.",
+                )
+            run_ops = enabled_ops[: target_idx + 1]
+            tail_stale_ops = enabled_ops[target_idx + 1 :]
+        else:
+            run_ops = enabled_ops
+            tail_stale_ops = []
 
-    if req.force_regenerate:
-        SESSION.invalidate_side_cache(req.side)
+        for op in run_ops:
+            if op.tool_id not in tool_map:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unknown tool_id '{op.tool_id}' in operation '{op.name}'.",
+                )
 
-    env_sig = _compute_side_env_sig(proj, req.side, SESSION.assets, SESSION.overlay_images)
-    cache = SESSION.cam_cache.get(req.side)
-    if cache is None or cache.env_sig != env_sig:
-        cache = SideCamCache(env_sig=env_sig)
-        SESSION.cam_cache[req.side] = cache
+        if req.force_regenerate:
+            with SESSION._lock:
+                if SESSION.is_gen_active(req.side, eff_cancel_event):
+                    SESSION.invalidate_side_cache(req.side)
 
-    step_sigs, later_ops_by_idx = _compute_step_sigs_and_lookahead(
-        env_sig, run_ops, tool_map, proj.blank
-    )
+        env_sig = _compute_side_env_sig(proj, req.side, SESSION.assets, SESSION.overlay_images)
+        with SESSION._lock:
+            cache = SESSION.cam_cache.get(req.side)
+            if cache is None or cache.env_sig != env_sig:
+                cache = SideCamCache(env_sig=env_sig)
+                if SESSION.is_gen_active(req.side, eff_cancel_event):
+                    SESSION.cam_cache[req.side] = cache
+            existing_steps = list(cache.steps)
 
-    if cache.fine_grid is None:
-        cache.fine_grid = create_coin_grid(proj.blank)
-    fine_grid = cache.fine_grid
-    fine_dx = float(fine_grid.dx)
-    requested_dx = float(proj.blank.grid_resolution)
-    fine_blank = (
-        proj.blank.model_copy(update={"grid_resolution": fine_dx})
-        if abs(fine_dx - requested_dx) > 1e-12
-        else proj.blank
-    )
-    rough_dx = max(fine_dx, 0.04)
-    use_split_rough_grid = rough_dx > (fine_dx + 1e-6)
-    rough_blank = (
-        proj.blank.model_copy(update={"grid_resolution": rough_dx})
-        if use_split_rough_grid
-        else fine_blank
-    )
-
-    warnings: List[str] = []
-    if fine_dx > requested_dx * 1.001:
-        req_dx_label = f"{requested_dx:.5f}".rstrip("0").rstrip(".") or f"{requested_dx:g}"
-        warnings.append(
-            f"Finish CAM resolution {req_dx_label} mm capped at {fine_dx:.4f} mm "
-            f"for Ø{proj.blank.diameter:g} mm blank ({MAX_GRID_SIDE:,}×{MAX_GRID_SIDE:,} max RAM grid)."
+        step_sigs, later_ops_by_idx = _compute_step_sigs_and_lookahead(
+            env_sig, run_ops, tool_map, proj.blank
         )
 
-    def get_fine_env() -> Tuple[CoinGrid, np.ndarray]:
         if cache.fine_grid is None:
             cache.fine_grid = create_coin_grid(proj.blank)
-        if cache.fine_target_z is None or cache.fine_norm is None:
-            fine_norm = SESSION.get_norm_relief(req.side, cache.fine_grid, project=proj)
-            cache.fine_norm = fine_norm
-            cache.fine_target_z = build_target_surface_z(fine_norm, cache.fine_grid, side_setup)
-        return cache.fine_grid, cache.fine_target_z
-
-    def get_rough_env() -> Tuple[CoinGrid, np.ndarray]:
-        if not use_split_rough_grid:
-            return get_fine_env()
-        if cache.rough_grid is None or cache.rough_target_z is None:
-            cache.rough_grid = create_coin_grid(rough_blank)
-            rough_norm = SESSION.get_norm_relief(req.side, cache.rough_grid, project=proj)
-            cache.rough_target_z = build_target_surface_z(rough_norm, cache.rough_grid, side_setup)
-        return cache.rough_grid, cache.rough_target_z
-
-    # Reference grid for viewport bounds (reused from SideCamCache across incremental runs)
-    ref_grid, ref_target_z = get_fine_env()
-    if not cache.target_z_b64 or cache.target_grid_w <= 0 or cache.target_grid_h <= 0:
-        cache.target_z_b64, cache.target_grid_w, cache.target_grid_h = _encode_grid_f32(
-            ref_target_z, src_grid=ref_grid, bounds_grid=ref_grid
+        fine_grid = cache.fine_grid
+        fine_dx = float(fine_grid.dx)
+        requested_dx = float(proj.blank.grid_resolution)
+        fine_blank = (
+            proj.blank.model_copy(update={"grid_resolution": fine_dx})
+            if abs(fine_dx - requested_dx) > 1e-12
+            else proj.blank
+        )
+        rough_dx = max(fine_dx, 0.04)
+        use_split_rough_grid = rough_dx > (fine_dx + 1e-6)
+        rough_blank = (
+            proj.blank.model_copy(update={"grid_resolution": rough_dx})
+            if use_split_rough_grid
+            else fine_blank
         )
 
-    reused_op_ids: List[str] = []
-    computed_op_ids: List[str] = []
+        warnings: List[str] = []
+        if fine_dx > requested_dx * 1.001:
+            req_dx_label = f"{requested_dx:.5f}".rstrip("0").rstrip(".") or f"{requested_dx:g}"
+            warnings.append(
+                f"Finish CAM resolution {req_dx_label} mm capped at {fine_dx:.4f} mm "
+                f"for Ø{proj.blank.diameter:g} mm blank ({MAX_GRID_SIDE:,}×{MAX_GRID_SIDE:,} max RAM grid)."
+            )
 
-    prefix_len = 0
-    if not req.force_regenerate:
-        for i, op in enumerate(run_ops):
-            if req.force_target_op and req.up_to_op_id is not None and op.id == req.up_to_op_id:
-                break
-            if i >= len(cache.steps) or cache.steps[i].step_sig != step_sigs[i]:
-                break
-            cached_step = cache.steps[i]
-            tool = tool_map[op.tool_id]
-            cached_step.result.stats.operation_name = op.name
-            cached_step.result.stats.tool_name = tool.name
-            cached_step.client_payload["stats"] = dict(cached_step.result.stats.__dict__)
-            reused_op_ids.append(op.id)
-            prefix_len += 1
+        def get_fine_env() -> Tuple[CoinGrid, np.ndarray]:
+            if cache.fine_grid is None:
+                cache.fine_grid = create_coin_grid(proj.blank)
+            if cache.fine_target_z is None or cache.fine_norm is None:
+                fine_norm = SESSION.get_norm_relief(req.side, cache.fine_grid, project=proj)
+                cache.fine_norm = fine_norm
+                cache.fine_target_z = build_target_surface_z(fine_norm, cache.fine_grid, side_setup)
+            return cache.fine_grid, cache.fine_target_z
 
-    cache.steps = cache.steps[:prefix_len]
-    SESSION.cancel_path_opt(
-        req.side,
-        keep_keys={(req.side, s.op_id, s.step_sig) for s in cache.steps},
-    )
+        def get_rough_env() -> Tuple[CoinGrid, np.ndarray]:
+            if not use_split_rough_grid:
+                return get_fine_env()
+            if cache.rough_grid is None or cache.rough_target_z is None:
+                cache.rough_grid = create_coin_grid(rough_blank)
+                rough_norm = SESSION.get_norm_relief(req.side, cache.rough_grid, project=proj)
+                cache.rough_target_z = build_target_surface_z(rough_norm, cache.rough_grid, side_setup)
+            return cache.rough_grid, cache.rough_target_z
 
-    stale_op_ids = [o.id for o in tail_stale_ops]
-    total_ops = len(run_ops)
+        # Reference grid for viewport bounds (reused from SideCamCache across incremental runs)
+        ref_grid, ref_target_z = get_fine_env()
+        if not cache.target_z_b64 or cache.target_grid_w <= 0 or cache.target_grid_h <= 0:
+            cache.target_z_b64, cache.target_grid_w, cache.target_grid_h = _encode_grid_f32(
+                ref_target_z, src_grid=ref_grid, bounds_grid=ref_grid
+            )
 
-    yield {
-        "event": "init",
-        "side": req.side,
-        "total_ops": total_ops,
-        "grid_width": cache.target_grid_w,
-        "grid_height": cache.target_grid_h,
-        "x_min": float(ref_grid.xs[0]),
-        "x_max": float(ref_grid.xs[-1]),
-        "y_min": float(ref_grid.ys[0]),
-        "y_max": float(ref_grid.ys[-1]),
-        "blank_diameter": proj.blank.diameter,
-        "blank_thickness": proj.blank.thickness,
-        "cut_radius": ref_grid.cut_radius,
-        "requested_grid_resolution": requested_dx,
-        "effective_grid_resolution": round(fine_dx, 6),
-        "face_depth": float(side_setup.face_depth),
-        "target_z_b64": cache.target_z_b64,
-        "reused_op_ids": list(reused_op_ids),
-        "stale_op_ids": stale_op_ids,
-        "warnings": list(warnings),
-    }
+        reused_op_ids: List[str] = []
+        computed_op_ids: List[str] = []
 
-    for i in range(prefix_len):
+        prefix_len = 0
+        if not req.force_regenerate:
+            for i, op in enumerate(run_ops):
+                if req.force_target_op and req.up_to_op_id is not None and op.id == req.up_to_op_id:
+                    break
+                if i >= len(existing_steps) or existing_steps[i].step_sig != step_sigs[i]:
+                    break
+                cached_step = existing_steps[i]
+                tool = tool_map[op.tool_id]
+                cached_step.result.stats.operation_name = op.name
+                cached_step.result.stats.tool_name = tool.name
+                cached_step.client_payload["stats"] = dict(cached_step.result.stats.__dict__)
+                reused_op_ids.append(op.id)
+                prefix_len += 1
+
+        local_steps: List[CachedOpStep] = list(existing_steps[:prefix_len])
+        with SESSION._lock:
+            if not SESSION.is_gen_active(req.side, eff_cancel_event):
+                yield {
+                    "event": "cancelled",
+                    "side": req.side,
+                    "completed_op_ids": [s.op_id for s in local_steps],
+                }
+                return
+            SESSION.cam_cache[req.side] = cache
+            cache.steps = list(local_steps)
+        SESSION.cancel_path_opt(
+            req.side,
+            keep_keys={(req.side, s.op_id, s.step_sig) for s in local_steps},
+        )
+
+        stale_op_ids = [o.id for o in tail_stale_ops]
+        total_ops = len(run_ops)
+
         yield {
-            "event": "op",
-            "index": i,
+            "event": "init",
+            "side": req.side,
             "total_ops": total_ops,
-            "cached": True,
-            "operation": cache.steps[i].client_payload,
+            "grid_width": cache.target_grid_w,
+            "grid_height": cache.target_grid_h,
+            "x_min": float(ref_grid.xs[0]),
+            "x_max": float(ref_grid.xs[-1]),
+            "y_min": float(ref_grid.ys[0]),
+            "y_max": float(ref_grid.ys[-1]),
+            "blank_diameter": proj.blank.diameter,
+            "blank_thickness": proj.blank.thickness,
+            "cut_radius": ref_grid.cut_radius,
+            "requested_grid_resolution": requested_dx,
+            "effective_grid_resolution": round(fine_dx, 6),
+            "face_depth": float(side_setup.face_depth),
+            "target_z_b64": cache.target_z_b64,
+            "reused_op_ids": list(reused_op_ids),
+            "stale_op_ids": stale_op_ids,
+            "warnings": list(warnings),
         }
 
-    if prefix_len > 0:
-        active_grid: Optional[CoinGrid] = cache.steps[prefix_len - 1].op_grid
-        active_stock: Optional[np.ndarray] = cache.steps[prefix_len - 1].stock_after
-    else:
-        active_grid = None
-        active_stock = None
-
-    reachability_cache: Dict[Tuple, object] = {}
-    mesh_tris_coin = _build_coin_space_mesh_tris(req.side, proj, side_setup, ref_grid)
-
-    for i in range(prefix_len, total_ops):
-        if cancel_event is not None and cancel_event.is_set():
-            with SESSION._lock:
-                SESSION.cached_results[req.side] = [s.result for s in cache.steps]
+        for i in range(prefix_len):
             yield {
-                "event": "cancelled",
-                "side": req.side,
-                "completed_op_ids": [s.op_id for s in cache.steps],
+                "event": "op",
+                "index": i,
+                "total_ops": total_ops,
+                "cached": True,
+                "operation": local_steps[i].client_payload,
             }
-            return
 
-        op = run_ops[i]
-        tool = tool_map[op.tool_id]
-
-        is_rough_stage = op.strategy in (StrategyType.FACE_TOP, StrategyType.WATERLINE_ROUGH)
-        if is_rough_stage and use_split_rough_grid:
-            op_grid, op_target_z = get_rough_env()
-            op_blank = rough_blank
+        if prefix_len > 0:
+            active_grid: Optional[CoinGrid] = local_steps[prefix_len - 1].op_grid
+            active_stock: Optional[np.ndarray] = local_steps[prefix_len - 1].stock_after
         else:
-            op_grid, op_target_z = get_fine_env()
-            op_blank = fine_blank
+            active_grid = None
+            active_stock = None
 
-        if active_stock is None or active_grid is None:
-            op_stock_in = np.zeros(op_grid.shape, dtype=np.float32)
-        elif active_grid.dx != op_grid.dx or active_stock.shape != op_grid.shape:
-            if active_grid.dx > op_grid.dx + 1e-7:
-                op_stock_in = _reconstruct_stock_on_grid(
-                    cache_steps=cache.steps,
-                    up_to_idx=i,
-                    dst_grid=op_grid,
-                    run_ops=run_ops,
-                    tool_map=tool_map,
-                    is_canonical_fine=(op_grid is ref_grid),
-                )
+        reachability_cache: Dict[Tuple, object] = {}
+        mesh_tris_coin = _build_coin_space_mesh_tris(req.side, proj, side_setup, ref_grid)
+
+        def _commit_if_user_cancelled() -> None:
+            with SESSION._lock:
+                # Only commit partial results on explicit user cancel; never clobber a newer request.
+                if SESSION.is_gen_owner(req.side, eff_cancel_event):
+                    SESSION.cam_cache[req.side] = cache
+                    cache.steps = list(local_steps)
+                    SESSION.cached_results[req.side] = [s.result for s in local_steps]
+
+        for i in range(prefix_len, total_ops):
+            if not SESSION.is_gen_active(req.side, eff_cancel_event):
+                _commit_if_user_cancelled()
+                yield {
+                    "event": "cancelled",
+                    "side": req.side,
+                    "completed_op_ids": [s.op_id for s in local_steps],
+                }
+                return
+
+            op = run_ops[i]
+            tool = tool_map[op.tool_id]
+
+            is_rough_stage = op.strategy in (StrategyType.FACE_TOP, StrategyType.WATERLINE_ROUGH)
+            if is_rough_stage and use_split_rough_grid:
+                op_grid, op_target_z = get_rough_env()
+                op_blank = rough_blank
             else:
-                op_stock_in = _resample_grid_bilinear(active_stock, active_grid, op_grid)
-            outer_ring = active_grid.blank_mask & ~active_grid.cut_mask
-            if proj.blank.rim_margin > 1e-5 and float(active_stock[outer_ring].min(initial=0.0)) >= -1e-4:
-                op_stock_in[~op_grid.cut_mask] = 0.0
-        else:
-            op_stock_in = active_stock.copy()
+                op_grid, op_target_z = get_fine_env()
+                op_blank = fine_blank
 
-        aniso_img_grid: Optional[np.ndarray] = None
-        if op.strategy == StrategyType.ANISOTROPIC_ENGRAVE and op.aniso_source == "image":
-            aniso_entry = SESSION.aniso_images.get(f"{req.side}:{op.id}")
-            if aniso_entry is not None:
-                aniso_img_grid = sample_image_relief_transformed(
-                    aniso_entry.decoded_img, op_grid, setup=side_setup
-                )
+            if active_stock is None or active_grid is None:
+                op_stock_in = np.zeros(op_grid.shape, dtype=np.float32)
+            elif active_grid.dx != op_grid.dx or active_stock.shape != op_grid.shape:
+                if active_grid.dx > op_grid.dx + 1e-7:
+                    op_stock_in = _reconstruct_stock_on_grid(
+                        cache_steps=local_steps,
+                        up_to_idx=i,
+                        dst_grid=op_grid,
+                        run_ops=run_ops,
+                        tool_map=tool_map,
+                        is_canonical_fine=(op_grid is ref_grid),
+                    )
+                else:
+                    op_stock_in = _resample_grid_bilinear(active_stock, active_grid, op_grid)
+                outer_ring = active_grid.blank_mask & ~active_grid.cut_mask
+                if proj.blank.rim_margin > 1e-5 and float(active_stock[outer_ring].min(initial=0.0)) >= -1e-4:
+                    op_stock_in[~op_grid.cut_mask] = 0.0
+            else:
+                op_stock_in = active_stock.copy()
 
-        res = plan_operation(
-            op=op,
-            tool=tool,
-            target_z=op_target_z,
-            current_stock_z=op_stock_in,
-            grid=op_grid,
-            blank=op_blank,
-            face_depth=side_setup.face_depth,
-            side_setup=side_setup,
-            later_ops=later_ops_by_idx[i] or None,
-            reachability_cache=reachability_cache,
-            mesh_tris_coin=mesh_tris_coin,
-            norm_relief=cache.fine_norm if op.strategy == StrategyType.ANISOTROPIC_ENGRAVE else None,
-            aniso_image_norm=aniso_img_grid,
-        )
-        active_grid = op_grid
-        active_stock = res.stock_after
+            aniso_img_grid: Optional[np.ndarray] = None
+            if op.strategy == StrategyType.ANISOTROPIC_ENGRAVE and op.aniso_source == "image":
+                aniso_entry = SESSION.aniso_images.get(f"{req.side}:{op.id}")
+                if aniso_entry is not None:
+                    aniso_img_grid = sample_image_relief_transformed(
+                        aniso_entry.decoded_img, op_grid, setup=side_setup
+                    )
 
-        stock_b64, gw, gh = _encode_grid_f32(res.stock_after, src_grid=op_grid, bounds_grid=ref_grid)
-        rest_b64, _, _ = _encode_grid_f32(res.rest_thickness, src_grid=op_grid, bounds_grid=ref_grid)
-        payload = {
-            "op_id": op.id,
-            "stats": dict(res.stats.__dict__),
-            "paths": _pack_moves_for_client(res),
-            "stock_after_b64": stock_b64,
-            "rest_thickness_b64": rest_b64,
-            "grid_width": gw,
-            "grid_height": gh,
-        }
-        cache.steps.append(
-            CachedOpStep(
+            res = plan_operation(
+                op=op,
+                tool=tool,
+                target_z=op_target_z,
+                current_stock_z=op_stock_in,
+                grid=op_grid,
+                blank=op_blank,
+                face_depth=side_setup.face_depth,
+                side_setup=side_setup,
+                later_ops=later_ops_by_idx[i] or None,
+                reachability_cache=reachability_cache,
+                mesh_tris_coin=mesh_tris_coin,
+                norm_relief=cache.fine_norm if op.strategy == StrategyType.ANISOTROPIC_ENGRAVE else None,
+                aniso_image_norm=aniso_img_grid,
+            )
+
+            # Re-check cancellation/superseding AFTER expensive plan_operation completes
+            # so a cancelled/superseded request never appends to shared cache.steps.
+            if not SESSION.is_gen_active(req.side, eff_cancel_event):
+                _commit_if_user_cancelled()
+                yield {
+                    "event": "cancelled",
+                    "side": req.side,
+                    "completed_op_ids": [s.op_id for s in local_steps],
+                }
+                return
+
+            active_grid = op_grid
+            active_stock = res.stock_after
+
+            stock_b64, gw, gh = _encode_grid_f32(res.stock_after, src_grid=op_grid, bounds_grid=ref_grid)
+            rest_b64, _, _ = _encode_grid_f32(res.rest_thickness, src_grid=op_grid, bounds_grid=ref_grid)
+            payload = {
+                "op_id": op.id,
+                "stats": dict(res.stats.__dict__),
+                "paths": _pack_moves_for_client(res),
+                "stock_after_b64": stock_b64,
+                "rest_thickness_b64": rest_b64,
+                "grid_width": gw,
+                "grid_height": gh,
+            }
+            new_step = CachedOpStep(
                 op_id=op.id,
                 step_sig=step_sigs[i],
                 result=res,
@@ -4079,40 +4156,68 @@ def _iter_generate_toolpaths_events(
                 strategy=op.strategy,
                 fine_stock_after=res.stock_after if (op_grid is ref_grid) else None,
             )
-        )
-        SESSION.schedule_path_optimization(req.side, op.id, step_sigs[i], res)
-        computed_op_ids.append(op.id)
+            _upsert_cached_step(local_steps, new_step)
+            with SESSION._lock:
+                if not SESSION.is_gen_active(req.side, eff_cancel_event):
+                    if SESSION.is_gen_owner(req.side, eff_cancel_event):
+                        SESSION.cam_cache[req.side] = cache
+                        cache.steps = list(local_steps[:-1])
+                        SESSION.cached_results[req.side] = [s.result for s in cache.steps]
+                    yield {
+                        "event": "cancelled",
+                        "side": req.side,
+                        "completed_op_ids": [s.op_id for s in local_steps[:-1]],
+                    }
+                    return
+                SESSION.cam_cache[req.side] = cache
+                cache.steps = list(local_steps)
+            SESSION.schedule_path_optimization(req.side, op.id, step_sigs[i], res)
+            computed_op_ids.append(op.id)
+            yield {
+                "event": "op",
+                "index": i,
+                "total_ops": total_ops,
+                "cached": False,
+                "operation": payload,
+            }
+
+        results = [s.result for s in local_steps]
+        with SESSION._lock:
+            if not SESSION.is_gen_active(req.side, eff_cancel_event):
+                _commit_if_user_cancelled()
+                yield {
+                    "event": "cancelled",
+                    "side": req.side,
+                    "completed_op_ids": [s.op_id for s in local_steps],
+                }
+                return
+            SESSION.cam_cache[req.side] = cache
+            cache.steps = list(local_steps)
+            SESSION.cached_results[req.side] = results
+
+        total_time_sec = sum(r.stats.estimated_time_sec for r in results)
+        total_cut_mm = sum(r.stats.cut_distance_mm for r in results)
+
         yield {
-            "event": "op",
-            "index": i,
-            "total_ops": total_ops,
-            "cached": False,
-            "operation": payload,
+            "event": "done",
+            "side": req.side,
+            "total_estimated_time_sec": round(total_time_sec, 1),
+            "total_cut_distance_mm": round(total_cut_mm, 1),
+            "reused_op_ids": reused_op_ids,
+            "computed_op_ids": computed_op_ids,
+            "stale_op_ids": stale_op_ids,
+            "warnings": warnings,
         }
-
-    results = [s.result for s in cache.steps]
-    with SESSION._lock:
-        SESSION.cached_results[req.side] = results
-
-    total_time_sec = sum(r.stats.estimated_time_sec for r in results)
-    total_cut_mm = sum(r.stats.cut_distance_mm for r in results)
-
-    yield {
-        "event": "done",
-        "side": req.side,
-        "total_estimated_time_sec": round(total_time_sec, 1),
-        "total_cut_distance_mm": round(total_cut_mm, 1),
-        "reused_op_ids": reused_op_ids,
-        "computed_op_ids": computed_op_ids,
-        "stale_op_ids": stale_op_ids,
-        "warnings": warnings,
-    }
+    finally:
+        if owned_cancel_event is not None:
+            SESSION.clear_gen_cancel_event(req.side, owned_cancel_event)
 
 
 @app.post("/api/generate-toolpaths")
 def generate_toolpaths(req: GenerateToolpathsRequest) -> Dict:
     init_evt: Optional[Dict] = None
     done_evt: Optional[Dict] = None
+    cancelled_evt: Optional[Dict] = None
     client_ops: List[Dict] = []
     for evt in _iter_generate_toolpaths_events(req):
         kind = evt.get("event")
@@ -4122,7 +4227,13 @@ def generate_toolpaths(req: GenerateToolpathsRequest) -> Dict:
             client_ops.append(evt["operation"])
         elif kind == "done":
             done_evt = evt
-    assert init_evt is not None and done_evt is not None
+        elif kind == "cancelled":
+            cancelled_evt = evt
+    if cancelled_evt is not None or init_evt is None or done_evt is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Toolpath generation was cancelled or superseded by a newer request.",
+        )
     return {
         "side": init_evt["side"],
         "grid_width": init_evt["grid_width"],
@@ -4496,11 +4607,14 @@ def _iter_import_nc_events(
     prior_ops: List[OperationParams] = info["prior_ops"]
     cached_prior_len: int = info["cached_prior_len"]
 
-    cache = SESSION.cam_cache.get(side)
-    if cache is None or cache.env_sig != env_sig:
-        cache = SideCamCache(env_sig=env_sig)
-        SESSION.cam_cache[side] = cache
-        cached_prior_len = 0
+    with SESSION._lock:
+        cache = SESSION.cam_cache.get(side)
+        if cache is None or cache.env_sig != env_sig:
+            cache = SideCamCache(env_sig=env_sig)
+            if SESSION.is_gen_active(side, cancel_event):
+                SESSION.cam_cache[side] = cache
+            cached_prior_len = 0
+        existing_steps = list(cache.steps)
 
     if cache.fine_grid is None:
         cache.fine_grid = create_coin_grid(proj.blank)
@@ -4557,10 +4671,10 @@ def _iter_import_nc_events(
         reused_prior_steps: List[CachedOpStep] = []
         generate_prior_indices: List[int] = []
     elif prior_mode == "generate_missing":
-        reused_prior_steps = list(cache.steps[:cached_prior_len])
+        reused_prior_steps = list(existing_steps[:cached_prior_len])
         generate_prior_indices = list(range(cached_prior_len, len(prior_ops)))
     else:  # "reuse_or_raw"
-        reused_prior_steps = list(cache.steps[:cached_prior_len])
+        reused_prior_steps = list(existing_steps[:cached_prior_len])
         generate_prior_indices = []
 
     for i, step in enumerate(reused_prior_steps):
@@ -4579,10 +4693,20 @@ def _iter_import_nc_events(
     covered_ids = set(reused_op_ids) | set(generated_prior_ids_planned) | imported_ids_set
     stale_op_ids = [o.id for o in enabled_ops if o.id not in covered_ids]
 
-    cache.steps = list(reused_prior_steps)
+    local_steps: List[CachedOpStep] = list(reused_prior_steps)
+    with SESSION._lock:
+        if not SESSION.is_gen_active(side, cancel_event):
+            yield {
+                "event": "cancelled",
+                "side": side,
+                "completed_op_ids": [s.op_id for s in local_steps],
+            }
+            return
+        SESSION.cam_cache[side] = cache
+        cache.steps = list(local_steps)
     SESSION.cancel_path_opt(
         side,
-        keep_keys={(side, s.op_id, s.step_sig) for s in cache.steps},
+        keep_keys={(side, s.op_id, s.step_sig) for s in local_steps},
     )
     total_ops = len(reused_prior_steps) + len(generate_prior_indices) + len(matched_entries)
 
@@ -4625,12 +4749,19 @@ def _iter_import_nc_events(
             "operation": step.client_payload,
         }
 
+    def _commit_import_if_user_cancelled() -> None:
+        with SESSION._lock:
+            if SESSION.is_gen_owner(side, cancel_event):
+                SESSION.cam_cache[side] = cache
+                cache.steps = list(local_steps)
+                SESSION.cached_results[side] = [s.result for s in local_steps]
+
     # 2) Generate any missing prior enabled ops when prior_mode == "generate_missing"
     generated_prior_op_ids: List[str] = []
     if generate_prior_indices:
-        if cache.steps:
-            active_grid: Optional[CoinGrid] = cache.steps[-1].op_grid
-            active_stock: Optional[np.ndarray] = cache.steps[-1].stock_after
+        if local_steps:
+            active_grid: Optional[CoinGrid] = local_steps[-1].op_grid
+            active_stock: Optional[np.ndarray] = local_steps[-1].stock_after
         else:
             active_grid = None
             active_stock = None
@@ -4638,13 +4769,12 @@ def _iter_import_nc_events(
         mesh_tris_coin = _build_coin_space_mesh_tris(side, proj, side_setup, ref_grid)
 
         for k in generate_prior_indices:
-            if cancel_event is not None and cancel_event.is_set():
-                with SESSION._lock:
-                    SESSION.cached_results[side] = [s.result for s in cache.steps]
+            if not SESSION.is_gen_active(side, cancel_event):
+                _commit_import_if_user_cancelled()
                 yield {
                     "event": "cancelled",
                     "side": side,
-                    "completed_op_ids": [s.op_id for s in cache.steps],
+                    "completed_op_ids": [s.op_id for s in local_steps],
                 }
                 return
 
@@ -4663,8 +4793,8 @@ def _iter_import_nc_events(
             elif active_grid.dx != op_grid.dx or active_stock.shape != op_grid.shape:
                 if active_grid.dx > op_grid.dx + 1e-7:
                     op_stock_in = _reconstruct_stock_on_grid(
-                        cache_steps=cache.steps,
-                        up_to_idx=len(cache.steps),
+                        cache_steps=local_steps,
+                        up_to_idx=len(local_steps),
                         dst_grid=op_grid,
                         run_ops=valid_enabled,
                         tool_map=tool_map,
@@ -4701,6 +4831,15 @@ def _iter_import_nc_events(
                 norm_relief=cache.fine_norm if op.strategy == StrategyType.ANISOTROPIC_ENGRAVE else None,
                 aniso_image_norm=aniso_img_grid,
             )
+            if not SESSION.is_gen_active(side, cancel_event):
+                _commit_import_if_user_cancelled()
+                yield {
+                    "event": "cancelled",
+                    "side": side,
+                    "completed_op_ids": [s.op_id for s in local_steps],
+                }
+                return
+
             active_grid = op_grid
             active_stock = res.stock_after
 
@@ -4715,19 +4854,32 @@ def _iter_import_nc_events(
                 "grid_width": gw,
                 "grid_height": gh,
             }
-            cache.steps.append(
-                CachedOpStep(
-                    op_id=op.id,
-                    step_sig=enabled_step_sigs[k],
-                    result=res,
-                    op_grid=op_grid,
-                    stock_after=res.stock_after,
-                    client_payload=payload,
-                    tool=tool,
-                    strategy=op.strategy,
-                    fine_stock_after=res.stock_after if (op_grid is ref_grid) else None,
-                )
+            new_prior_step = CachedOpStep(
+                op_id=op.id,
+                step_sig=enabled_step_sigs[k],
+                result=res,
+                op_grid=op_grid,
+                stock_after=res.stock_after,
+                client_payload=payload,
+                tool=tool,
+                strategy=op.strategy,
+                fine_stock_after=res.stock_after if (op_grid is ref_grid) else None,
             )
+            _upsert_cached_step(local_steps, new_prior_step)
+            with SESSION._lock:
+                if not SESSION.is_gen_active(side, cancel_event):
+                    if SESSION.is_gen_owner(side, cancel_event):
+                        SESSION.cam_cache[side] = cache
+                        cache.steps = list(local_steps[:-1])
+                        SESSION.cached_results[side] = [s.result for s in cache.steps]
+                    yield {
+                        "event": "cancelled",
+                        "side": side,
+                        "completed_op_ids": [s.op_id for s in local_steps[:-1]],
+                    }
+                    return
+                SESSION.cam_cache[side] = cache
+                cache.steps = list(local_steps)
             SESSION.schedule_path_optimization(side, op.id, enabled_step_sigs[k], res)
             generated_prior_op_ids.append(op.id)
             yield {
@@ -4740,16 +4892,16 @@ def _iter_import_nc_events(
             }
 
     # 3) Prepare fine-grid starting stock for imported .nc ops
-    if cache.steps:
-        last_step = cache.steps[-1]
+    if local_steps:
+        last_step = local_steps[-1]
         if last_step.fine_stock_after is not None and last_step.fine_stock_after.shape == ref_grid.shape:
             stock_work = last_step.fine_stock_after.copy()
         elif last_step.op_grid.shape == ref_grid.shape and abs(last_step.op_grid.dx - ref_grid.dx) <= 1e-7:
             stock_work = last_step.stock_after.copy()
         else:
             stock_work = _reconstruct_stock_on_grid(
-                cache_steps=cache.steps,
-                up_to_idx=len(cache.steps),
+                cache_steps=local_steps,
+                up_to_idx=len(local_steps),
                 dst_grid=ref_grid,
                 run_ops=valid_enabled,
                 tool_map=tool_map,
@@ -4758,19 +4910,18 @@ def _iter_import_nc_events(
     else:
         stock_work = np.zeros(ref_grid.shape, dtype=np.float32)
 
-    prior_count = len(cache.steps)
+    prior_count = len(local_steps)
     ordered_prefix_ok = prior_count == len(prior_ops)
     cut_cells = max(1, int(ref_grid.cut_mask.sum()))
     imported_op_ids: List[str] = []
 
     for i, (p_op, matched_op, matched_tool) in enumerate(matched_entries):
-        if cancel_event is not None and cancel_event.is_set():
-            with SESSION._lock:
-                SESSION.cached_results[side] = [s.result for s in cache.steps]
+        if not SESSION.is_gen_active(side, cancel_event):
+            _commit_import_if_user_cancelled()
             yield {
                 "event": "cancelled",
                 "side": side,
-                "completed_op_ids": [s.op_id for s in cache.steps],
+                "completed_op_ids": [s.op_id for s in local_steps],
             }
             return
 
@@ -4807,6 +4958,15 @@ def _iter_import_nc_events(
             stamp_toolpath_into_stock(stock_work, seg_arr, ref_grid, tool=matched_tool)
             if prev_blank_out is not None:
                 stock_work[~ref_grid.blank_mask] = prev_blank_out
+
+        if not SESSION.is_gen_active(side, cancel_event):
+            _commit_import_if_user_cancelled()
+            yield {
+                "event": "cancelled",
+                "side": side,
+                "completed_op_ids": [s.op_id for s in local_steps],
+            }
+            return
 
         stock_after_copy = stock_work.copy()
         vol_removed = float(np.maximum(0.0, prev_stock - stock_after_copy)[ref_grid.blank_mask].sum()) * (
@@ -4856,19 +5016,32 @@ def _iter_import_nc_events(
             "grid_width": gw,
             "grid_height": gh,
         }
-        cache.steps.append(
-            CachedOpStep(
-                op_id=eff_op_id,
-                step_sig=step_sig,
-                result=res,
-                op_grid=ref_grid,
-                stock_after=stock_after_copy,
-                client_payload=payload,
-                tool=matched_tool,
-                strategy=eff_strategy,
-                fine_stock_after=stock_after_copy,
-            )
+        new_imp_step = CachedOpStep(
+            op_id=eff_op_id,
+            step_sig=step_sig,
+            result=res,
+            op_grid=ref_grid,
+            stock_after=stock_after_copy,
+            client_payload=payload,
+            tool=matched_tool,
+            strategy=eff_strategy,
+            fine_stock_after=stock_after_copy,
         )
+        _upsert_cached_step(local_steps, new_imp_step)
+        with SESSION._lock:
+            if not SESSION.is_gen_active(side, cancel_event):
+                if SESSION.is_gen_owner(side, cancel_event):
+                    SESSION.cam_cache[side] = cache
+                    cache.steps = list(local_steps[:-1])
+                    SESSION.cached_results[side] = [s.result for s in cache.steps]
+                yield {
+                    "event": "cancelled",
+                    "side": side,
+                    "completed_op_ids": [s.op_id for s in local_steps[:-1]],
+                }
+                return
+            SESSION.cam_cache[side] = cache
+            cache.steps = list(local_steps)
         imported_op_ids.append(eff_op_id)
         yield {
             "event": "op",
@@ -4879,8 +5052,18 @@ def _iter_import_nc_events(
             "operation": payload,
         }
 
-    results = [s.result for s in cache.steps]
+    results = [s.result for s in local_steps]
     with SESSION._lock:
+        if not SESSION.is_gen_active(side, cancel_event):
+            _commit_import_if_user_cancelled()
+            yield {
+                "event": "cancelled",
+                "side": side,
+                "completed_op_ids": [s.op_id for s in local_steps],
+            }
+            return
+        SESSION.cam_cache[side] = cache
+        cache.steps = list(local_steps)
         SESSION.cached_results[side] = results
 
     total_time_sec = sum(r.stats.estimated_time_sec for r in results)
