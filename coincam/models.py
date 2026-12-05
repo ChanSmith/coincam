@@ -393,7 +393,7 @@ class SideReliefSetup(BaseModel):
     aniso_relight_shininess: float = Field(default=24.0, ge=1.0, le=128.0)
     aniso_relight_contrast: float = Field(default=1.0, ge=0.2, le=3.0)
     # Two-Image Directional ("Flip") Anisotropic fields
-    aniso_flip_mode: Literal["adaptive_interleaved", "smooth_blend"] = "adaptive_interleaved"
+    aniso_flip_mode: Literal["adaptive_interleaved", "smooth_blend"] = "smooth_blend"
     aniso_flip_cell_mm: float = Field(default=0.50, ge=0.05, le=10.0)
     aniso_flip_angle_a_deg: float = Field(default=0.0, ge=0.0, le=360.0)
     aniso_flip_angle_b_deg: float = Field(default=90.0, ge=0.0, le=360.0)
@@ -771,7 +771,15 @@ class PostProcessorConfig(BaseModel):
 class CoinProject(BaseModel):
     name: str = "Liberty Medallion 40mm"
     project_id: Optional[str] = None
+    folder: str = Field(
+        default="",
+        description="Optional slash-separated subfolder path, e.g. 'Examples/Anisotropic' or 'Holiday/2026'",
+    )
     is_template: bool = False
+    is_example: bool = Field(
+        default=False,
+        description="True for built-in read-only showcase examples shipped in static/examples/",
+    )
     template_description: str = ""
     sync_common_relief: bool = Field(
         default=True,

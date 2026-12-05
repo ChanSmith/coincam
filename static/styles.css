@@ -3391,6 +3391,12 @@ input[type="range"] {
   color: #e9d5ff;
 }
 
+.proj-status-pill.is-example {
+  background: rgba(14, 165, 233, 0.2);
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  color: #bae6fd;
+}
+
 .proj-status-pill.is-unsaved {
   background: rgba(245, 158, 11, 0.22);
   border: 1px solid rgba(251, 191, 36, 0.55);
@@ -3534,6 +3540,93 @@ input[type="range"] {
   background: var(--bg-input, #0f1623);
   color: var(--text);
   font-size: 12px;
+}
+
+.proj-folder-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.proj-folder-chips {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.proj-folder-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+.proj-folder-chip:hover {
+  color: var(--text);
+  border-color: rgba(148, 163, 184, 0.5);
+  background: rgba(255, 255, 255, 0.07);
+}
+
+.proj-folder-chip.is-example-folder {
+  border-color: rgba(56, 189, 248, 0.3);
+  color: #93c5fd;
+}
+
+.proj-folder-chip.active {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: var(--accent);
+  color: #fde68a;
+}
+
+.proj-folder-chip.is-example-folder.active {
+  background: rgba(14, 165, 233, 0.22);
+  border-color: rgba(56, 189, 248, 0.75);
+  color: #e0f2fe;
+}
+
+.proj-new-folder-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.proj-folder-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: rgba(148, 163, 184, 0.12);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  color: var(--text-muted);
+}
+
+.proj-card.is-example {
+  border-color: rgba(56, 189, 248, 0.26);
+  background: rgba(14, 165, 233, 0.04);
+}
+
+.proj-card.is-example:hover {
+  border-color: rgba(56, 189, 248, 0.5);
+  background: rgba(14, 165, 233, 0.08);
 }
 
 .proj-list {

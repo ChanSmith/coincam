@@ -37,9 +37,10 @@
       <input type="file" id="projectFileInput" accept=".json,.zip" hidden />
       <input type="file" id="libraryBackupInput" accept=".zip" hidden />
       <button class="btn btn-secondary btn-sm" id="btnNewProject" title="Create a new project from blank or a saved template">✨ New</button>
-      <button class="btn btn-secondary btn-sm" id="btnOpenProjects" title="Browse saved projects and templates">
+      <button class="btn btn-secondary btn-sm" id="btnOpenProjects" title="Browse saved projects, templates, and built-in examples">
         <span>📂 Projects</span>
         <span class="proj-status-pill is-template" id="activeTemplateBadge" style="display:none;" title="Currently editing a saved Template (auto-save paused to protect template)">TEMPLATE</span>
+        <span class="proj-status-pill is-example" id="activeExampleBadge" style="display:none;" title="Viewing a built-in Showcase Example (read-only; use Save As to save an editable copy)">EXAMPLE</span>
       </button>
       <div class="dropdown-wrap" id="saveProjectMenuWrap">
         <button class="btn btn-secondary btn-sm" id="btnSaveProjectMenu" title="Save project, manage templates, or export/import files">
@@ -327,8 +328,8 @@
                 <label class="field" style="margin-bottom:4px;">
                   <span>Flip Mode <span class="help-tip" data-tip="Adaptive Interleaved alternates micro-cells where A and B overlap for crisp separation; Smooth Orthogonal Blend smoothly interpolates groove angles between A and B.">?</span></span>
                   <select id="anisoFlipMode">
-                    <option value="adaptive_interleaved">Adaptive Interleaved</option>
                     <option value="smooth_blend">Smooth Orthogonal Blend</option>
+                    <option value="adaptive_interleaved">Adaptive Interleaved</option>
                   </select>
                 </label>
                 <label class="field" style="margin-bottom:4px;" id="anisoFlipCellWrap">
@@ -1669,11 +1670,17 @@
             <button type="button" class="proj-tab-btn active" data-proj-tab="all">All</button>
             <button type="button" class="proj-tab-btn" data-proj-tab="projects">Projects</button>
             <button type="button" class="proj-tab-btn" data-proj-tab="templates">Templates</button>
+            <button type="button" class="proj-tab-btn" data-proj-tab="examples">Examples</button>
           </div>
-          <input type="search" class="proj-search-input" id="projBrowserSearch" placeholder="Search projects &amp; templates…" autocomplete="off" />
+          <input type="search" class="proj-search-input" id="projBrowserSearch" placeholder="Search projects, templates &amp; examples…" autocomplete="off" />
+        </div>
+        <div class="proj-folder-bar" id="projFolderBar">
+          <div class="proj-folder-chips" id="projFolderChips" role="navigation" aria-label="Project folders"></div>
+          <button type="button" class="btn btn-ghost btn-xs proj-new-folder-btn" id="btnBrowserNewFolder" title="Create or open a subfolder (e.g. Holiday/Brass)">+ New Folder</button>
         </div>
         <div class="proj-list" id="projBrowserList"></div>
       </div>
+      <datalist id="projectFoldersDatalist"></datalist>
       <div class="modal-footer proj-browser-footer">
         <div class="row-gap" style="flex-wrap:wrap;">
           <button type="button" class="btn btn-primary btn-sm" id="btnBrowserNewProject">+ New Project</button>
@@ -1698,10 +1705,16 @@
         <button type="button" class="btn btn-ghost btn-sm" id="btnCloseNewProject" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
-        <label class="field" style="margin-bottom:12px;">
-          <span>Project Name</span>
-          <input type="text" id="newProjNameInput" value="Untitled Coin" placeholder="Untitled Coin" />
-        </label>
+        <div class="grid-2" style="margin-bottom:12px;">
+          <label class="field" style="margin-bottom:0;">
+            <span>Project Name</span>
+            <input type="text" id="newProjNameInput" value="Untitled Coin" placeholder="Untitled Coin" />
+          </label>
+          <label class="field" style="margin-bottom:0;">
+            <span>Folder (optional)</span>
+            <input type="text" id="newProjFolderInput" list="projectFoldersDatalist" placeholder="Root (e.g. Holiday/2026)" autocomplete="off" />
+          </label>
+        </div>
         <div class="sub-heading" style="margin-bottom:6px;">Start From</div>
         <div class="template-picker-grid" id="newProjTemplateList"></div>
         <label class="check-row" id="newProjIncludeAssetsWrap" style="margin-top:12px; display:none;">
@@ -1727,6 +1740,10 @@
         <label class="field">
           <span id="saveAsNameLabel">Project Name</span>
           <input type="text" id="saveAsNameInput" placeholder="My Coin Project" />
+        </label>
+        <label class="field" style="margin-top:8px;">
+          <span>Folder (optional)</span>
+          <input type="text" id="saveAsFolderInput" list="projectFoldersDatalist" placeholder="Root (e.g. Holiday/2026)" autocomplete="off" />
         </label>
         <label class="field" id="saveAsDescWrap" style="display:none; margin-top:8px;">
           <span>Template Description (optional)</span>

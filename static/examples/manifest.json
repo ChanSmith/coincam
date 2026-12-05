@@ -1,0 +1,131 @@
+{
+  "version": 1,
+  "examples": [
+    {
+      "id": "example_snowflake_aniso",
+      "name": "Snowflake Anisotropic Shimmer",
+      "folder": "Examples/Anisotropic",
+      "is_template": true,
+      "is_example": true,
+      "template_description": "Tiled snowflake heightmap engraved as directional anisotropic micro-grooves with a shimmering sinusoidal wave on the proud rim.",
+      "blank_diameter_mm": 40.0,
+      "source_types": {
+        "obverse": "heightmap",
+        "reverse": "procedural"
+      },
+      "project_path": "example_snowflake_aniso/project.json",
+      "assets": {
+        "relief": {
+          "obverse": "assets/snowflake_tile.png"
+        },
+        "overlay_images": {},
+        "aniso_images": {}
+      }
+    },
+    {
+      "id": "example_two_image_flip",
+      "name": "Two-Image Flip (Snowflake ↔ Compass)",
+      "folder": "Examples/Anisotropic",
+      "is_template": true,
+      "is_example": true,
+      "template_description": "Dual-image directional anisotropic hologram on a flush blank: reveals a snowflake crystal at 0° light azimuth and an 8-point compass star at 90°.",
+      "blank_diameter_mm": 40.0,
+      "source_types": {
+        "obverse": "heightmap",
+        "reverse": "procedural"
+      },
+      "project_path": "example_two_image_flip/project.json",
+      "assets": {
+        "relief": {
+          "obverse": "assets/snowflake_single.png"
+        },
+        "overlay_images": {},
+        "aniso_images": {
+          "obverse:image_b": "assets/compass_star.png"
+        }
+      }
+    },
+    {
+      "id": "example_hybrid_snowflake_sunburst",
+      "name": "3D Snowflake Relief + Sunburst Field",
+      "folder": "Examples/Relief & Shaders",
+      "is_template": true,
+      "is_example": true,
+      "template_description": "Hybrid 3D sculpted snowflake heightmap relief surrounded by a diamond-dragged anisotropic sunburst field inside a proud brass rim.",
+      "blank_diameter_mm": 40.0,
+      "source_types": {
+        "obverse": "heightmap",
+        "reverse": "procedural"
+      },
+      "project_path": "example_hybrid_snowflake_sunburst/project.json",
+      "assets": {
+        "relief": {
+          "obverse": "assets/snowflake_single.png"
+        },
+        "overlay_images": {},
+        "aniso_images": {}
+      }
+    },
+    {
+      "id": "example_shader_guilloche",
+      "name": "WGSL Guilloché & Spiral Shader Relief",
+      "folder": "Examples/Relief & Shaders",
+      "is_template": true,
+      "is_example": true,
+      "template_description": "Parametric WGSL rose-engine guilloché and radial lotus dome relief with tunable petals, rings, twist, dome height, and a fine rippled field overlay.",
+      "blank_diameter_mm": 40.0,
+      "source_types": {
+        "obverse": "function",
+        "reverse": "procedural"
+      },
+      "project_path": "example_shader_guilloche/project.json",
+      "assets": {
+        "relief": {},
+        "overlay_images": {},
+        "aniso_images": {}
+      }
+    },
+    {
+      "id": "example_rim_field_text",
+      "name": "Rim Legend & Field Arc Text Coin",
+      "folder": "Examples/Rim & Text",
+      "is_template": true,
+      "is_example": true,
+      "template_description": "Wide-rim classic mint coin with a domed radial sunburst shader, debossed rim legends, embossed field arc text, and a dedicated Rim Engrave pass.",
+      "blank_diameter_mm": 40.0,
+      "source_types": {
+        "obverse": "function",
+        "reverse": "procedural"
+      },
+      "project_path": "example_rim_field_text/project.json",
+      "assets": {
+        "relief": {},
+        "overlay_images": {
+          "obverse:ov_rim_top": "assets/rim_text_top.png",
+          "obverse:ov_rim_bot": "assets/rim_text_bottom.png",
+          "obverse:ov_field_arc": "assets/field_arc_text.png"
+        },
+        "aniso_images": {}
+      }
+    },
+    {
+      "id": "example_shader_aniso_rim",
+      "name": "Voronoi/Interference Shader + Anisotropic Rim",
+      "folder": "Examples/Rim & Text",
+      "is_template": true,
+      "is_example": true,
+      "template_description": "Hypnotic WGSL Fibonacci rosette and Voronoi interference relief paired with a mirror-flat anisotropic shimmering rim.",
+      "blank_diameter_mm": 40.0,
+      "source_types": {
+        "obverse": "function",
+        "reverse": "procedural"
+      },
+      "project_path": "example_shader_aniso_rim/project.json",
+      "assets": {
+        "relief": {},
+        "overlay_images": {},
+        "aniso_images": {}
+      }
+    }
+  ]
+}

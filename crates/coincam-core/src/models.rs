@@ -454,8 +454,8 @@ fn default_2_0_f64() -> f64 {
 fn default_18_0_f64() -> f64 {
     18.0
 }
-fn default_adaptive_interleaved() -> String {
-    "adaptive_interleaved".to_string()
+fn default_aniso_flip_mode() -> String {
+    "smooth_blend".to_string()
 }
 fn default_0_50_f64() -> f64 {
     0.50
@@ -775,7 +775,7 @@ pub struct SideReliefSetup {
     #[serde(default = "default_1_f64")]
     pub aniso_relight_contrast: f64,
     // Two-Image Directional ("Flip") Anisotropic fields
-    #[serde(default = "default_adaptive_interleaved")]
+    #[serde(default = "default_aniso_flip_mode")]
     pub aniso_flip_mode: String,
     #[serde(default = "default_0_50_f64")]
     pub aniso_flip_cell_mm: f64,
@@ -954,7 +954,7 @@ impl Default for SideReliefSetup {
             aniso_relight_specular: 0.35,
             aniso_relight_shininess: 24.0,
             aniso_relight_contrast: 1.0,
-            aniso_flip_mode: default_adaptive_interleaved(),
+            aniso_flip_mode: default_aniso_flip_mode(),
             aniso_flip_cell_mm: 0.50,
             aniso_flip_angle_a_deg: 0.0,
             aniso_flip_angle_b_deg: 90.0,

@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
-import { createCamBackend } from "./backend.js";
+import { createCamBackend, normalizeFolderPath } from "./backend.js";
 import {
   initFunctionUI,
   syncFunctionUIFromProject,
@@ -116,7 +116,10 @@ const state = {
   autoSaveEnabled: loadAutoSaveEnabled(),
   hasUnsavedChanges: false,
   projectLibrary: [],
+  projectFolders: [],
+  customProjectFolders: new Set(),
   projectBrowserTab: "all",
+  projectBrowserFolder: "__ALL__",
   projectBrowserSearch: "",
   selectedNewTemplateId: null,
   activeSide: "obverse",
@@ -242,7 +245,7 @@ function normalizeSideAnisoFields(s) {
   s.aniso_relight_shininess = parseNum(s.aniso_relight_shininess, 24.0);
   s.aniso_relight_contrast = parseNum(s.aniso_relight_contrast, 1.0);
   if (!["adaptive_interleaved", "smooth_blend"].includes(s.aniso_flip_mode)) {
-    s.aniso_flip_mode = "adaptive_interleaved";
+    s.aniso_flip_mode = "smooth_blend";
   }
   s.aniso_flip_cell_mm = parseNum(s.aniso_flip_cell_mm, 0.50);
   s.aniso_flip_angle_a_deg = parseNum(s.aniso_flip_angle_a_deg, 0.0);
@@ -4777,7 +4780,7 @@ function syncAnisoSidePanelFromSetup(s, { force = false } = {}) {
   setInputValueUnlessFocused("anisoImageBOffsetX", s.aniso_image_b_offset_x ?? 0.0, { force });
   setInputValueUnlessFocused("anisoImageBOffsetY", s.aniso_image_b_offset_y ?? 0.0, { force });
   setInputValueUnlessFocused("anisoImageBRotateDeg", s.aniso_image_b_rotate_deg ?? 0.0, { force });
-  const flipMode = s.aniso_flip_mode === "smooth_blend" ? "smooth_blend" : "adaptive_interleaved";
+  const flipMode = s.aniso_flip_mode === "adaptive_interleaved" ? "adaptive_interleaved" : "smooth_blend";
   setInputValueUnlessFocused("anisoFlipMode", flipMode, { force });
   setInputValueUnlessFocused("anisoFlipCellMm", s.aniso_flip_cell_mm ?? 0.50, { force });
   setInputValueUnlessFocused("anisoFlipAngleA", s.aniso_flip_angle_a_deg ?? 0.0, { force });
@@ -5257,15 +5260,21 @@ async function flushPendingAutoSaveBeforeSwitch() {
 
 function shouldAutoSaveProject() {
   if (!state.project) return false;
-  if (state.project.is_template) return false;
+  if (state.project.is_template || state.project.is_example) return false;
   return Boolean(state.autoSaveEnabled);
 }
 
 function updateProjectStatusBadges() {
   if (typeof document === "undefined") return;
+  const isExample = Boolean(state.project?.is_example);
+  const isTemplate = Boolean(state.project?.is_template && !isExample);
   const tplBadge = document.getElementById("activeTemplateBadge");
   if (tplBadge) {
-    tplBadge.style.display = state.project?.is_template ? "inline-flex" : "none";
+    tplBadge.style.display = isTemplate ? "inline-flex" : "none";
+  }
+  const exBadge = document.getElementById("activeExampleBadge");
+  if (exBadge) {
+    exBadge.style.display = isExample ? "inline-flex" : "none";
   }
   const unsavedBadge = document.getElementById("unsavedBadge");
   if (unsavedBadge) {
@@ -8716,6 +8725,16 @@ async function applyLoadedProjectData(data) {
   if (data.meta && data.meta.is_template !== undefined) {
     state.project.is_template = Boolean(data.meta.is_template);
   }
+  if (data.meta && data.meta.is_example !== undefined) {
+    state.project.is_example = Boolean(data.meta.is_example);
+  } else {
+    state.project.is_example = Boolean(state.project.is_example);
+  }
+  if (data.meta && data.meta.folder !== undefined) {
+    state.project.folder = normalizeFolderPath(data.meta.folder);
+  } else {
+    state.project.folder = normalizeFolderPath(state.project.folder || "");
+  }
   if (data.meta && data.meta.template_description !== undefined) {
     state.project.template_description = String(data.meta.template_description || "");
   }
@@ -8808,6 +8827,13 @@ async function importProjectAction(file, { toLibrary = true } = {}) {
 
 async function saveCurrentProjectNow({ silent = false } = {}) {
   if (!state.project) return false;
+  if (state.project.is_example) {
+    if (!silent) {
+      toast("Built-in showcase examples are read-only — save an editable copy.", "info");
+      openSaveAsModal({ asTemplate: false });
+    }
+    return false;
+  }
   readFormIntoProject({ commitFocused: true });
   cancelPendingProjectSync();
   try {
@@ -8819,11 +8845,14 @@ async function saveCurrentProjectNow({ silent = false } = {}) {
         name: state.project.name || "Untitled Coin",
         isTemplate: Boolean(state.project.is_template),
         templateDescription: state.project.template_description || "",
+        folder: normalizeFolderPath(state.project.folder || ""),
         setActive: true,
       });
       if (res?.project) {
         state.project.project_id = res.project.project_id || res.meta?.id || state.project.project_id;
         state.project.is_template = Boolean(res.project.is_template);
+        state.project.is_example = false;
+        state.project.folder = normalizeFolderPath(res.project.folder ?? res.meta?.folder ?? state.project.folder ?? "");
         state.project.template_description = String(res.project.template_description || "");
       }
       state.activeProjectId = res?.active_project_id || res?.meta?.id || state.project.project_id || null;
@@ -8862,8 +8891,12 @@ async function confirmUnsavedChangesBefore(actionLabel = "continue") {
   const msgEl = document.getElementById("unsavedChangesMessage");
   if (msgEl) {
     const name = state.project?.name || "current project";
-    const kind = state.project?.is_template ? "template" : "project";
-    msgEl.textContent = `You have unsaved changes to ${kind} "${name}". Save before you ${actionLabel}?`;
+    if (state.project?.is_example) {
+      msgEl.textContent = `You have unsaved edits to built-in example "${name}". Save a copy to your library before you ${actionLabel}?`;
+    } else {
+      const kind = state.project?.is_template ? "template" : "project";
+      msgEl.textContent = `You have unsaved changes to ${kind} "${name}". Save before you ${actionLabel}?`;
+    }
   }
   modal.style.display = "flex";
   const choice = await new Promise((resolve) => {
@@ -8880,6 +8913,24 @@ async function confirmUnsavedChangesBefore(actionLabel = "continue") {
   return false;
 }
 
+function addFolderAndPrefixes(targetSet, folder) {
+  const norm = normalizeFolderPath(folder);
+  if (!norm) return;
+  const parts = norm.split("/");
+  for (let i = 1; i <= parts.length; i++) {
+    targetSet.add(parts.slice(0, i).join("/"));
+  }
+}
+
+function syncProjectFoldersDatalist() {
+  const dl = document.getElementById("projectFoldersDatalist");
+  if (!dl) return;
+  const folders = Array.isArray(state.projectFolders) ? state.projectFolders : [];
+  dl.innerHTML = folders
+    .map((f) => `<option value="${escapeHtmlSafe(f)}"></option>`)
+    .join("");
+}
+
 let _saveAsModeTemplate = false;
 function openSaveAsModal({ asTemplate = false } = {}) {
   if (!state.project) return;
@@ -8889,6 +8940,7 @@ function openSaveAsModal({ asTemplate = false } = {}) {
   const titleEl = document.getElementById("saveAsModalTitle");
   const labelEl = document.getElementById("saveAsNameLabel");
   const nameInput = document.getElementById("saveAsNameInput");
+  const folderInput = document.getElementById("saveAsFolderInput");
   const descWrap = document.getElementById("saveAsDescWrap");
   const descInput = document.getElementById("saveAsDescInput");
   if (!modal || !nameInput) return;
@@ -8898,8 +8950,19 @@ function openSaveAsModal({ asTemplate = false } = {}) {
   nameInput.value = asTemplate
     ? `${state.project.name || "Coin"} Template`
     : `${state.project.name || "Coin"} Copy`;
+  if (folderInput) {
+    const defaultFolder = state.project.is_example
+      ? ""
+      : normalizeFolderPath(state.project.folder || "");
+    folderInput.value = defaultFolder;
+  }
   if (descWrap) descWrap.style.display = asTemplate ? "block" : "none";
   if (descInput) descInput.value = asTemplate ? String(state.project.template_description || "") : "";
+
+  syncProjectFoldersDatalist();
+  if (!state.projectFolders || state.projectFolders.length === 0) {
+    refreshProjectLibraryList().catch(() => {});
+  }
 
   modal.style.display = "flex";
   setTimeout(() => {
@@ -8911,12 +8974,14 @@ function openSaveAsModal({ asTemplate = false } = {}) {
 async function confirmSaveAsModal() {
   const modal = document.getElementById("saveAsModal");
   const nameInput = document.getElementById("saveAsNameInput");
+  const folderInput = document.getElementById("saveAsFolderInput");
   const descInput = document.getElementById("saveAsDescInput");
   const name = String(nameInput?.value || "").trim();
   if (!name) {
     toast("Please enter a name.", "error");
     return;
   }
+  const folder = normalizeFolderPath(folderInput?.value || "");
   const desc = _saveAsModeTemplate ? String(descInput?.value || "").trim() : "";
   if (modal) modal.style.display = "none";
   cancelPendingProjectSync();
@@ -8933,13 +8998,19 @@ async function confirmSaveAsModal() {
       name,
       isTemplate: _saveAsModeTemplate,
       templateDescription: desc,
+      folder,
       setActive: true,
     });
     if (res?.project) {
       state.project.project_id = res.project.project_id || res.meta?.id;
       state.project.name = res.project.name || name;
+      state.project.folder = normalizeFolderPath(res.project.folder ?? res.meta?.folder ?? folder);
+      state.project.is_example = false;
       state.project.is_template = Boolean(res.project.is_template);
       state.project.template_description = String(res.project.template_description || "");
+    }
+    if (folder) {
+      addFolderAndPrefixes(state.customProjectFolders, folder);
     }
     state.activeProjectId = res?.active_project_id || res?.meta?.id || state.project.project_id;
     state.hasUnsavedChanges = false;
@@ -8982,31 +9053,90 @@ async function refreshProjectLibraryList() {
   if (!activeBackend || typeof activeBackend.listProjects !== "function") return;
   const res = await activeBackend.listProjects();
   state.projectLibrary = Array.isArray(res?.projects) ? res.projects : [];
+  const folderSet = new Set();
+  if (Array.isArray(res?.folders)) {
+    for (const f of res.folders) addFolderAndPrefixes(folderSet, f);
+  }
+  for (const item of state.projectLibrary) {
+    if (item?.folder) addFolderAndPrefixes(folderSet, item.folder);
+  }
+  if (state.customProjectFolders instanceof Set) {
+    for (const f of state.customProjectFolders) addFolderAndPrefixes(folderSet, f);
+  }
+  state.projectFolders = Array.from(folderSet).sort((a, b) =>
+    a.localeCompare(b, undefined, { sensitivity: "base" })
+  );
+  syncProjectFoldersDatalist();
   if (res?.active_project_id) {
     state.activeProjectId = res.active_project_id;
   }
 }
 
+function renderProjectFolderBar() {
+  const chipsEl = document.getElementById("projFolderChips");
+  if (!chipsEl) return;
+  const selected = state.projectBrowserFolder ?? "__ALL__";
+  const folders = Array.isArray(state.projectFolders) ? state.projectFolders : [];
+  const chips = [
+    `<button type="button" class="proj-folder-chip ${selected === "__ALL__" ? "active" : ""}" data-folder="__ALL__">All Folders</button>`,
+    `<button type="button" class="proj-folder-chip ${selected === "" ? "active" : ""}" data-folder="">Root</button>`,
+    ...folders.map((folder) => {
+      const isExampleFolder = folder === "Examples" || folder.startsWith("Examples/");
+      const label = folder.split("/").join(" / ");
+      const isSel = selected === folder;
+      return `<button type="button" class="proj-folder-chip ${isExampleFolder ? "is-example-folder" : ""} ${isSel ? "active" : ""}" data-folder="${escapeHtmlSafe(folder)}" title="${escapeHtmlSafe(folder)}">📁 ${escapeHtmlSafe(label)}</button>`;
+    }),
+  ];
+  chipsEl.innerHTML = chips.join("");
+}
+
 function renderProjectBrowserList() {
+  renderProjectFolderBar();
   const listEl = document.getElementById("projBrowserList");
   if (!listEl) return;
 
   const tab = state.projectBrowserTab || "all";
+  const selectedFolder = state.projectBrowserFolder ?? "__ALL__";
   const q = String(state.projectBrowserSearch || "").trim().toLowerCase();
   const filtered = (state.projectLibrary || []).filter((item) => {
-    if (tab === "projects" && item.is_template) return false;
-    if (tab === "templates" && !item.is_template) return false;
+    const isExample = Boolean(item.is_example);
+    const isTemplate = Boolean(item.is_template);
+    if (tab === "projects" && (isTemplate || isExample)) return false;
+    if (tab === "templates" && (!isTemplate || isExample)) return false;
+    if (tab === "examples" && !isExample) return false;
+    const itemFolder = normalizeFolderPath(item.folder || "");
+    if (selectedFolder !== "__ALL__") {
+      if (selectedFolder === "") {
+        if (itemFolder !== "") return false;
+      } else if (itemFolder !== selectedFolder && !itemFolder.startsWith(`${selectedFolder}/`)) {
+        return false;
+      }
+    }
     if (q) {
-      const hay = `${item.name || ""} ${item.template_description || ""}`.toLowerCase();
+      const hay = `${item.name || ""} ${item.template_description || ""} ${itemFolder}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
   });
 
   if (filtered.length === 0) {
-    listEl.innerHTML = `<div class="proj-empty-state">No ${
-      tab === "templates" ? "templates" : tab === "projects" ? "projects" : "projects or templates"
-    } found${q ? ` matching "${escapeHtmlSafe(q)}"` : ""}.</div>`;
+    const kindLabel =
+      tab === "templates"
+        ? "templates"
+        : tab === "projects"
+        ? "projects"
+        : tab === "examples"
+        ? "examples"
+        : "projects, templates, or examples";
+    const folderNote =
+      selectedFolder === "__ALL__"
+        ? ""
+        : selectedFolder === ""
+        ? " in Root"
+        : ` in "${escapeHtmlSafe(selectedFolder)}"`;
+    listEl.innerHTML = `<div class="proj-empty-state">No ${kindLabel} found${folderNote}${
+      q ? ` matching "${escapeHtmlSafe(q)}"` : ""
+    }.</div>`;
     return;
   }
 
@@ -9014,10 +9144,19 @@ function renderProjectBrowserList() {
   listEl.innerHTML = filtered
     .map((item) => {
       const isActive = activeId && item.id === activeId;
+      const isExample = Boolean(item.is_example);
+      const itemFolder = normalizeFolderPath(item.folder || "");
       const diam = Number(item.blank_diameter_mm || 40).toFixed(1).replace(/\.0$/, "");
       const updated = formatRelativeTime(item.updated_at);
-      const tplBadge = item.is_template
-        ? `<span class="proj-status-pill is-template" style="margin-left:0;">TEMPLATE</span>`
+      const exampleBadge = isExample
+        ? `<span class="proj-status-pill is-example" style="margin-left:0;">EXAMPLE</span>`
+        : "";
+      const tplBadge =
+        !isExample && item.is_template
+          ? `<span class="proj-status-pill is-template" style="margin-left:0;">TEMPLATE</span>`
+          : "";
+      const folderBadge = itemFolder
+        ? `<span class="proj-folder-badge" title="${escapeHtmlSafe(itemFolder)}">📁 ${escapeHtmlSafe(itemFolder)}</span>`
         : "";
       const activeBadge = isActive
         ? `<span class="proj-card-active-pill">Active</span>`
@@ -9025,12 +9164,22 @@ function renderProjectBrowserList() {
       const descHtml = item.template_description
         ? `<div class="proj-card-desc">${escapeHtmlSafe(item.template_description)}</div>`
         : "";
+      const userActionsHtml = isExample
+        ? ""
+        : `
+            <button type="button" class="btn btn-ghost btn-xs" data-proj-action="move" data-proj-id="${escapeHtmlSafe(item.id)}" title="Move to folder">Move</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-proj-action="rename" data-proj-id="${escapeHtmlSafe(item.id)}" title="Rename">Rename</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-proj-action="toggle-template" data-proj-id="${escapeHtmlSafe(item.id)}" title="${item.is_template ? "Convert back to regular project" : "Mark as reusable template"}">${item.is_template ? "Unmark Tpl" : "Template"}</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-proj-action="delete" data-proj-id="${escapeHtmlSafe(item.id)}" title="Delete" style="color:#f87171;">✕</button>
+          `;
       return `
-        <div class="proj-card ${isActive ? "is-active" : ""}" data-proj-id="${escapeHtmlSafe(item.id)}">
+        <div class="proj-card ${isActive ? "is-active" : ""} ${isExample ? "is-example" : ""}" data-proj-id="${escapeHtmlSafe(item.id)}">
           <div class="proj-card-main">
             <div class="proj-card-title-row">
               <span class="proj-card-name">${escapeHtmlSafe(item.name || "Untitled Coin")}</span>
+              ${exampleBadge}
               ${tplBadge}
+              ${folderBadge}
               ${activeBadge}
             </div>
             <div class="proj-card-meta">
@@ -9041,10 +9190,8 @@ function renderProjectBrowserList() {
           </div>
           <div class="proj-card-actions">
             <button type="button" class="btn btn-primary btn-xs" data-proj-action="open" data-proj-id="${escapeHtmlSafe(item.id)}">Open</button>
-            <button type="button" class="btn btn-secondary btn-xs" data-proj-action="duplicate" data-proj-id="${escapeHtmlSafe(item.id)}" title="Duplicate">Copy</button>
-            <button type="button" class="btn btn-ghost btn-xs" data-proj-action="rename" data-proj-id="${escapeHtmlSafe(item.id)}" title="Rename">Rename</button>
-            <button type="button" class="btn btn-ghost btn-xs" data-proj-action="toggle-template" data-proj-id="${escapeHtmlSafe(item.id)}" title="${item.is_template ? "Convert back to regular project" : "Mark as reusable template"}">${item.is_template ? "Unmark Tpl" : "Template"}</button>
-            <button type="button" class="btn btn-ghost btn-xs" data-proj-action="delete" data-proj-id="${escapeHtmlSafe(item.id)}" title="Delete" style="color:#f87171;">✕</button>
+            <button type="button" class="btn btn-secondary btn-xs" data-proj-action="duplicate" data-proj-id="${escapeHtmlSafe(item.id)}" title="${isExample ? "Save an editable copy to your library" : "Duplicate"}">Copy</button>
+            ${userActionsHtml}
           </div>
         </div>
       `;
@@ -9101,7 +9248,9 @@ async function handleProjectBrowserAction(action, projectId) {
       const data = await activeBackend.openProject(projectId);
       await applyLoadedProjectData(data);
       toast(
-        state.project?.is_template
+        state.project?.is_example
+          ? `Opened example "${state.project.name}" (read-only; use Save As to save a copy)`
+          : state.project?.is_template
           ? `Opened template "${state.project.name}" (auto-save paused)`
           : `Opened "${state.project?.name || projectId}"`,
         "success"
@@ -9126,7 +9275,36 @@ async function handleProjectBrowserAction(action, projectId) {
     return;
   }
 
+  if (action === "move") {
+    if (item?.is_example) return;
+    const rawFolder = window.prompt(
+      "Move project to folder (slash-separated, e.g. Holiday/2026; leave blank for Root):",
+      item?.folder || ""
+    );
+    if (rawFolder === null) return;
+    const nextFolder = normalizeFolderPath(rawFolder);
+    try {
+      await activeBackend.updateProjectMeta(projectId, { folder: nextFolder });
+      if (state.project && (state.activeProjectId === projectId || state.project.project_id === projectId)) {
+        state.project.folder = nextFolder;
+      }
+      if (nextFolder) {
+        addFolderAndPrefixes(state.customProjectFolders, nextFolder);
+      }
+      await refreshProjectLibraryList();
+      renderProjectBrowserList();
+      toast(
+        nextFolder ? `Moved "${item?.name || projectId}" to "${nextFolder}"` : `Moved "${item?.name || projectId}" to Root`,
+        "success"
+      );
+    } catch (err) {
+      toast(`Move failed: ${err?.message || err}`, "error");
+    }
+    return;
+  }
+
   if (action === "rename") {
+    if (item?.is_example) return;
     const nextName = window.prompt("Rename project:", item?.name || "");
     if (nextName === null || !nextName.trim()) return;
     try {
@@ -9146,6 +9324,7 @@ async function handleProjectBrowserAction(action, projectId) {
   }
 
   if (action === "toggle-template") {
+    if (item?.is_example) return;
     const nextIsTpl = !Boolean(item?.is_template);
     try {
       await activeBackend.updateProjectMeta(projectId, { isTemplate: nextIsTpl });
@@ -9166,6 +9345,7 @@ async function handleProjectBrowserAction(action, projectId) {
   }
 
   if (action === "delete") {
+    if (item?.is_example) return;
     if (!window.confirm(`Delete "${item?.name || projectId}"? This cannot be undone.`)) {
       return;
     }
@@ -9205,10 +9385,13 @@ function renderNewProjectTemplatePicker() {
     ...templates.map((tpl) => {
       const isSel = selectedId === tpl.id;
       const diam = Number(tpl.blank_diameter_mm || 40).toFixed(1).replace(/\.0$/, "");
+      const badgeHtml = tpl.is_example
+        ? `<span class="proj-status-pill is-example" style="margin-left:0;">EXAMPLE</span>`
+        : `<span class="proj-status-pill is-template" style="margin-left:0;">TEMPLATE</span>`;
       return `<button type="button" class="template-option ${isSel ? "selected" : ""}" data-tpl-id="${escapeHtmlSafe(tpl.id)}">
         <div class="template-option-head">
           <span class="template-option-title">${escapeHtmlSafe(tpl.name)}</span>
-          <span class="proj-status-pill is-template" style="margin-left:0;">TEMPLATE</span>
+          ${badgeHtml}
         </div>
         <div class="template-option-meta">Ø ${diam} mm${tpl.has_obverse_asset || tpl.has_reverse_asset ? " · Includes models" : ""}</div>
         ${tpl.template_description ? `<div class="template-option-desc">${escapeHtmlSafe(tpl.template_description)}</div>` : ""}
@@ -9231,11 +9414,20 @@ async function openNewProjectModal() {
 
   const modal = document.getElementById("newProjectModal");
   const nameInput = document.getElementById("newProjNameInput");
+  const folderInput = document.getElementById("newProjFolderInput");
   const chkInc = document.getElementById("chkNewProjIncludeAssets");
   if (!modal) return;
 
   state.selectedNewTemplateId = null;
   if (nameInput) nameInput.value = "Untitled Coin";
+  if (folderInput) {
+    const selFolder = state.projectBrowserFolder;
+    const prefill =
+      selFolder && selFolder !== "__ALL__" && selFolder !== "Examples" && !selFolder.startsWith("Examples/")
+        ? selFolder
+        : "";
+    folderInput.value = prefill;
+  }
   if (chkInc) chkInc.checked = true;
   modal.style.display = "flex";
 
@@ -9256,8 +9448,10 @@ async function openNewProjectModal() {
 async function confirmCreateNewProject() {
   const modal = document.getElementById("newProjectModal");
   const nameInput = document.getElementById("newProjNameInput");
+  const folderInput = document.getElementById("newProjFolderInput");
   const chkInc = document.getElementById("chkNewProjIncludeAssets");
   const name = String(nameInput?.value || "Untitled Coin").trim() || "Untitled Coin";
+  const folder = normalizeFolderPath(folderInput?.value || "");
   const templateId = state.selectedNewTemplateId || null;
   const includeAssets = chkInc ? Boolean(chkInc.checked) : true;
   if (modal) modal.style.display = "none";
@@ -9275,7 +9469,10 @@ async function confirmCreateNewProject() {
     if (!activeBackend || typeof activeBackend.createNewProject !== "function") {
       throw new Error("Project creation is unavailable.");
     }
-    const data = await activeBackend.createNewProject({ name, templateId, includeAssets });
+    const data = await activeBackend.createNewProject({ name, templateId, includeAssets, folder });
+    if (folder) {
+      addFolderAndPrefixes(state.customProjectFolders, folder);
+    }
     await applyLoadedProjectData(data);
     toast(`Created project "${state.project?.name || name}"`, "success");
   } catch (err) {
@@ -10878,7 +11075,7 @@ function bindEvents() {
         }
       } catch (_) {}
       updateProjectStatusBadges();
-      if (state.autoSaveEnabled && !state.project?.is_template && state.hasUnsavedChanges) {
+      if (state.autoSaveEnabled && !state.project?.is_template && !state.project?.is_example && state.hasUnsavedChanges) {
         saveCurrentProjectNow({ silent: true });
       }
       toast(
@@ -10944,6 +11141,31 @@ function bindEvents() {
   document.getElementById("projBrowserSearch")?.addEventListener("input", (e) => {
     state.projectBrowserSearch = e.target.value || "";
     renderProjectBrowserList();
+  });
+  document.getElementById("projFolderChips")?.addEventListener("click", (e) => {
+    const chip = e.target.closest("[data-folder]");
+    if (!chip) return;
+    state.projectBrowserFolder = chip.dataset.folder ?? "__ALL__";
+    renderProjectBrowserList();
+  });
+  document.getElementById("btnBrowserNewFolder")?.addEventListener("click", () => {
+    const raw = window.prompt("New folder path (slash-separated, e.g. Holiday/Brass):", "");
+    if (raw === null) return;
+    const norm = normalizeFolderPath(raw);
+    if (!norm) {
+      toast("Please enter a valid folder name.", "error");
+      return;
+    }
+    addFolderAndPrefixes(state.customProjectFolders, norm);
+    const folderSet = new Set(state.projectFolders || []);
+    addFolderAndPrefixes(folderSet, norm);
+    state.projectFolders = Array.from(folderSet).sort((a, b) =>
+      a.localeCompare(b, undefined, { sensitivity: "base" })
+    );
+    state.projectBrowserFolder = norm;
+    syncProjectFoldersDatalist();
+    renderProjectBrowserList();
+    toast(`Selected folder "${norm}"`, "success");
   });
   document.getElementById("projBrowserList")?.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-proj-action]");

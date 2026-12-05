@@ -6585,7 +6585,7 @@ def _compute_two_image_flip_field_py(
     keep = active & (~(max_ab < dark_thresh) if skip_dark else True)
     out_mask = np.where(keep, np.uint8(1), np.uint8(0)).astype(np.uint8)
 
-    if str(side_setup.aniso_flip_mode) == "smooth_blend":
+    if str(side_setup.aniso_flip_mode or "smooth_blend") != "adaptive_interleaved":
         w_a = np.where((a + b) < 1e-4, 0.5, np.arctan2(a, b) / (0.5 * math.pi))
         theta_vals = np.mod(theta_b + w_a * delta_ba, math.pi)
     else:
@@ -6680,7 +6680,7 @@ def compute_anisotropic_field(
             try:
                 flip_cfg_json = json.dumps(
                     {
-                        "flip_mode": str(side_setup.aniso_flip_mode),
+                        "flip_mode": str(side_setup.aniso_flip_mode or "smooth_blend"),
                         "cell_mm": float(side_setup.aniso_flip_cell_mm),
                         "angle_a_deg": float(side_setup.aniso_flip_angle_a_deg),
                         "angle_b_deg": float(side_setup.aniso_flip_angle_b_deg),

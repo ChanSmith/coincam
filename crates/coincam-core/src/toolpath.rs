@@ -3291,7 +3291,7 @@ fn plan_anisotropic_engrave_moves(
             };
             let flip_mode = side_setup
                 .map(|s| s.aniso_flip_mode.as_str())
-                .unwrap_or("adaptive_interleaved");
+                .unwrap_or("smooth_blend");
             let cell_mm = side_setup.map(|s| s.aniso_flip_cell_mm).unwrap_or(0.50);
             let az_a = side_setup.map(|s| s.aniso_flip_angle_a_deg).unwrap_or(0.0);
             let az_b = side_setup.map(|s| s.aniso_flip_angle_b_deg).unwrap_or(90.0);

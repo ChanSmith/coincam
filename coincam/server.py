@@ -774,7 +774,9 @@ CACHE_ALLOWLIST: Tuple[str, ...] = (
     "blank.default_radial_direction",
     "proj.name",
     "proj.project_id",
+    "proj.folder",
     "proj.is_template",
+    "proj.is_example",
     "proj.template_description",
     "proj.sync_common_relief",
     "proj.sync_operations",
@@ -2836,9 +2838,11 @@ def _collect_session_active_assets_locked() -> Dict[str, Any]:
 
 
 def _auto_sync_active_library_project_locked(force_assets: bool = False) -> None:
-    """Persist active non-template project edits (and dirty assets) back to `projects/<id>/`."""
+    """Persist active non-template, non-example project edits (and dirty assets) back to `projects/<id>/`."""
     pid = SESSION.active_project_id
-    if not pid or SESSION.project.is_template:
+    if not pid or SESSION.project.is_template or SESSION.project.is_example:
+        return
+    if project_store.is_example_project(pid):
         return
     try:
         proj_dir = project_store._project_dir(pid)
@@ -2875,6 +2879,7 @@ class SaveProjectLibraryRequest(BaseModel):
     name: Optional[str] = None
     is_template: Optional[bool] = None
     template_description: Optional[str] = None
+    folder: Optional[str] = None
     set_active: bool = True
 
 
@@ -2882,22 +2887,26 @@ class NewProjectLibraryRequest(BaseModel):
     name: str = "Untitled Coin"
     template_id: Optional[str] = None
     include_assets: bool = True
+    folder: Optional[str] = None
 
 
 class PatchProjectLibraryRequest(BaseModel):
     name: Optional[str] = None
     is_template: Optional[bool] = None
     template_description: Optional[str] = None
+    folder: Optional[str] = None
 
 
 class DuplicateProjectLibraryRequest(BaseModel):
     name: Optional[str] = None
+    folder: Optional[str] = None
 
 
 @app.get("/api/projects")
 def list_library_projects() -> Dict[str, Any]:
     return {
         "projects": project_store.list_projects(),
+        "folders": project_store.list_folders(),
         "active_project_id": SESSION.active_project_id,
     }
 
@@ -2916,6 +2925,7 @@ def save_library_project(req: SaveProjectLibraryRequest) -> Dict[str, Any]:
 
         if req.save_as:
             target_id: Optional[str] = None
+            proj.is_example = False
         else:
             target_id = req.project_id or proj.project_id or SESSION.active_project_id
             if (
@@ -2930,6 +2940,11 @@ def save_library_project(req: SaveProjectLibraryRequest) -> Dict[str, Any]:
                         f"does not match active_project_id={SESSION.active_project_id!r}."
                     ),
                 )
+            if target_id and project_store.is_example_project(target_id):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Built-in example {target_id!r} is read-only; use Save As to save a copy.",
+                )
 
         active_assets = _collect_session_active_assets_locked()
         try:
@@ -2939,7 +2954,10 @@ def save_library_project(req: SaveProjectLibraryRequest) -> Dict[str, Any]:
                 active_assets=active_assets,
                 is_template=req.is_template,
                 template_description=req.template_description,
+                folder=req.folder,
             )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -2964,9 +2982,12 @@ def new_library_project(req: NewProjectLibraryRequest) -> Dict[str, Any]:
             name=req.name,
             include_assets=req.include_assets,
             default_project_factory=build_default_project,
+            folder=req.folder,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -3136,7 +3157,25 @@ async def import_projects_library(file: UploadFile = File(...)) -> Dict[str, Any
 @app.post("/api/projects/{project_id}/open")
 def open_library_project(project_id: str) -> Dict[str, Any]:
     try:
-        proj, assets_manifest, meta = project_store.load_project(project_id)
+        if project_store.is_example_project(project_id):
+            proj, assets_manifest = project_store.load_example_project(project_id)
+            meta = project_store.get_example_meta(project_id) or {
+                "id": project_id,
+                "name": proj.name,
+                "folder": proj.folder,
+                "is_template": True,
+                "is_example": True,
+                "template_description": proj.template_description,
+                "blank_diameter_mm": float(proj.blank.diameter),
+                "source_types": {
+                    "obverse": proj.obverse.source_type,
+                    "reverse": proj.reverse.source_type,
+                },
+                "has_obverse_asset": "obverse" in (assets_manifest.get("relief") or {}),
+                "has_reverse_asset": "reverse" in (assets_manifest.get("relief") or {}),
+            }
+        else:
+            proj, assets_manifest, meta = project_store.load_project(project_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -3159,9 +3198,12 @@ def patch_library_project(project_id: str, req: PatchProjectLibraryRequest) -> D
             name=req.name,
             is_template=req.is_template,
             template_description=req.template_description,
+            folder=req.folder,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -3170,6 +3212,7 @@ def patch_library_project(project_id: str, req: PatchProjectLibraryRequest) -> D
             SESSION.project.name = proj.name
             SESSION.project.is_template = proj.is_template
             SESSION.project.template_description = proj.template_description
+            SESSION.project.folder = proj.folder
             SESSION._save_persisted_session(sync_tools_library=False, sync_assets=False)
 
     return {
@@ -3187,6 +3230,7 @@ def duplicate_library_project(
         meta = project_store.duplicate_project(
             project_id,
             new_name=req.name if req is not None else None,
+            folder=req.folder if req is not None else None,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -3201,6 +3245,8 @@ def delete_library_project(project_id: str) -> Dict[str, Any]:
         project_store.delete_project(project_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

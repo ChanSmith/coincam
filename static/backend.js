@@ -53,11 +53,43 @@ function deepCloneJson(obj) {
   return obj == null ? obj : JSON.parse(JSON.stringify(obj));
 }
 
+export function normalizeFolderPath(folder) {
+  if (folder === null || folder === undefined) return "";
+  const raw = String(folder).replace(/\\/g, "/");
+  const segments = [];
+  for (const part of raw.split("/")) {
+    const trimmed = part.trim();
+    if (!trimmed || trimmed === "." || trimmed === "..") continue;
+    const safe = trimmed.replace(/[^a-zA-Z0-9 _&-]+/g, "").replace(/\s+/g, " ").trim();
+    if (safe) segments.push(safe);
+  }
+  let joined = segments.join("/");
+  if (joined.length > 120) {
+    joined = joined.slice(0, 120).replace(/\/+$/, "").trim();
+  }
+  return joined;
+}
+
+function collectSortedFolders(items) {
+  const set = new Set();
+  for (const item of items || []) {
+    const norm = normalizeFolderPath(item?.folder ?? item?.project?.folder ?? "");
+    if (!norm) continue;
+    const parts = norm.split("/");
+    for (let i = 1; i <= parts.length; i++) {
+      set.add(parts.slice(0, i).join("/"));
+    }
+  }
+  return Array.from(set).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+}
+
 function summarizeProjectMeta(rec) {
   return {
     id: rec.id,
     name: rec.name || rec.project?.name || "Untitled Coin",
+    folder: normalizeFolderPath(rec.folder ?? rec.project?.folder ?? ""),
     is_template: Boolean(rec.is_template),
+    is_example: Boolean(rec.is_example ?? rec.project?.is_example ?? false),
     template_description: String(rec.template_description || ""),
     created_at: rec.created_at || new Date().toISOString(),
     updated_at: rec.updated_at || new Date().toISOString(),
@@ -252,7 +284,7 @@ function buildFallbackDefaultSideSetup() {
     aniso_relight_specular: 0.35,
     aniso_relight_shininess: 24.0,
     aniso_relight_contrast: 1.0,
-    aniso_flip_mode: "adaptive_interleaved",
+    aniso_flip_mode: "smooth_blend",
     aniso_flip_cell_mm: 0.50,
     aniso_flip_angle_a_deg: 0.0,
     aniso_flip_angle_b_deg: 90.0,
@@ -692,6 +724,7 @@ export class HttpCamBackend {
       name = null,
       isTemplate = null,
       templateDescription = null,
+      folder = null,
       setActive = true,
     } = {}
   ) {
@@ -707,16 +740,20 @@ export class HttpCamBackend {
           : String(templateDescription),
       set_active: setActive !== false,
     };
+    if (folder !== null && folder !== undefined) {
+      body.folder = normalizeFolderPath(folder);
+    }
     return postJson(this._url("/api/projects"), body, "Failed to save project to library");
   }
 
-  async createNewProject({ name = "Untitled Coin", templateId = null, includeAssets = true } = {}) {
+  async createNewProject({ name = "Untitled Coin", templateId = null, includeAssets = true, folder = "" } = {}) {
     return postJson(
       this._url("/api/projects/new"),
       {
         name: String(name || "Untitled Coin"),
         template_id: templateId || null,
         include_assets: includeAssets !== false,
+        folder: normalizeFolderPath(folder),
       },
       "Failed to create new project"
     );
@@ -734,11 +771,12 @@ export class HttpCamBackend {
     return data;
   }
 
-  async updateProjectMeta(projectId, { name, isTemplate, templateDescription } = {}) {
+  async updateProjectMeta(projectId, { name, isTemplate, templateDescription, folder } = {}) {
     const body = {};
     if (name !== undefined) body.name = String(name);
     if (isTemplate !== undefined) body.is_template = Boolean(isTemplate);
     if (templateDescription !== undefined) body.template_description = String(templateDescription);
+    if (folder !== undefined) body.folder = normalizeFolderPath(folder);
     const res = await fetch(
       this._url(`/api/projects/${encodeURIComponent(String(projectId))}`),
       {
@@ -754,10 +792,14 @@ export class HttpCamBackend {
     return data;
   }
 
-  async duplicateProject(projectId, name = null) {
+  async duplicateProject(projectId, name = null, { folder = null } = {}) {
+    const body = { name: name || null };
+    if (folder !== null && folder !== undefined) {
+      body.folder = normalizeFolderPath(folder);
+    }
     return postJson(
       this._url(`/api/projects/${encodeURIComponent(String(projectId))}/duplicate`),
-      { name: name || null },
+      body,
       "Failed to duplicate project"
     );
   }
@@ -1365,6 +1407,7 @@ export class WasmCamBackend {
     this._pending = new Map();
     this._assetsHydrated = false;
     this._cachedProject = null;
+    this._examplesManifestPromise = null;
     this.machine = null;
   }
 
@@ -1766,11 +1809,12 @@ export class WasmCamBackend {
     if (Array.isArray(project?.tools)) {
       await this._idbPut(IDB_STORE_KV, KV_TOOLS_KEY, project.tools);
     }
-    if (project && !project.is_template && project.project_id) {
+    if (project && !project.is_template && !project.is_example && project.project_id) {
       try {
         const existing = await this._idbGet(IDB_STORE_PROJECTS, project.project_id);
-        if (existing && !existing.is_template) {
+        if (existing && !existing.is_template && !existing.is_example) {
           existing.name = project.name || existing.name;
+          existing.folder = normalizeFolderPath(project.folder ?? existing.folder ?? "");
           existing.updated_at = new Date().toISOString();
           existing.blank_diameter_mm = Number(project.blank?.diameter ?? existing.blank_diameter_mm ?? 40.0);
           existing.project = deepCloneJson(project);
@@ -2132,9 +2176,17 @@ export class WasmCamBackend {
     }
   }
 
-  async _applyWorkspaceAssets(project, { reliefAssets = {}, overlayAssets = [], clearMissing = true } = {}) {
+  async _applyWorkspaceAssets(
+    project,
+    { reliefAssets = {}, overlayAssets = [], anisoImageBAssets = {}, anisoOpAssets = [], clearMissing = true } = {}
+  ) {
     if (clearMissing) {
       await this._clearActiveWorkspaceOverlays();
+      for (const side of ["obverse", "reverse"]) {
+        const bKey = this._anisoImageBIdbKey(side);
+        await this._deleteRawAssetKey(bKey).catch(() => {});
+        await this._idbDelete(IDB_STORE_ASSETS, `${bKey}:meta`).catch(() => {});
+      }
     }
     for (const side of ["obverse", "reverse"]) {
       const a = reliefAssets[side];
@@ -2160,6 +2212,56 @@ export class WasmCamBackend {
             data: decoded.data,
             thumbnail_data_url: decoded.thumbnail_data_url,
             raw_bytes: ov.bytes,
+          });
+        } catch (_) {
+          // Non-fatal in headless/Node environments without Canvas
+        }
+      }
+    }
+    for (const side of ["obverse", "reverse"]) {
+      const bItem = anisoImageBAssets?.[side];
+      if (!bItem) continue;
+      const bKey = this._anisoImageBIdbKey(side);
+      if (bItem.meta && bItem.meta.data && bItem.meta.width > 0 && bItem.meta.height > 0) {
+        if (bItem.bytes && bItem.bytes.byteLength > 0) {
+          await this._writeRawAssetKey(bKey, bItem.bytes).catch(() => {});
+        }
+        await this._idbPut(IDB_STORE_ASSETS, `${bKey}:meta`, bItem.meta);
+      } else if (bItem.bytes && bItem.bytes.byteLength > 0) {
+        try {
+          const decoded = await this._decodeOverlayImageToGrayscale(new Blob([bItem.bytes]));
+          await this._writeRawAssetKey(bKey, bItem.bytes).catch(() => {});
+          await this._idbPut(IDB_STORE_ASSETS, `${bKey}:meta`, {
+            filename: bItem.filename || `${side}_aniso_b.png`,
+            width: decoded.width,
+            height: decoded.height,
+            data: decoded.data,
+            thumbnail_data_url: decoded.thumbnail_data_url,
+          });
+        } catch (_) {
+          // Non-fatal in headless/Node environments without Canvas
+        }
+      }
+    }
+    for (const item of anisoOpAssets || []) {
+      if (!item || !item.op_id) continue;
+      const sideKey = item.side === "reverse" ? "reverse" : "obverse";
+      const idbKey = this._anisoImageIdbKey(sideKey, item.op_id);
+      if (item.meta && item.meta.data && item.meta.width > 0 && item.meta.height > 0) {
+        if (item.bytes && item.bytes.byteLength > 0) {
+          await this._writeRawAssetKey(idbKey, item.bytes).catch(() => {});
+        }
+        await this._idbPut(IDB_STORE_ASSETS, `${idbKey}:meta`, item.meta);
+      } else if (item.bytes && item.bytes.byteLength > 0) {
+        try {
+          const decoded = await this._decodeOverlayImageToGrayscale(new Blob([item.bytes]));
+          await this._writeRawAssetKey(idbKey, item.bytes).catch(() => {});
+          await this._idbPut(IDB_STORE_ASSETS, `${idbKey}:meta`, {
+            filename: item.filename || `${sideKey}_${item.op_id}_aniso.png`,
+            width: decoded.width,
+            height: decoded.height,
+            data: decoded.data,
+            thumbnail_data_url: decoded.thumbnail_data_url,
           });
         } catch (_) {
           // Non-fatal in headless/Node environments without Canvas
@@ -2195,6 +2297,43 @@ export class WasmCamBackend {
             filename: ov.rec.filename || `${ov.side}_overlay.png`,
             data,
           });
+        }
+      }
+      for (const side of ["obverse", "reverse"]) {
+        const bKey = this._anisoImageBIdbKey(side);
+        const bMeta = await this._idbGet(IDB_STORE_ASSETS, `${bKey}:meta`).catch(() => null);
+        const bRaw = await this._readRawAssetKey(bKey).catch(() => null);
+        if (bMeta && bMeta.data && bMeta.width > 0 && bMeta.height > 0) {
+          const data = bMeta.data instanceof Float32Array ? bMeta.data : new Float32Array(bMeta.data);
+          await this._callWorker("set-aniso-image-b", {
+            side,
+            width: bMeta.width,
+            height: bMeta.height,
+            filename: bMeta.filename || project?.[side]?.aniso_image_b_filename || `${side}_aniso_b.png`,
+            data,
+            bytes: bRaw,
+          });
+        }
+        const sideOps = Array.isArray(project?.[side === "reverse" ? "operations_reverse" : "operations_obverse"])
+          ? project[side === "reverse" ? "operations_reverse" : "operations_obverse"]
+          : [];
+        for (const op of sideOps) {
+          if (!op || !op.id || !op.aniso_image_filename) continue;
+          const idbKey = this._anisoImageIdbKey(side, op.id);
+          const metaRec = await this._idbGet(IDB_STORE_ASSETS, `${idbKey}:meta`).catch(() => null);
+          const rawBytes = await this._readRawAssetKey(idbKey).catch(() => null);
+          if (metaRec && metaRec.data && metaRec.width > 0 && metaRec.height > 0) {
+            const data = metaRec.data instanceof Float32Array ? metaRec.data : new Float32Array(metaRec.data);
+            await this._callWorker("set-aniso-image", {
+              side,
+              op_id: op.id,
+              width: metaRec.width,
+              height: metaRec.height,
+              filename: metaRec.filename || op.aniso_image_filename,
+              data,
+              bytes: rawBytes,
+            });
+          }
         }
       }
       this._assetsHydrated = true;
@@ -2250,17 +2389,216 @@ export class WasmCamBackend {
     };
   }
 
+  // ---- Built-In Showcase Examples (./examples/manifest.json) ----
+  async _loadExamplesManifest() {
+    if (this._examplesManifestPromise) return this._examplesManifestPromise;
+    this._examplesManifestPromise = (async () => {
+      if (typeof fetch !== "function") return [];
+      try {
+        const res = await fetch("./examples/manifest.json", {
+          method: "GET",
+          headers: { Accept: "application/json" },
+        });
+        if (!res.ok) return [];
+        const data = await res.json();
+        const rawList = Array.isArray(data?.examples)
+          ? data.examples
+          : Array.isArray(data)
+          ? data
+          : [];
+        return rawList
+          .filter((e) => e && e.id && e.project_path)
+          .map((e) => ({
+            id: String(e.id),
+            name: String(e.name || e.id),
+            folder: normalizeFolderPath(e.folder || "Examples"),
+            is_template: true,
+            is_example: true,
+            template_description: String(e.template_description || ""),
+            created_at: e.created_at || "",
+            updated_at: e.updated_at || "",
+            blank_diameter_mm: Number(e.blank_diameter_mm ?? 40.0),
+            has_obverse_asset: Boolean(e.assets?.relief?.obverse),
+            has_reverse_asset: Boolean(e.assets?.relief?.reverse),
+            project_path: String(e.project_path).replace(/^\/+/, ""),
+            assets: e.assets && typeof e.assets === "object" ? e.assets : {},
+          }));
+      } catch (_) {
+        return [];
+      }
+    })();
+    return this._examplesManifestPromise;
+  }
+
+  async _findExampleEntry(projectId) {
+    if (!projectId) return null;
+    const list = await this._loadExamplesManifest();
+    return list.find((e) => e.id === projectId) || null;
+  }
+
+  async _fetchExampleBytes(relPath) {
+    const clean = String(relPath || "").replace(/^\/+/, "");
+    const res = await fetch(`./examples/${clean}`);
+    if (!res.ok) {
+      throw new Error(`Failed to fetch example asset "./examples/${clean}" (HTTP ${res.status})`);
+    }
+    return new Uint8Array(await res.arrayBuffer());
+  }
+
+  async _fetchExampleBundle(entry) {
+    const cleanProjPath = String(entry.project_path || "").replace(/^\/+/, "");
+    const res = await fetch(`./examples/${cleanProjPath}`);
+    if (!res.ok) {
+      throw new Error(`Failed to fetch example project "${entry.name}" (HTTP ${res.status})`);
+    }
+    const project = await res.json();
+    project.project_id = entry.id;
+    project.name = entry.name || project.name || "Untitled Example";
+    project.folder = normalizeFolderPath(entry.folder || project.folder || "Examples");
+    project.is_example = true;
+    project.is_template = true;
+    project.template_description = String(entry.template_description || project.template_description || "");
+
+    const assets = entry.assets && typeof entry.assets === "object" ? entry.assets : {};
+    const reliefAssets = {};
+    if (assets.relief && typeof assets.relief === "object") {
+      for (const side of ["obverse", "reverse"]) {
+        const relPath = assets.relief[side];
+        if (!relPath) continue;
+        const bytes = await this._fetchExampleBytes(relPath);
+        const fname = String(relPath).split("/").pop() || `${side}.png`;
+        const ext = this._extFromFilename(fname, "png");
+        const isImg = ["png", "tif", "tiff", "jpg", "jpeg", "webp", "bmp"].includes(ext);
+        reliefAssets[side] = {
+          bytes,
+          filename: project?.[side]?.source_filename || fname,
+          source_type: project?.[side]?.source_type || (isImg ? "heightmap" : "mesh"),
+          shared_two_sided: Boolean(project?.[side]?.shared_two_sided),
+        };
+      }
+    }
+
+    const overlayAssets = [];
+    if (Array.isArray(assets.overlay_images)) {
+      for (const ov of assets.overlay_images) {
+        const relPath = ov?.path || ov?.file;
+        if (!relPath) continue;
+        const bytes = await this._fetchExampleBytes(relPath);
+        overlayAssets.push({
+          side: ov.side === "reverse" ? "reverse" : "obverse",
+          layer_id: ov.layer_id || null,
+          filename: ov.filename || String(relPath).split("/").pop() || "overlay.png",
+          bytes,
+        });
+      }
+    } else if (assets.overlay_images && typeof assets.overlay_images === "object") {
+      for (const [key, relPath] of Object.entries(assets.overlay_images)) {
+        if (!relPath) continue;
+        const idx = key.indexOf(":");
+        const side = (idx >= 0 ? key.slice(0, idx) : key) === "reverse" ? "reverse" : "obverse";
+        const layerId = idx >= 0 ? key.slice(idx + 1) || null : null;
+        const bytes = await this._fetchExampleBytes(relPath);
+        overlayAssets.push({
+          side,
+          layer_id: layerId,
+          filename: String(relPath).split("/").pop() || `${side}_overlay.png`,
+          bytes,
+        });
+      }
+    }
+
+    const anisoImageBAssets = {};
+    const anisoOpAssets = [];
+    if (assets.aniso_images && typeof assets.aniso_images === "object") {
+      for (const [key, relPath] of Object.entries(assets.aniso_images)) {
+        if (!relPath) continue;
+        const idx = key.indexOf(":");
+        const side = (idx >= 0 ? key.slice(0, idx) : key) === "reverse" ? "reverse" : "obverse";
+        const sub = idx >= 0 ? key.slice(idx + 1) : "image_b";
+        const bytes = await this._fetchExampleBytes(relPath);
+        const filename = String(relPath).split("/").pop() || `${side}_${sub}.png`;
+        if (sub === "image_b") {
+          anisoImageBAssets[side] = { bytes, filename };
+        } else if (sub) {
+          anisoOpAssets.push({ side, op_id: sub, bytes, filename });
+        }
+      }
+    }
+
+    return { project, reliefAssets, overlayAssets, anisoImageBAssets, anisoOpAssets };
+  }
+
+  async _storeBundleAssetsToProject(projectId, { reliefAssets = {}, overlayAssets = [], anisoImageBAssets = {} } = {}) {
+    const assetMeta = { obverse: null, reverse: null };
+    for (const side of ["obverse", "reverse"]) {
+      const a = reliefAssets[side];
+      if (a && a.bytes && a.bytes.byteLength > 0) {
+        await this._writeRawAssetKey(this._projAssetKey(projectId, side), a.bytes);
+        assetMeta[side] = {
+          filename: a.filename,
+          source_type: a.source_type,
+          shared_two_sided: Boolean(a.shared_two_sided),
+          size: a.bytes.byteLength,
+        };
+      }
+    }
+    const overlayKeys = [];
+    for (const ov of overlayAssets) {
+      if (!ov?.bytes?.byteLength) continue;
+      try {
+        const decoded = await this._decodeOverlayImageToGrayscale(new Blob([ov.bytes]));
+        const k = ov.layer_id ? `overlay_${ov.side}_${ov.layer_id}` : `overlay_${ov.side}`;
+        await this._idbPut(IDB_STORE_ASSETS, this._projAssetKey(projectId, k), {
+          filename: ov.filename,
+          width: decoded.width,
+          height: decoded.height,
+          data: decoded.data,
+          thumbnail_data_url: decoded.thumbnail_data_url,
+          raw_bytes: ov.bytes,
+        });
+        overlayKeys.push({ side: ov.side, layer_id: ov.layer_id || null });
+      } catch (_) {
+        // ignore decode failure in non-DOM envs
+      }
+    }
+    for (const side of ["obverse", "reverse"]) {
+      const bItem = anisoImageBAssets?.[side];
+      if (!bItem?.bytes?.byteLength) continue;
+      try {
+        const decoded = await this._decodeOverlayImageToGrayscale(new Blob([bItem.bytes]));
+        await this._writeRawAssetKey(this._projAssetKey(projectId, `aniso_b_${side}`), bItem.bytes);
+        await this._idbPut(IDB_STORE_ASSETS, this._projAssetKey(projectId, `aniso_b_${side}:meta`), {
+          filename: bItem.filename || `${side}_aniso_b.png`,
+          width: decoded.width,
+          height: decoded.height,
+          data: decoded.data,
+          thumbnail_data_url: decoded.thumbnail_data_url,
+        });
+      } catch (_) {
+        // ignore decode failure in non-DOM envs
+      }
+    }
+    return {
+      asset_meta: assetMeta,
+      has_obverse_asset: Boolean(assetMeta.obverse),
+      has_reverse_asset: Boolean(assetMeta.reverse),
+      overlay_keys: overlayKeys,
+    };
+  }
+
   // ---- Project Library & Templates (IndexedDB + OPFS) ----
   async _ensureLibraryMigrated() {
     const existing = await this._idbGetAll(IDB_STORE_PROJECTS);
     if (existing.length > 0) return existing;
     const current = this._cachedProject || (await this._idbGet(IDB_STORE_KV, KV_PROJECT_KEY));
-    if (!current) return [];
+    if (!current || current.is_example) return [];
     const now = new Date().toISOString();
     const id = current.project_id || generateProjectId(current.name || "Brass Medallion Coin");
     const migrated = deepCloneJson(current);
     migrated.project_id = id;
+    migrated.folder = normalizeFolderPath(migrated.folder || "");
     migrated.is_template = Boolean(migrated.is_template);
+    migrated.is_example = false;
     migrated.template_description = String(migrated.template_description || "");
     await this._snapshotActiveAssetsToProject(id, migrated);
     const allMeta = (await this._idbGet(IDB_STORE_KV, KV_ASSET_META_KEY)) || {};
@@ -2270,7 +2608,9 @@ export class WasmCamBackend {
     const rec = {
       id,
       name: migrated.name || "Untitled Coin",
+      folder: migrated.folder,
       is_template: migrated.is_template,
+      is_example: false,
       template_description: migrated.template_description,
       created_at: now,
       updated_at: now,
@@ -2322,6 +2662,21 @@ export class WasmCamBackend {
       await this._idbPut(IDB_STORE_ASSETS, this._projAssetKey(projectId, k), ov.rec);
       savedOverlayKeys.push({ side: ov.side, layer_id: ov.layerId || null });
     }
+    for (const side of ["obverse", "reverse"]) {
+      const bKey = this._anisoImageBIdbKey(side);
+      const bBytes = await this._readRawAssetKey(bKey).catch(() => null);
+      const bMeta = await this._idbGet(IDB_STORE_ASSETS, `${bKey}:meta`).catch(() => null);
+      if (bBytes && bBytes.byteLength > 0) {
+        await this._writeRawAssetKey(this._projAssetKey(projectId, `aniso_b_${side}`), bBytes);
+      } else {
+        await this._deleteRawAssetKey(this._projAssetKey(projectId, `aniso_b_${side}`));
+      }
+      if (bMeta) {
+        await this._idbPut(IDB_STORE_ASSETS, this._projAssetKey(projectId, `aniso_b_${side}:meta`), bMeta);
+      } else {
+        await this._idbDelete(IDB_STORE_ASSETS, this._projAssetKey(projectId, `aniso_b_${side}:meta`)).catch(() => {});
+      }
+    }
     return {
       has_obverse_asset: Boolean(obvBytes && obvBytes.byteLength > 0),
       has_reverse_asset: Boolean(revBytes && revBytes.byteLength > 0),
@@ -2332,6 +2687,10 @@ export class WasmCamBackend {
   async _deleteProjectAssets(projectId, record = null) {
     await this._deleteRawAssetKey(this._projAssetKey(projectId, "obverse"));
     await this._deleteRawAssetKey(this._projAssetKey(projectId, "reverse"));
+    for (const side of ["obverse", "reverse"]) {
+      await this._deleteRawAssetKey(this._projAssetKey(projectId, `aniso_b_${side}`));
+      await this._idbDelete(IDB_STORE_ASSETS, this._projAssetKey(projectId, `aniso_b_${side}:meta`)).catch(() => {});
+    }
     if (record && Array.isArray(record.overlay_keys)) {
       for (const ok of record.overlay_keys) {
         const k = ok.layer_id ? `overlay_${ok.side}_${ok.layer_id}` : `overlay_${ok.side}`;
@@ -2348,6 +2707,16 @@ export class WasmCamBackend {
     const revBytes = await this._readRawAssetKey(this._projAssetKey(srcId, "reverse"));
     if (revBytes && revBytes.byteLength > 0) {
       await this._writeRawAssetKey(this._projAssetKey(dstId, "reverse"), revBytes);
+    }
+    for (const side of ["obverse", "reverse"]) {
+      const bBytes = await this._readRawAssetKey(this._projAssetKey(srcId, `aniso_b_${side}`)).catch(() => null);
+      if (bBytes && bBytes.byteLength > 0) {
+        await this._writeRawAssetKey(this._projAssetKey(dstId, `aniso_b_${side}`), bBytes);
+      }
+      const bMeta = await this._idbGet(IDB_STORE_ASSETS, this._projAssetKey(srcId, `aniso_b_${side}:meta`)).catch(() => null);
+      if (bMeta) {
+        await this._idbPut(IDB_STORE_ASSETS, this._projAssetKey(dstId, `aniso_b_${side}:meta`), bMeta);
+      }
     }
     const copiedOverlayKeys = [];
     if (srcRecord && Array.isArray(srcRecord.overlay_keys)) {
@@ -2370,10 +2739,17 @@ export class WasmCamBackend {
   async listProjects() {
     const records = await this._ensureLibraryMigrated();
     const activeId = (await this._idbGet(IDB_STORE_KV, KV_ACTIVE_PROJECT_ID_KEY)) || null;
-    const summaries = records
+    const userSummaries = records
       .map(summarizeProjectMeta)
       .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
-    return { projects: summaries, active_project_id: activeId };
+    const userIds = new Set(userSummaries.map((p) => p.id));
+    const examples = await this._loadExamplesManifest();
+    const exampleSummaries = examples
+      .filter((e) => !userIds.has(e.id))
+      .map((e) => summarizeProjectMeta(e));
+    const projects = [...userSummaries, ...exampleSummaries];
+    const folders = collectSortedFolders(projects);
+    return { projects, folders, active_project_id: activeId };
   }
 
   async saveProjectToLibrary(
@@ -2384,6 +2760,7 @@ export class WasmCamBackend {
       name = null,
       isTemplate = null,
       templateDescription = null,
+      folder = null,
       setActive = true,
     } = {}
   ) {
@@ -2394,16 +2771,22 @@ export class WasmCamBackend {
     cloned.name = effectiveName;
 
     let targetId = saveAs ? null : projectId || cloned.project_id || null;
+    if (!saveAs && (cloned.is_example || (targetId && (await this._findExampleEntry(targetId))))) {
+      throw new Error("Built-in showcase examples are read-only. Use Save As to save an editable copy.");
+    }
     let existing = targetId ? await this._idbGet(IDB_STORE_PROJECTS, targetId) : null;
     if (!targetId) {
       targetId = generateProjectId(effectiveName);
     }
 
     cloned.project_id = targetId;
+    cloned.is_example = false;
     if (isTemplate !== null && isTemplate !== undefined) {
       cloned.is_template = Boolean(isTemplate);
     } else if (existing) {
       cloned.is_template = Boolean(existing.is_template);
+    } else if (saveAs) {
+      cloned.is_template = false;
     } else {
       cloned.is_template = Boolean(cloned.is_template);
     }
@@ -2414,13 +2797,22 @@ export class WasmCamBackend {
     } else {
       cloned.template_description = String(cloned.template_description || "");
     }
+    if (folder !== null && folder !== undefined) {
+      cloned.folder = normalizeFolderPath(folder);
+    } else if (existing) {
+      cloned.folder = normalizeFolderPath(existing.folder ?? cloned.folder ?? "");
+    } else {
+      cloned.folder = normalizeFolderPath(cloned.folder || "");
+    }
 
     const snap = await this._snapshotActiveAssetsToProject(targetId, cloned, existing);
     const allMeta = (await this._idbGet(IDB_STORE_KV, KV_ASSET_META_KEY)) || {};
     const rec = {
       id: targetId,
       name: effectiveName,
+      folder: cloned.folder,
       is_template: cloned.is_template,
+      is_example: false,
       template_description: cloned.template_description,
       created_at: existing?.created_at || now,
       updated_at: now,
@@ -2450,10 +2842,11 @@ export class WasmCamBackend {
     };
   }
 
-  async createNewProject({ name = "Untitled Coin", templateId = null, includeAssets = true } = {}) {
+  async createNewProject({ name = "Untitled Coin", templateId = null, includeAssets = true, folder = "" } = {}) {
     await this._ensureLibraryMigrated();
     const now = new Date().toISOString();
     const cleanName = String(name || "Untitled Coin").trim() || "Untitled Coin";
+    const normFolder = normalizeFolderPath(folder);
     const newId = generateProjectId(cleanName);
     let proj;
     let assetMeta = { obverse: null, reverse: null };
@@ -2461,33 +2854,77 @@ export class WasmCamBackend {
 
     if (templateId) {
       const tplRec = await this._idbGet(IDB_STORE_PROJECTS, templateId);
-      if (!tplRec) {
+      const exampleEntry = !tplRec ? await this._findExampleEntry(templateId) : null;
+      if (!tplRec && !exampleEntry) {
         throw new Error(`Template "${templateId}" not found.`);
       }
-      proj = deepCloneJson(tplRec.project);
-      proj.name = cleanName;
-      proj.project_id = newId;
-      proj.is_template = false;
-      proj.template_description = "";
-
-      if (includeAssets !== false) {
-        copySnap = await this._copyProjectAssets(templateId, newId, tplRec);
-        assetMeta = deepCloneJson(tplRec.asset_meta || { obverse: null, reverse: null });
-      } else {
-        for (const side of ["obverse", "reverse"]) {
-          const s = proj[side];
-          if (!s) continue;
-          if (s.source_type === "mesh" || s.source_type === "heightmap") {
-            s.source_type = "procedural";
-            s.source_filename = null;
-            s.shared_two_sided = false;
-            s.mesh_info = null;
+      if (exampleEntry) {
+        const bundle = await this._fetchExampleBundle(exampleEntry);
+        proj = deepCloneJson(bundle.project);
+        proj.name = cleanName;
+        proj.project_id = newId;
+        proj.folder = normFolder;
+        proj.is_example = false;
+        proj.is_template = false;
+        proj.template_description = "";
+        if (includeAssets !== false) {
+          const stored = await this._storeBundleAssetsToProject(newId, bundle);
+          assetMeta = stored.asset_meta;
+          copySnap = {
+            has_obverse_asset: stored.has_obverse_asset,
+            has_reverse_asset: stored.has_reverse_asset,
+            overlay_keys: stored.overlay_keys,
+          };
+        } else {
+          for (const side of ["obverse", "reverse"]) {
+            const s = proj[side];
+            if (!s) continue;
+            if (s.source_type === "mesh" || s.source_type === "heightmap") {
+              s.source_type = "procedural";
+              s.source_filename = null;
+              s.shared_two_sided = false;
+              s.mesh_info = null;
+            }
+            s.aniso_image_b_filename = null;
+            s.func_overlay_image_filename = null;
+            if (Array.isArray(s.func_overlays)) {
+              for (const layer of s.func_overlays) {
+                if (layer && (layer.source_type === "image" || layer.source_type === "text")) {
+                  layer.image_filename = null;
+                }
+              }
+            }
           }
-          s.func_overlay_image_filename = null;
-          if (Array.isArray(s.func_overlays)) {
-            for (const layer of s.func_overlays) {
-              if (layer && layer.source_type === "image") {
-                layer.image_filename = null;
+        }
+      } else {
+        proj = deepCloneJson(tplRec.project);
+        proj.name = cleanName;
+        proj.project_id = newId;
+        proj.folder = normFolder;
+        proj.is_example = false;
+        proj.is_template = false;
+        proj.template_description = "";
+
+        if (includeAssets !== false) {
+          copySnap = await this._copyProjectAssets(templateId, newId, tplRec);
+          assetMeta = deepCloneJson(tplRec.asset_meta || { obverse: null, reverse: null });
+        } else {
+          for (const side of ["obverse", "reverse"]) {
+            const s = proj[side];
+            if (!s) continue;
+            if (s.source_type === "mesh" || s.source_type === "heightmap") {
+              s.source_type = "procedural";
+              s.source_filename = null;
+              s.shared_two_sided = false;
+              s.mesh_info = null;
+            }
+            s.aniso_image_b_filename = null;
+            s.func_overlay_image_filename = null;
+            if (Array.isArray(s.func_overlays)) {
+              for (const layer of s.func_overlays) {
+                if (layer && layer.source_type === "image") {
+                  layer.image_filename = null;
+                }
               }
             }
           }
@@ -2505,6 +2942,8 @@ export class WasmCamBackend {
       }
       proj.name = cleanName;
       proj.project_id = newId;
+      proj.folder = normFolder;
+      proj.is_example = false;
       proj.is_template = false;
       proj.template_description = "";
     }
@@ -2512,7 +2951,9 @@ export class WasmCamBackend {
     const rec = {
       id: newId,
       name: cleanName,
+      folder: normFolder,
       is_template: false,
+      is_example: false,
       template_description: "",
       created_at: now,
       updated_at: now,
@@ -2531,11 +2972,40 @@ export class WasmCamBackend {
     await this._ensureLibraryMigrated();
     const rec = await this._idbGet(IDB_STORE_PROJECTS, projectId);
     if (!rec) {
-      throw new Error(`Project "${projectId}" not found.`);
+      const exampleEntry = await this._findExampleEntry(projectId);
+      if (!exampleEntry) {
+        throw new Error(`Project "${projectId}" not found.`);
+      }
+      const bundle = await this._fetchExampleBundle(exampleEntry);
+      const proj = bundle.project;
+      const savedTools = await this._idbGet(IDB_STORE_KV, KV_TOOLS_KEY);
+      if (Array.isArray(savedTools) && savedTools.length > 0 && (!Array.isArray(proj.tools) || proj.tools.length === 0)) {
+        proj.tools = savedTools;
+      }
+      await this._applyWorkspaceAssets(proj, {
+        reliefAssets: bundle.reliefAssets,
+        overlayAssets: bundle.overlayAssets,
+        anisoImageBAssets: bundle.anisoImageBAssets,
+        anisoOpAssets: bundle.anisoOpAssets,
+        clearMissing: true,
+      });
+      await this._idbPut(IDB_STORE_KV, KV_ACTIVE_PROJECT_ID_KEY, exampleEntry.id);
+      this._cachedProject = proj;
+      await this._idbPut(IDB_STORE_KV, KV_PROJECT_KEY, proj);
+      return {
+        ok: true,
+        project: proj,
+        meta: summarizeProjectMeta(exampleEntry),
+        asset_status: await this.getAssetStatus(),
+        active_project_id: exampleEntry.id,
+      };
     }
+
     const proj = deepCloneJson(rec.project);
     proj.project_id = rec.id;
     proj.name = rec.name || proj.name;
+    proj.folder = normalizeFolderPath(rec.folder ?? proj.folder ?? "");
+    proj.is_example = false;
     proj.is_template = Boolean(rec.is_template);
     proj.template_description = String(rec.template_description || "");
 
@@ -2569,11 +3039,25 @@ export class WasmCamBackend {
       }
     }
 
-    await this._applyWorkspaceAssets(proj, { reliefAssets, overlayAssets, clearMissing: true });
+    const anisoImageBAssets = {};
+    for (const side of ["obverse", "reverse"]) {
+      const bBytes = await this._readRawAssetKey(this._projAssetKey(rec.id, `aniso_b_${side}`)).catch(() => null);
+      const bMeta = await this._idbGet(IDB_STORE_ASSETS, this._projAssetKey(rec.id, `aniso_b_${side}:meta`)).catch(() => null);
+      if (bMeta || (bBytes && bBytes.byteLength > 0)) {
+        anisoImageBAssets[side] = {
+          bytes: bBytes,
+          meta: bMeta,
+          filename: bMeta?.filename || proj?.[side]?.aniso_image_b_filename || `${side}_aniso_b.png`,
+        };
+      }
+    }
+
+    await this._applyWorkspaceAssets(proj, { reliefAssets, overlayAssets, anisoImageBAssets, clearMissing: true });
     await this._idbPut(IDB_STORE_KV, KV_ACTIVE_PROJECT_ID_KEY, rec.id);
     await this.saveProject(proj);
 
     return {
+      ok: true,
       project: proj,
       meta: summarizeProjectMeta(rec),
       asset_status: await this.getAssetStatus(),
@@ -2581,8 +3065,11 @@ export class WasmCamBackend {
     };
   }
 
-  async updateProjectMeta(projectId, { name, isTemplate, templateDescription } = {}) {
+  async updateProjectMeta(projectId, { name, isTemplate, templateDescription, folder } = {}) {
     await this._ensureLibraryMigrated();
+    if (await this._findExampleEntry(projectId)) {
+      throw new Error("Built-in showcase examples are read-only.");
+    }
     const rec = await this._idbGet(IDB_STORE_PROJECTS, projectId);
     if (!rec) {
       throw new Error(`Project "${projectId}" not found.`);
@@ -2600,6 +3087,10 @@ export class WasmCamBackend {
       rec.template_description = String(templateDescription);
       if (rec.project) rec.project.template_description = rec.template_description;
     }
+    if (folder !== undefined) {
+      rec.folder = normalizeFolderPath(folder);
+      if (rec.project) rec.project.folder = rec.folder;
+    }
     rec.updated_at = new Date().toISOString();
     await this._idbPutRecord(IDB_STORE_PROJECTS, rec);
 
@@ -2608,24 +3099,66 @@ export class WasmCamBackend {
       this._cachedProject.name = rec.name;
       this._cachedProject.is_template = rec.is_template;
       this._cachedProject.template_description = rec.template_description;
+      this._cachedProject.folder = normalizeFolderPath(rec.folder || "");
       await this._idbPut(IDB_STORE_KV, KV_PROJECT_KEY, this._cachedProject);
     }
 
     return { meta: summarizeProjectMeta(rec), project: rec.project };
   }
 
-  async duplicateProject(projectId, name = null) {
+  async duplicateProject(projectId, name = null, { folder = null } = {}) {
     await this._ensureLibraryMigrated();
     const src = await this._idbGet(IDB_STORE_PROJECTS, projectId);
     if (!src) {
-      throw new Error(`Project "${projectId}" not found.`);
+      const exampleEntry = await this._findExampleEntry(projectId);
+      if (!exampleEntry) {
+        throw new Error(`Project "${projectId}" not found.`);
+      }
+      const bundle = await this._fetchExampleBundle(exampleEntry);
+      const now = new Date().toISOString();
+      const newName = (name && String(name).trim()) || `${exampleEntry.name} (Copy)`;
+      const newId = generateProjectId(newName);
+      const targetFolder = folder !== null && folder !== undefined ? normalizeFolderPath(folder) : "";
+      const cloned = deepCloneJson(bundle.project);
+      cloned.project_id = newId;
+      cloned.name = newName;
+      cloned.folder = targetFolder;
+      cloned.is_example = false;
+      cloned.is_template = false;
+      cloned.template_description = "";
+
+      const stored = await this._storeBundleAssetsToProject(newId, bundle);
+      const rec = {
+        id: newId,
+        name: newName,
+        folder: targetFolder,
+        is_template: false,
+        is_example: false,
+        template_description: "",
+        created_at: now,
+        updated_at: now,
+        blank_diameter_mm: Number(cloned.blank?.diameter ?? 40.0),
+        has_obverse_asset: stored.has_obverse_asset,
+        has_reverse_asset: stored.has_reverse_asset,
+        project: cloned,
+        asset_meta: stored.asset_meta,
+        overlay_keys: stored.overlay_keys,
+      };
+      await this._idbPutRecord(IDB_STORE_PROJECTS, rec);
+      return { meta: summarizeProjectMeta(rec) };
     }
     const now = new Date().toISOString();
     const newName = (name && String(name).trim()) || `${src.name} (Copy)`;
     const newId = generateProjectId(newName);
+    const targetFolder =
+      folder !== null && folder !== undefined
+        ? normalizeFolderPath(folder)
+        : normalizeFolderPath(src.folder ?? src.project?.folder ?? "");
     const cloned = deepCloneJson(src.project);
     cloned.project_id = newId;
     cloned.name = newName;
+    cloned.folder = targetFolder;
+    cloned.is_example = false;
     cloned.is_template = false;
     cloned.template_description = "";
 
@@ -2633,7 +3166,9 @@ export class WasmCamBackend {
     const rec = {
       id: newId,
       name: newName,
+      folder: targetFolder,
       is_template: false,
+      is_example: false,
       template_description: "",
       created_at: now,
       updated_at: now,
@@ -2650,6 +3185,9 @@ export class WasmCamBackend {
 
   async deleteProject(projectId) {
     await this._ensureLibraryMigrated();
+    if (await this._findExampleEntry(projectId)) {
+      throw new Error("Built-in showcase examples cannot be deleted.");
+    }
     const rec = await this._idbGet(IDB_STORE_PROJECTS, projectId);
     if (rec) {
       await this._deleteProjectAssets(projectId, rec);
@@ -2673,6 +3211,8 @@ export class WasmCamBackend {
     const newId = generateProjectId(cleanName);
     project.project_id = newId;
     project.name = cleanName;
+    project.folder = normalizeFolderPath(project.folder || "");
+    project.is_example = false;
     project.is_template = Boolean(project.is_template);
     project.template_description = String(project.template_description || "");
 
@@ -2712,7 +3252,9 @@ export class WasmCamBackend {
     const rec = {
       id: newId,
       name: cleanName,
+      folder: project.folder,
       is_template: project.is_template,
+      is_example: false,
       template_description: project.template_description,
       created_at: now,
       updated_at: now,
@@ -2822,6 +3364,7 @@ export class WasmCamBackend {
           name: meta.name,
           isTemplate: Boolean(meta.is_template),
           templateDescription: String(meta.template_description || ""),
+          folder: normalizeFolderPath(meta.folder || ""),
         });
       }
       importedCount++;

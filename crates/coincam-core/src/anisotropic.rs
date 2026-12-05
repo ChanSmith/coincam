@@ -57,8 +57,8 @@ fn default_sunburst() -> String {
 fn default_brightness() -> String {
     "brightness".to_string()
 }
-fn default_adaptive_interleaved() -> String {
-    "adaptive_interleaved".to_string()
+fn default_aniso_flip_mode() -> String {
+    "smooth_blend".to_string()
 }
 fn default_0_50_f64() -> f64 {
     0.50
@@ -70,7 +70,7 @@ fn default_0_08_f32() -> f32 {
 /// Configuration for `compute_two_image_flip_field` (used by PyO3 & WASM JSON bindings).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct TwoImageFlipConfig {
-    #[serde(default = "default_adaptive_interleaved", alias = "aniso_flip_mode")]
+    #[serde(default = "default_aniso_flip_mode", alias = "aniso_flip_mode")]
     pub flip_mode: String,
     #[serde(default = "default_0_50_f64", alias = "aniso_flip_cell_mm")]
     pub cell_mm: f64,
@@ -87,7 +87,7 @@ pub struct TwoImageFlipConfig {
 impl Default for TwoImageFlipConfig {
     fn default() -> Self {
         Self {
-            flip_mode: default_adaptive_interleaved(),
+            flip_mode: default_aniso_flip_mode(),
             cell_mm: 0.50,
             angle_a_deg: 0.0,
             angle_b_deg: 90.0,
@@ -697,7 +697,7 @@ pub fn compute_two_image_flip_field(
         delta_ba += PI;
     }
 
-    let is_smooth = flip_mode == "smooth_blend";
+    let is_smooth = flip_mode != "adaptive_interleaved";
     let mut theta = vec![fallback_theta; n];
     let mut out_mask = vec![0_u8; n];
     let mut combined_lum = vec![0.0_f32; n];

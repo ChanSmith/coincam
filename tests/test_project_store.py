@@ -16,7 +16,7 @@ from PIL import Image
 
 from coincam import server
 from coincam.models import CoinProject, OverlayLayer
-from coincam.project_store import ProjectStore
+from coincam.project_store import ProjectStore, normalize_folder_path
 
 
 def _make_png_bytes(width: int = 16, height: int = 16, fill: int = 180) -> bytes:
@@ -32,8 +32,9 @@ def isolated_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Isolate server.SESSION and server.project_store inside tmp_path so real cache/projects are never touched."""
     cache_dir = tmp_path / "cache"
     projects_dir = tmp_path / "projects"
+    examples_dir = tmp_path / "examples"
     session = server.WorkspaceSession(cache_dir=cache_dir, persist=True)
-    store = ProjectStore(projects_dir=projects_dir)
+    store = ProjectStore(projects_dir=projects_dir, examples_dir=examples_dir)
     monkeypatch.setattr(server, "SESSION", session)
     monkeypatch.setattr(server, "project_store", store)
     client = TestClient(server.app)
@@ -88,7 +89,7 @@ def test_non_destructive_cache_migration(tmp_path: Path):
 
     before_files = {p.name: p.read_bytes() for p in cache_dir.iterdir() if p.is_file()}
 
-    store = ProjectStore(projects_dir)
+    store = ProjectStore(projects_dir, examples_dir=tmp_path / "examples")
     migrated = store.migrate_cache_if_needed(cache_dir)
     assert migrated is not None
     assert migrated["name"] == "Legacy Dragon Coin"
@@ -116,7 +117,7 @@ def test_non_destructive_cache_migration(tmp_path: Path):
 
 
 def test_store_crud_and_ordering(tmp_path: Path):
-    store = ProjectStore(tmp_path / "projects")
+    store = ProjectStore(tmp_path / "projects", examples_dir=tmp_path / "examples")
     assert store.list_projects() == []
 
     p1 = CoinProject(name="First Medallion")
@@ -181,7 +182,7 @@ def test_store_crud_and_ordering(tmp_path: Path):
 
 
 def test_templates_direct_edit_and_clone_with_or_without_assets(tmp_path: Path):
-    store = ProjectStore(tmp_path / "projects")
+    store = ProjectStore(tmp_path / "projects", examples_dir=tmp_path / "examples")
     png_obv = _make_png_bytes(fill=150)
     png_ov = _make_png_bytes(fill=90)
 
@@ -269,7 +270,7 @@ def test_templates_direct_edit_and_clone_with_or_without_assets(tmp_path: Path):
 
 
 def test_library_backup_zip_export_and_import(tmp_path: Path):
-    src_store = ProjectStore(tmp_path / "src_projects")
+    src_store = ProjectStore(tmp_path / "src_projects", examples_dir=tmp_path / "no_examples")
     png = _make_png_bytes(fill=200)
 
     p1 = CoinProject(name="Export Coin 1")
@@ -293,7 +294,7 @@ def test_library_backup_zip_export_and_import(tmp_path: Path):
     assert zipfile.is_zipfile(io.BytesIO(zip_bytes))
 
     # Import into fresh store
-    dst_store = ProjectStore(tmp_path / "dst_projects")
+    dst_store = ProjectStore(tmp_path / "dst_projects", examples_dir=tmp_path / "no_examples")
     res1 = dst_store.import_library_zip(zip_bytes)
     assert res1["imported_count"] == 2
     assert len(dst_store.list_projects()) == 2
@@ -334,7 +335,7 @@ def test_fastapi_project_library_endpoints_and_static_root(isolated_api):
     # 2. Empty project list initially
     r_list = client.get("/api/projects")
     assert r_list.status_code == 200
-    assert r_list.json() == {"projects": [], "active_project_id": None}
+    assert r_list.json() == {"projects": [], "folders": [], "active_project_id": None}
 
     # 3. Upload a heightmap into active session, then save as a template
     png = _make_png_bytes(fill=175)
@@ -631,7 +632,7 @@ def test_stale_cross_project_sync_rejected_and_templates_not_auto_overwritten(is
 
 
 def test_store_aniso_images_roundtrip_duplicate_and_template_clone(tmp_path: Path):
-    store = ProjectStore(tmp_path / "projects")
+    store = ProjectStore(tmp_path / "projects", examples_dir=tmp_path / "examples")
     aniso_bytes = _make_png_bytes(fill=111)
     proj = CoinProject(name="Aniso Master")
     proj.obverse.aniso_image_b_filename = "flip_b.png"
@@ -663,3 +664,307 @@ def test_store_aniso_images_roundtrip_duplicate_and_template_clone(tmp_path: Pat
     p_without, m_without, _ = store.create_from_template(meta["id"], name="No Assets", include_assets=False)
     assert m_without["aniso_images"] == {}
     assert p_without.obverse.aniso_image_b_filename is None
+
+
+def test_normalize_folder_path():
+    assert normalize_folder_path(None) == ""
+    assert normalize_folder_path("") == ""
+    assert normalize_folder_path("   ///   ") == ""
+    assert normalize_folder_path("Examples\\Anisotropic") == "Examples/Anisotropic"
+    assert normalize_folder_path(" /Holiday//2026/ ") == "Holiday/2026"
+    assert normalize_folder_path("Examples/../Relief & Shaders/./Sub") == "Examples/Relief & Shaders/Sub"
+    assert normalize_folder_path("../../..") == ""
+    assert normalize_folder_path("Clients/2026!@#$%^*()_+-=Brass") == "Clients/2026_-Brass"
+    assert normalize_folder_path("  Folder   With   Spaces  ") == "Folder With Spaces"
+    long_path = "A" * 80 + "/" + "B" * 80
+    norm_long = normalize_folder_path(long_path)
+    assert len(norm_long) <= 120
+    assert not norm_long.endswith("/")
+
+
+def test_subfolders_create_move_list_duplicate_export_import(tmp_path: Path):
+    src_store = ProjectStore(tmp_path / "src_projects", examples_dir=tmp_path / "no_examples")
+
+    p1 = CoinProject(name="Winter Coin", folder="  Holiday\\2026/Snow  ")
+    m1 = src_store.save_project(p1)
+    assert m1["folder"] == "Holiday/2026/Snow"
+    assert m1["is_example"] is False
+    assert p1.folder == "Holiday/2026/Snow"
+
+    # list_folders includes all parent prefixes
+    assert src_store.list_folders() == [
+        "Holiday",
+        "Holiday/2026",
+        "Holiday/2026/Snow",
+    ]
+
+    # Move project to another subfolder via update_meta
+    moved_proj, moved_meta = src_store.update_meta(m1["id"], folder="Clients/Brass & Copper")
+    assert moved_proj.folder == "Clients/Brass & Copper"
+    assert moved_meta["folder"] == "Clients/Brass & Copper"
+    reloaded_proj, _, reloaded_meta = src_store.load_project(m1["id"])
+    assert reloaded_proj.folder == "Clients/Brass & Copper"
+    assert reloaded_meta["folder"] == "Clients/Brass & Copper"
+    assert src_store.list_folders() == ["Clients", "Clients/Brass & Copper"]
+
+    # Duplicate preserves folder by default, or uses explicit override
+    dup_same = src_store.duplicate_project(m1["id"], new_name="Winter Copy")
+    assert dup_same["folder"] == "Clients/Brass & Copper"
+    dup_moved = src_store.duplicate_project(m1["id"], new_name="Winter Root", folder="")
+    assert dup_moved["folder"] == ""
+
+    # create_from_template preserves folder by default, or uses explicit override
+    _, _, tmpl_same_meta = src_store.create_from_template(m1["id"], name="From Tmpl Same")
+    assert tmpl_same_meta["folder"] == "Clients/Brass & Copper"
+    _, _, tmpl_custom_meta = src_store.create_from_template(
+        m1["id"], name="From Tmpl Custom", folder="Archive/2026"
+    )
+    assert tmpl_custom_meta["folder"] == "Archive/2026"
+
+    # Export / Import ZIP roundtrip preserves folders
+    zip_bytes = src_store.export_library_zip()
+    dst_store = ProjectStore(tmp_path / "dst_projects", examples_dir=tmp_path / "no_examples")
+    imp_res = dst_store.import_library_zip(zip_bytes)
+    assert imp_res["imported_count"] == 5
+    by_name = {p["name"]: p["folder"] for p in dst_store.list_projects()}
+    assert by_name["Winter Coin"] == "Clients/Brass & Copper"
+    assert by_name["Winter Copy"] == "Clients/Brass & Copper"
+    assert by_name["Winter Root"] == ""
+    assert by_name["From Tmpl Same"] == "Clients/Brass & Copper"
+    assert by_name["From Tmpl Custom"] == "Archive/2026"
+
+
+def _seed_example_dir(examples_dir: Path) -> dict[str, bytes]:
+    """Create a realistic isolated built-in example directory inside tmp_path."""
+    ex_id = "example_snowflake_flip"
+    assets_dir = examples_dir / "assets"
+    ex_proj_dir = examples_dir / ex_id
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    ex_proj_dir.mkdir(parents=True, exist_ok=True)
+
+    relief_png = _make_png_bytes(fill=160)
+    overlay_png = _make_png_bytes(fill=90)
+    image_b_png = _make_png_bytes(fill=210)
+
+    (assets_dir / "snowflake.png").write_bytes(relief_png)
+    (assets_dir / "rim_legend.png").write_bytes(overlay_png)
+    (assets_dir / "compass.png").write_bytes(image_b_png)
+
+    ex_proj = server.build_default_project()
+    ex_proj.name = "Snowflake Flip Showcase"
+    ex_proj.project_id = ex_id
+    ex_proj.folder = "Examples/Anisotropic"
+    ex_proj.is_template = True
+    ex_proj.is_example = True
+    ex_proj.template_description = "Two-image directional flip showcase"
+    ex_proj.obverse.surface_mode = "anisotropic"
+    ex_proj.obverse.source_type = "heightmap"
+    ex_proj.obverse.source_filename = "snowflake.png"
+    ex_proj.obverse.aniso_image_b_filename = "compass.png"
+    ex_proj.obverse.func_overlays = [
+        OverlayLayer(
+            id="ov_rim",
+            name="Rim Legend",
+            enabled=True,
+            source_type="image",
+            image_filename="rim_legend.png",
+        )
+    ]
+    (ex_proj_dir / "project.json").write_text(ex_proj.model_dump_json(indent=2), encoding="utf-8")
+
+    manifest = {
+        "version": 1,
+        "examples": [
+            {
+                "id": ex_id,
+                "name": "Snowflake Flip Showcase",
+                "folder": "Examples/Anisotropic",
+                "is_template": True,
+                "is_example": True,
+                "template_description": "Two-image directional flip showcase",
+                "blank_diameter_mm": 40.0,
+                "source_types": {"obverse": "heightmap", "reverse": "procedural"},
+                "project_path": f"{ex_id}/project.json",
+                "assets": {
+                    "relief": {"obverse": "assets/snowflake.png"},
+                    "overlay_images": {"obverse:ov_rim": "assets/rim_legend.png"},
+                    "aniso_images": {"obverse:image_b": "assets/compass.png"},
+                },
+            }
+        ],
+    }
+    (examples_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return {
+        "relief": relief_png,
+        "overlay": overlay_png,
+        "image_b": image_b_png,
+    }
+
+
+def test_builtin_examples_discovery_load_duplicate_and_readonly_guards(tmp_path: Path):
+    projects_dir = tmp_path / "projects"
+    examples_dir = tmp_path / "examples"
+    asset_bytes = _seed_example_dir(examples_dir)
+
+    store = ProjectStore(projects_dir=projects_dir, examples_dir=examples_dir)
+
+    # Listing discovers the built-in example without creating projects_dir
+    listed = store.list_projects()
+    assert not projects_dir.exists()
+    assert len(listed) == 1
+    ex_meta = listed[0]
+    assert ex_meta["id"] == "example_snowflake_flip"
+    assert ex_meta["is_example"] is True
+    assert ex_meta["is_template"] is True
+    assert ex_meta["folder"] == "Examples/Anisotropic"
+    assert ex_meta["has_obverse_asset"] is True
+    assert store.list_folders() == ["Examples", "Examples/Anisotropic"]
+
+    # Loading built-in example returns (CoinProject, assets_manifest) matching load_project shape
+    ex_proj, ex_assets = store.load_example_project("example_snowflake_flip")
+    assert ex_proj.project_id == "example_snowflake_flip"
+    assert ex_proj.is_example is True
+    assert ex_proj.is_template is True
+    assert ex_proj.folder == "Examples/Anisotropic"
+    assert Path(ex_assets["relief"]["obverse"]["path"]).read_bytes() == asset_bytes["relief"]
+    assert Path(ex_assets["overlay_images"]["obverse:ov_rim"]["path"]).read_bytes() == asset_bytes["overlay"]
+    assert Path(ex_assets["aniso_images"]["obverse:image_b"]["path"]).read_bytes() == asset_bytes["image_b"]
+    assert not projects_dir.exists()
+
+    # Read-only guards refuse mutating, overwriting, or deleting built-in examples
+    with pytest.raises(PermissionError):
+        store.update_meta("example_snowflake_flip", name="Hacked")
+    with pytest.raises(PermissionError):
+        store.delete_project("example_snowflake_flip")
+    with pytest.raises(PermissionError):
+        store.save_project(ex_proj, project_id="example_snowflake_flip")
+
+    # Export library ZIP excludes built-in examples
+    empty_zip = store.export_library_zip()
+    with zipfile.ZipFile(io.BytesIO(empty_zip), "r") as zf:
+        lib_manifest = json.loads(zf.read("library_manifest.json").decode("utf-8"))
+        assert lib_manifest["project_ids"] == []
+
+    # Duplicating a built-in example creates an editable user copy in projects/
+    dup_meta = store.duplicate_project("example_snowflake_flip", new_name="My Snowflake")
+    assert dup_meta["id"] != "example_snowflake_flip"
+    assert dup_meta["is_example"] is False
+    assert dup_meta["is_template"] is False
+    assert dup_meta["folder"] == ""
+    dup_proj, dup_assets, _ = store.load_project(dup_meta["id"])
+    assert dup_proj.is_example is False
+    assert Path(dup_assets["relief"]["obverse"]["path"]).read_bytes() == asset_bytes["relief"]
+    assert Path(dup_assets["overlay_images"]["obverse:ov_rim"]["path"]).read_bytes() == asset_bytes["overlay"]
+    assert Path(dup_assets["aniso_images"]["obverse:image_b"]["path"]).read_bytes() == asset_bytes["image_b"]
+
+    # Creating a new project from a built-in example template works with custom folder
+    from_ex_proj, from_ex_assets, from_ex_meta = store.create_from_template(
+        "example_snowflake_flip",
+        name="Custom Folder Copy",
+        include_assets=True,
+        folder="Holiday/2026",
+    )
+    assert from_ex_proj.is_example is False
+    assert from_ex_proj.is_template is False
+    assert from_ex_meta["folder"] == "Holiday/2026"
+    assert Path(from_ex_assets["aniso_images"]["obverse:image_b"]["path"]).read_bytes() == asset_bytes["image_b"]
+
+
+def test_fastapi_subfolders_and_builtin_examples_endpoints(isolated_api):
+    client, session, store = isolated_api
+    asset_bytes = _seed_example_dir(store.examples_dir)
+
+    # 1. GET /api/projects includes built-in example and folders
+    r_list = client.get("/api/projects")
+    assert r_list.status_code == 200
+    body = r_list.json()
+    assert len(body["projects"]) == 1
+    assert body["projects"][0]["id"] == "example_snowflake_flip"
+    assert body["projects"][0]["is_example"] is True
+    assert body["folders"] == ["Examples", "Examples/Anisotropic"]
+
+    # 2. Open built-in example hydrates SESSION with all assets and keeps is_example=True
+    r_open = client.post("/api/projects/example_snowflake_flip/open")
+    assert r_open.status_code == 200
+    opened = r_open.json()
+    assert opened["active_project_id"] == "example_snowflake_flip"
+    assert opened["project"]["is_example"] is True
+    assert opened["project"]["is_template"] is True
+    assert session.assets["obverse"].raw_bytes == asset_bytes["relief"]
+    assert session.overlay_images["obverse:ov_rim"].raw_bytes == asset_bytes["overlay"]
+    assert session.aniso_images["obverse:image_b"].raw_bytes == asset_bytes["image_b"]
+
+    # Auto-sync via POST /api/project must NOT create a user project or overwrite the example
+    tweaked = dict(opened["project"])
+    tweaked["blank"] = dict(tweaked["blank"], diameter=38.0)
+    assert client.post("/api/project", json=tweaked).status_code == 200
+    assert store.list_projects(include_examples=False) == []
+
+    # 3. Direct PATCH / DELETE / in-place POST save on built-in example are rejected with 403
+    assert client.patch("/api/projects/example_snowflake_flip", json={"folder": "Other"}).status_code == 403
+    assert client.delete("/api/projects/example_snowflake_flip").status_code == 403
+    assert (
+        client.post(
+            "/api/projects",
+            json={"project_id": "example_snowflake_flip", "save_as": False},
+        ).status_code
+        == 403
+    )
+
+    # 4. Save As from open example into a user folder creates an editable user copy
+    r_save_as = client.post(
+        "/api/projects",
+        json={"name": "Saved Example Copy", "save_as": True, "folder": "My Coins/2026"},
+    )
+    assert r_save_as.status_code == 200
+    saved = r_save_as.json()
+    saved_id = saved["meta"]["id"]
+    assert saved_id != "example_snowflake_flip"
+    assert saved["meta"]["is_example"] is False
+    assert saved["meta"]["folder"] == "My Coins/2026"
+    assert saved["project"]["is_example"] is False
+    assert saved["project"]["folder"] == "My Coins/2026"
+
+    # 5. PATCH folder moves user project and updates active SESSION
+    r_move = client.patch(f"/api/projects/{saved_id}", json={"folder": "Moved/Brass"})
+    assert r_move.status_code == 200
+    assert r_move.json()["meta"]["folder"] == "Moved/Brass"
+    assert session.project.folder == "Moved/Brass"
+
+    r_root = client.patch(f"/api/projects/{saved_id}", json={"folder": ""})
+    assert r_root.status_code == 200
+    assert r_root.json()["meta"]["folder"] == ""
+    assert session.project.folder == ""
+
+    # 6. Duplicate built-in example into requested folder
+    r_dup = client.post(
+        "/api/projects/example_snowflake_flip/duplicate",
+        json={"name": "Dup Example", "folder": "Holiday/Gifts"},
+    )
+    assert r_dup.status_code == 200
+    assert r_dup.json()["meta"]["is_example"] is False
+    assert r_dup.json()["meta"]["is_template"] is False
+    assert r_dup.json()["meta"]["folder"] == "Holiday/Gifts"
+
+    # 7. New project from built-in example template into requested folder
+    r_new = client.post(
+        "/api/projects/new",
+        json={
+            "name": "New From Example",
+            "template_id": "example_snowflake_flip",
+            "include_assets": True,
+            "folder": "Holiday/Custom",
+        },
+    )
+    assert r_new.status_code == 200
+    assert r_new.json()["meta"]["is_example"] is False
+    assert r_new.json()["meta"]["folder"] == "Holiday/Custom"
+
+    r_list2 = client.get("/api/projects")
+    assert r_list2.status_code == 200
+    folders = r_list2.json()["folders"]
+    assert "Examples" in folders
+    assert "Examples/Anisotropic" in folders
+    assert "Holiday" in folders
+    assert "Holiday/Gifts" in folders
+    assert "Holiday/Custom" in folders
