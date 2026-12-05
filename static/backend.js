@@ -327,7 +327,7 @@ function buildFallbackDefaultOps(prefix) {
   return [
     {
       id: `${prefix}_op0_face`,
-      name: 'Face Blank Top (1/8" Flat)',
+      name: "Face Blank Top",
       enabled: true,
       tool_id: "t1_flat_3175",
       strategy: "face_top",
@@ -356,7 +356,7 @@ function buildFallbackDefaultOps(prefix) {
     },
     {
       id: `${prefix}_op1_rough`,
-      name: 'Bulk Roughing (1/8" Flat)',
+      name: "Bulk Roughing",
       enabled: true,
       tool_id: "t1_flat_3175",
       strategy: "waterline_rough",
@@ -385,7 +385,7 @@ function buildFallbackDefaultOps(prefix) {
     },
     {
       id: `${prefix}_op2_finish`,
-      name: "Spiral Semi/Finish (2.0mm Ball)",
+      name: "Spiral Semi/Finish",
       enabled: true,
       tool_id: "t12_ball_200",
       strategy: "spiral_finish",
@@ -414,7 +414,7 @@ function buildFallbackDefaultOps(prefix) {
     },
     {
       id: `${prefix}_op3_detail`,
-      name: "Rest Micro-Engrave (0.1mm 60°)",
+      name: "Rest Micro-Engrave",
       enabled: true,
       tool_id: "t14_vbit_010_60deg",
       strategy: "rest_detail",
@@ -3116,7 +3116,7 @@ export class WasmCamBackend {
       }
       const bundle = await this._fetchExampleBundle(exampleEntry);
       const now = new Date().toISOString();
-      const newName = (name && String(name).trim()) || `${exampleEntry.name} (Copy)`;
+      const newName = (name && String(name).trim()) || exampleEntry.name;
       const newId = generateProjectId(newName);
       const targetFolder = folder !== null && folder !== undefined ? normalizeFolderPath(folder) : "";
       const cloned = deepCloneJson(bundle.project);
@@ -3148,7 +3148,7 @@ export class WasmCamBackend {
       return { meta: summarizeProjectMeta(rec) };
     }
     const now = new Date().toISOString();
-    const newName = (name && String(name).trim()) || `${src.name} (Copy)`;
+    const newName = (name && String(name).trim()) || src.name;
     const newId = generateProjectId(newName);
     const targetFolder =
       folder !== null && folder !== undefined

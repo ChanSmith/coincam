@@ -56,6 +56,8 @@ def build_snowflake_tile_asset(out_path: Path) -> None:
     """Resize 4096x4096 RGBA snowflake tile to crisp 1024x1024 8-bit grayscale PNG."""
     src = SNOW_DIR / "snowflake-texture-4096x4096-tile-seed-1337.png"
     if not src.exists():
+        if out_path.exists():
+            return
         raise FileNotFoundError(f"Missing source snowflake texture: {src}")
     with Image.open(src) as im:
         if im.mode == "RGBA":
@@ -74,6 +76,8 @@ def build_snowflake_single_asset(out_path: Path) -> None:
     """Copy/optimize 1024x1024 16-bit snowflake heightmap preserving smooth relief depth."""
     src = SNOW_DIR / "snowflake-flake-2-seed-1095314190-heightmap16.png"
     if not src.exists():
+        if out_path.exists():
+            return
         raise FileNotFoundError(f"Missing source snowflake heightmap: {src}")
     with Image.open(src) as im:
         if im.size != (ASSET_SIZE, ASSET_SIZE):
@@ -362,7 +366,7 @@ def _default_reverse() -> SideReliefSetup:
 def _make_face_op(prefix: str = "obv") -> OperationParams:
     return OperationParams(
         id=f"{prefix}_op0_face",
-        name='Face Blank Top (1/8" Flat)',
+        name="Face Blank Top",
         enabled=True,
         tool_id="t1_flat_3175",
         strategy=StrategyType.FACE_TOP,
@@ -463,7 +467,7 @@ def build_all_examples() -> List[Dict[str, Any]]:
         _make_face_op("obv"),
         OperationParams(
             id="obv_op1_pocket",
-            name='Inner Field Pocket (1/8" Flat)',
+            name="Inner Field Pocket",
             enabled=True,
             tool_id="t1_flat_3175",
             strategy=StrategyType.WATERLINE_ROUGH,
@@ -791,7 +795,7 @@ clamp(dome + 0.22 * rays + medallion, 0.0, 1.0)"""
         *_make_relief_ops("obv"),
         OperationParams(
             id="obv_op4_rim_engrave",
-            name="Rim Engrave (0.1mm 60°)",
+            name="Rim Engrave",
             enabled=True,
             tool_id="t14_vbit_010_60deg",
             strategy=StrategyType.RIM_ENGRAVE,

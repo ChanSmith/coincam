@@ -515,7 +515,7 @@ def build_default_operations(prefix: str = "obv") -> List[OperationParams]:
     return [
         OperationParams(
             id=f"{prefix}_op0_face",
-            name='Face Blank Top (1/8" Flat)',
+            name="Face Blank Top",
             enabled=True,
             tool_id="t1_flat_3175",
             strategy=StrategyType.FACE_TOP,
@@ -533,7 +533,7 @@ def build_default_operations(prefix: str = "obv") -> List[OperationParams]:
         ),
         OperationParams(
             id=f"{prefix}_op1_rough",
-            name='Bulk Roughing (1/8" Flat)',
+            name="Bulk Roughing",
             enabled=True,
             tool_id="t1_flat_3175",
             strategy=StrategyType.WATERLINE_ROUGH,
@@ -551,7 +551,7 @@ def build_default_operations(prefix: str = "obv") -> List[OperationParams]:
         ),
         OperationParams(
             id=f"{prefix}_op2_finish",
-            name="Spiral Semi/Finish (2.0mm Ball)",
+            name="Spiral Semi/Finish",
             enabled=True,
             tool_id="t12_ball_200",
             strategy=StrategyType.SPIRAL_FINISH,
@@ -569,7 +569,7 @@ def build_default_operations(prefix: str = "obv") -> List[OperationParams]:
         ),
         OperationParams(
             id=f"{prefix}_op3_detail",
-            name="Rest Micro-Engrave (0.1mm 60°)",
+            name="Rest Micro-Engrave",
             enabled=True,
             tool_id="t14_vbit_010_60deg",
             strategy=StrategyType.REST_DETAIL,

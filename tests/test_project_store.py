@@ -968,3 +968,37 @@ def test_fastapi_subfolders_and_builtin_examples_endpoints(isolated_api):
     assert "Holiday" in folders
     assert "Holiday/Gifts" in folders
     assert "Holiday/Custom" in folders
+
+
+def test_duplicate_project_preserves_exact_name_without_copy_suffix(tmp_path: Path):
+    from coincam.server import build_default_operations, build_default_tools
+
+    examples_dir = tmp_path / "examples"
+    _seed_example_dir(examples_dir)
+    store = ProjectStore(tmp_path / "projects", examples_dir=examples_dir)
+    proj = CoinProject(
+        name="Liberty Medallion",
+        tools=build_default_tools(),
+        operations_obverse=build_default_operations("obv"),
+        operations_reverse=build_default_operations("rev"),
+    )
+    meta = store.save_project(proj)
+
+    # Default operations should have clean, tool-agnostic names
+    for op in proj.operations_obverse:
+        assert "(" not in op.name, f"Unexpected parenthetical tool name in default op: {op.name!r}"
+
+    # Duplicating without new_name keeps exact original name (no "(Copy)")
+    dup_meta = store.duplicate_project(meta["id"])
+    assert dup_meta["id"] != meta["id"]
+    assert dup_meta["name"] == "Liberty Medallion"
+    dup_proj, _, _ = store.load_project(dup_meta["id"])
+    assert dup_proj.name == "Liberty Medallion"
+
+    # Duplicating a built-in example without new_name keeps its exact name too
+    ex_dup = store.duplicate_project("example_snowflake_flip")
+    assert ex_dup["is_example"] is False
+    assert "(Copy)" not in ex_dup["name"]
+    ex_proj, _ = store.load_example_project("example_snowflake_flip")
+    assert ex_dup["name"] == ex_proj.name
+

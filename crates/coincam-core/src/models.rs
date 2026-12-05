@@ -1953,7 +1953,7 @@ pub fn default_operations(prefix: &str) -> Vec<OperationParams> {
     vec![
         OperationParams {
             id: format!("{prefix}_op0_face"),
-            name: "Face Blank Top (1/8\" Flat)".to_string(),
+            name: "Face Blank Top".to_string(),
             enabled: true,
             tool_id: "t1_flat_3175".to_string(),
             strategy: StrategyType::FaceTop,
@@ -1972,7 +1972,7 @@ pub fn default_operations(prefix: &str) -> Vec<OperationParams> {
         },
         OperationParams {
             id: format!("{prefix}_op1_rough"),
-            name: "Bulk Roughing (1/8\" Flat)".to_string(),
+            name: "Bulk Roughing".to_string(),
             enabled: true,
             tool_id: "t1_flat_3175".to_string(),
             strategy: StrategyType::WaterlineRough,
@@ -1991,7 +1991,7 @@ pub fn default_operations(prefix: &str) -> Vec<OperationParams> {
         },
         OperationParams {
             id: format!("{prefix}_op2_finish"),
-            name: "Spiral Semi/Finish (2.0mm Ball)".to_string(),
+            name: "Spiral Semi/Finish".to_string(),
             enabled: true,
             tool_id: "t12_ball_200".to_string(),
             strategy: StrategyType::SpiralFinish,
@@ -2010,7 +2010,7 @@ pub fn default_operations(prefix: &str) -> Vec<OperationParams> {
         },
         OperationParams {
             id: format!("{prefix}_op3_detail"),
-            name: "Rest Micro-Engrave (0.1mm 60°)".to_string(),
+            name: "Rest Micro-Engrave".to_string(),
             enabled: true,
             tool_id: "t14_vbit_010_60deg".to_string(),
             strategy: StrategyType::RestDetail,

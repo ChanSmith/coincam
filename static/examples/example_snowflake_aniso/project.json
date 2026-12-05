@@ -1366,7 +1366,7 @@
   "operations_obverse": [
     {
       "id": "obv_op0_face",
-      "name": "Face Blank Top (1/8\" Flat)",
+      "name": "Face Blank Top",
       "enabled": true,
       "tool_id": "t1_flat_3175",
       "strategy": "face_top",
@@ -1454,7 +1454,7 @@
     },
     {
       "id": "obv_op1_pocket",
-      "name": "Inner Field Pocket (1/8\" Flat)",
+      "name": "Inner Field Pocket",
       "enabled": true,
       "tool_id": "t1_flat_3175",
       "strategy": "waterline_rough",
@@ -1720,7 +1720,7 @@
   "operations_reverse": [
     {
       "id": "rev_op0_face",
-      "name": "Face Blank Top (1/8\" Flat)",
+      "name": "Face Blank Top",
       "enabled": true,
       "tool_id": "t1_flat_3175",
       "strategy": "face_top",
@@ -1808,7 +1808,7 @@
     },
     {
       "id": "rev_op1_rough",
-      "name": "Bulk Roughing (1/8\" Flat)",
+      "name": "Bulk Roughing",
       "enabled": true,
       "tool_id": "t1_flat_3175",
       "strategy": "waterline_rough",
@@ -1896,7 +1896,7 @@
     },
     {
       "id": "rev_op2_finish",
-      "name": "Spiral Semi/Finish (2.0mm Ball)",
+      "name": "Spiral Semi/Finish",
       "enabled": true,
       "tool_id": "t12_ball_200",
       "strategy": "spiral_finish",
@@ -1984,7 +1984,7 @@
     },
     {
       "id": "rev_op3_detail",
-      "name": "Rest Micro-Engrave (0.1mm 60°)",
+      "name": "Rest Micro-Engrave",
       "enabled": true,
       "tool_id": "t14_vbit_010_60deg",
       "strategy": "rest_detail",

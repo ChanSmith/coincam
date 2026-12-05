@@ -2199,7 +2199,7 @@ function duplicateOverlayLayer(layerId) {
     {
       ...orig,
       id: nextOverlayLayerId(s.func_overlays),
-      name: `${orig.name} (Copy)`,
+      name: orig.name,
       params: (orig.params || []).map((p) => ({ ...p })),
       image_filename: null,
     },

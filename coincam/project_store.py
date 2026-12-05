@@ -890,7 +890,7 @@ class ProjectStore:
                 else normalize_folder_path(src_proj.folder)
             )
         dup_proj = src_proj.model_copy(deep=True)
-        dup_proj.name = (new_name or "").strip() or f"{src_proj.name} (Copy)"
+        dup_proj.name = (new_name or "").strip() or src_proj.name
         dup_proj.project_id = None
         dup_proj.is_template = False
         dup_proj.is_example = False

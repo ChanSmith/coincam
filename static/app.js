@@ -411,19 +411,6 @@ function toast(msg, level = "info") {
   showToast(msg, level);
 }
 
-function makeCopyName(rawName) {
-  const base = String(rawName || "Item").trim();
-  const numMatch = base.match(/^(.*?)\s*\(Copy\s+(\d+)\)$/i);
-  if (numMatch) {
-    return `${numMatch[1]} (Copy ${parseInt(numMatch[2], 10) + 1})`;
-  }
-  const simpleMatch = base.match(/^(.*?)\s*\(Copy\)$/i);
-  if (simpleMatch) {
-    return `${simpleMatch[1]} (Copy 2)`;
-  }
-  return `${base} (Copy)`;
-}
-
 function generateUniqueId(prefix, existingItems = []) {
   const used = new Set(existingItems.map((x) => x.id));
   let candidate = "";
@@ -4003,7 +3990,7 @@ function syncRimEngraveOpForSide(sideName) {
     const rimTool = findPreferredRimEngraveTool();
     const newOp = {
       id: autoId,
-      name: "Rim Engrave (0.1mm 60°)",
+      name: "Rim Engrave",
       enabled: true,
       tool_id: rimTool ? rimTool.id : "t14_vbit_010_60deg",
       strategy: "rim_engrave",
@@ -4131,7 +4118,7 @@ function syncAnisoOverlayOpsForSide(sideName) {
         changed = true;
       }
     } else {
-      const newOp = makeAnisoOp(autoRimId, "Anisotropic Rim (Diamond Drag)", "rim_only", 0.10);
+      const newOp = makeAnisoOp(autoRimId, "Anisotropic Engrave (Rim)", "rim_only", 0.10);
       const chIdx = ops.findIndex((o) => o && o.strategy === "chamfer_rim");
       if (chIdx >= 0) ops.splice(chIdx, 0, newOp);
       else ops.push(newOp);
@@ -4169,7 +4156,7 @@ function syncAnisoOverlayOpsForSide(sideName) {
     } else {
       const newOp = makeAnisoOp(
         autoOverlayId,
-        "Anisotropic Overlay (Diamond Drag)",
+        "Anisotropic Engrave (Overlay)",
         targetMask,
         0.25
       );
@@ -4344,7 +4331,7 @@ function syncFacingPassForSide(sideName, faceDepthVal) {
       const cutPreset = getToolCutPreset(flatTool, state.project?.blank?.material_preset);
       faceOp = {
         id: `${prefix}_op0_face`,
-        name: `Face Blank Top (${flatTool ? flatTool.name : "Flat"})`,
+        name: "Face Blank Top",
         enabled: true,
         tool_id: flatTool ? flatTool.id : "t1_flat_3175",
         strategy: "face_top",
@@ -4930,7 +4917,7 @@ function configureFlatAnisotropicOps() {
   if (hasProudRim) {
     const pocketOp = {
       id: `${prefix}_op_pocket`,
-      name: "2. Inner Field Pocket (Flat)",
+      name: "2. Inner Field Pocket",
       enabled: true,
       tool_id: flatTool.id,
       strategy: "waterline_rough",
@@ -7676,7 +7663,6 @@ function renderOperationsList() {
       ];
       const sidePrefix = state.activeSide === "obverse" ? "obv" : "rev";
       copy.id = generateUniqueId(`${sidePrefix}_op`, allOps);
-      copy.name = makeCopyName(op.name);
       ops.splice(idx + 1, 0, copy);
       state.collapsedOps.delete(copy.id);
       syncActiveOpsToOppositeIfLinked();
@@ -8002,7 +7988,6 @@ function buildToolItemElement(t, idx, blankMat) {
     copy.category = curCat;
     const maxNum = state.project.tools.reduce((m, x) => Math.max(m, parseNum(x.tool_number, 0)), 0);
     copy.tool_number = Math.min(99, maxNum + 1);
-    copy.name = makeCopyName(cur.name);
     const insertAt = liveIdx >= 0 ? liveIdx + 1 : state.project.tools.length;
     state.project.tools.splice(insertAt, 0, copy);
     state.collapsedToolGroups.delete(curCat);
@@ -8949,7 +8934,7 @@ function openSaveAsModal({ asTemplate = false } = {}) {
   if (labelEl) labelEl.textContent = asTemplate ? "Template Name" : "Project Name";
   nameInput.value = asTemplate
     ? `${state.project.name || "Coin"} Template`
-    : `${state.project.name || "Coin"} Copy`;
+    : (state.project.name || "Coin");
   if (folderInput) {
     const defaultFolder = state.project.is_example
       ? ""
