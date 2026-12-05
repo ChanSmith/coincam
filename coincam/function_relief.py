@@ -1479,8 +1479,11 @@ def overlay_layer_proxy_setup(side_setup: SideReliefSetup, layer: OverlayLayer) 
     """
     Build a `SideReliefSetup` proxy representing a single `OverlayLayer` so it can reuse
     the exact same evaluation, range-detection, and client-raster pipeline as primary function reliefs.
-    Applies `scale_pct`, `offset_x`, `offset_y`, and `rotate_deg` relative to the inner coin diameter.
+    Applies `scale_pct`, `offset_x`, `offset_y`, and `rotate_deg` relative to the inner coin diameter
+    (or full `2 * r_cut` diameter for `source_type == "text"` / `mask_mode == "rim_only"` so text
+    coordinates match physical coin mm 1:1 on both rim and field).
     """
+    full_cut_span = (layer.source_type == "text") or (layer.mask_mode == "rim_only")
     return SideReliefSetup(
         source_type="function",
         func_mode=layer.mode,
@@ -1499,8 +1502,8 @@ def overlay_layer_proxy_setup(side_setup: SideReliefSetup, layer: OverlayLayer) 
         tile_mirror=bool(layer.tile_mirror),
         z_floor_pct=0.0,
         invert_z=False,
-        add_coin_rim=bool(side_setup.add_coin_rim),
-        rim_width=float(side_setup.rim_width),
+        add_coin_rim=False if full_cut_span else bool(side_setup.add_coin_rim),
+        rim_width=0.0 if full_cut_span else float(side_setup.rim_width),
     )
 
 
@@ -1509,7 +1512,7 @@ def overlay_layer_raster_key(side_setup: SideReliefSetup, layer: OverlayLayer) -
 
 
 def overlay_layer_uses_client_raster(layer: OverlayLayer) -> bool:
-    if layer.source_type == "image":
+    if layer.source_type in ("image", "text"):
         return False
     return layer.mode != "simple" and not (gpu_available() and rust_has("func_eval_grid"))
 
@@ -1598,12 +1601,16 @@ def apply_function_overlay(
     relief_depth = max(float(side_setup.relief_depth), 1e-6)
 
     for layer in layers:
+        if layer.mask_mode == "rim_only" or layer.blend == "anisotropic":
+            # Rim-only layers are composited AFTER the raised coin rim in build_target_surface_z;
+            # Anisotropic blend layers leave target_z completely flat and drive groove orientation instead.
+            continue
         proxy = overlay_layer_proxy_setup(side_setup, layer)
-        if layer.source_type == "image":
+        if layer.source_type in ("image", "text"):
             img = None
             if overlay_images is not None:
                 img = overlay_images.get(layer.id)
-            if img is None:
+            if img is None and layer.source_type == "image":
                 img = overlay_image
             if img is None:
                 continue
@@ -1682,3 +1689,114 @@ def apply_function_overlay(
         cur = np.where(cut_mask, out, np.float32(0.0)).astype(np.float32, copy=False)
 
     return cur
+
+
+def evaluate_anisotropic_overlay_field(
+    base_norm: np.ndarray,
+    grid: Any,
+    side_setup: SideReliefSetup,
+    region_filter: Optional[str] = None,
+    overlay_image: Optional[np.ndarray] = None,
+    overlay_images: Optional[Dict[str, np.ndarray]] = None,
+    clearance_mm: float = 0.0,
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """
+    Evaluate enabled `blend == "anisotropic"` overlay layers (supporting `function`,
+    `image`, and `text` sources with their scale/offset/rotate/tile/range/invert settings)
+    and composite them into `(aniso_scalar_norm: float32[ny, nx], aniso_overlay_mask: uint8[ny, nx])`.
+
+    - When `region_filter` is `None` (side-level preview), combines ALL enabled
+      `blend == "anisotropic"` layers on the side.
+    - When `region_filter == "rim_only"`, selects only `mask_mode == "rim_only"` layers.
+    - When `region_filter == "all"`, selects non-`rim_only` layers.
+    - When `region_filter` is `"field_only"` or `"model_only"`, selects layers with that `mask_mode`.
+
+    Returns `None` if no matching enabled `blend == "anisotropic"` layers exist.
+    """
+    layers = [l for l in side_setup.effective_overlay_layers() if l.blend == "anisotropic"]
+    if not layers:
+        return None
+
+    if region_filter is not None:
+        if region_filter == "rim_only":
+            layers = [l for l in layers if l.mask_mode == "rim_only"]
+        elif region_filter == "all":
+            layers = [l for l in layers if l.mask_mode != "rim_only"]
+        else:
+            layers = [l for l in layers if l.mask_mode == region_filter]
+        if not layers:
+            return None
+
+    orig_base = np.asarray(base_norm, dtype=np.float32)
+    cut_mask = grid.cut_mask
+    has_rim = bool(side_setup.add_coin_rim and float(side_setup.rim_width) > 0.0)
+    r_outer = float(grid.cut_radius)
+    r_inner = max(0.0, r_outer - float(side_setup.rim_width)) if has_rim else r_outer
+    inner_diam = max(1e-3, 2.0 * r_inner)
+    full_diam = max(1e-3, 2.0 * r_outer)
+    eff_clear = max(0.0, float(clearance_mm))
+
+    out_scalar = np.zeros(grid.shape, dtype=np.float32)
+    out_mask = np.zeros(grid.shape, dtype=np.uint8)
+    evaluated_any = False
+
+    for layer in layers:
+        proxy = overlay_layer_proxy_setup(side_setup, layer)
+        if layer.source_type in ("image", "text"):
+            img = None
+            if overlay_images is not None:
+                img = overlay_images.get(layer.id)
+            if img is None and layer.source_type == "image":
+                img = overlay_image
+            if img is None:
+                continue
+            from .geometry import sample_image_relief_transformed
+
+            img_arr = np.asarray(img, dtype=np.float32)
+            if layer.image_invert:
+                img_arr = np.clip(np.float32(1.0) - img_arr, np.float32(0.0), np.float32(1.0))
+            ov = sample_image_relief_transformed(img_arr, grid, setup=proxy)
+        else:
+            base_diam = full_diam if layer.mask_mode == "rim_only" else inner_diam
+            res = function_relief_on_grid(
+                grid.xs,
+                grid.ys,
+                cut_mask,
+                base_diam,
+                proxy,
+                base_z=orig_base,
+                relief_depth_mm=float(side_setup.relief_depth),
+            )
+            if res.errors or res.needs_client_raster:
+                continue
+            ov = res.norm
+
+        ov = np.clip(np.nan_to_num(ov.astype(np.float32, copy=False), nan=0.0), 0.0, 1.0)
+
+        if layer.mask_mode == "rim_only":
+            if has_rim:
+                r_lo = r_inner + eff_clear
+                r_hi = r_outer - eff_clear
+                if r_lo < r_hi:
+                    layer_mask = cut_mask & (grid.radius_map >= r_lo) & (grid.radius_map <= r_hi)
+                else:
+                    layer_mask = np.zeros(grid.shape, dtype=bool)
+            else:
+                layer_mask = np.zeros(grid.shape, dtype=bool)
+        else:
+            base_m = cut_mask & (grid.radius_map < r_inner) if has_rim else cut_mask.copy()
+            thresh = np.float32(layer.field_threshold)
+            if layer.mask_mode == "field_only":
+                layer_mask = base_m & (orig_base <= thresh)
+            elif layer.mask_mode == "model_only":
+                layer_mask = base_m & (orig_base > thresh)
+            else:
+                layer_mask = base_m
+
+        out_scalar = np.where(layer_mask, ov, out_scalar)
+        out_mask = np.where(layer_mask, np.uint8(1), out_mask)
+        evaluated_any = True
+
+    if not evaluated_any:
+        return None
+    return out_scalar.astype(np.float32, copy=False), out_mask.astype(np.uint8, copy=False)

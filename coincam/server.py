@@ -78,12 +78,14 @@ from .toolpath import (
     pack_moves_soa_for_client,
     pack_moves_soa_with_overload,
     plan_operation,
+    sample_aniso_image_b_for_side,
 )
 from .parametric import preview_parametric_curves
 from .project_store import ProjectStore
 from .z1_client import (
     cancel_z1_job,
     compute_gcode_xy_bbox,
+    compute_gcode_xyz_bbox,
     compute_probe_offsets,
     poll_z1_job_status,
     query_z1_status,
@@ -623,6 +625,10 @@ def clone_operations_for_side(
     used_ids: set[str] = set()
 
     for idx, op in enumerate(source_ops):
+        if op.strategy == StrategyType.RIM_ENGRAVE:
+            continue
+        if op.strategy == StrategyType.ANISOTROPIC_ENGRAVE and op.aniso_region_mask == "rim_only":
+            continue
         copied = op.model_copy(deep=True)
         base_id = _strip_side_op_prefix(copied.id) or f"op{idx}"
         cand_id = f"{prefix}_{base_id}"
@@ -809,7 +815,7 @@ def _canonical_side_setup_for_env_sig(side_setup: SideReliefSetup) -> Dict[str, 
         "add_coin_rim": bool(side_setup.add_coin_rim),
         "smoothing_sigma": float(side_setup.smoothing_sigma),
     }
-    if side_setup.surface_mode == "anisotropic":
+    if side_setup.surface_mode == "anisotropic" or side_setup.has_active_anisotropic_overlays():
         d["aniso_mapping_mode"] = side_setup.aniso_mapping_mode
         d["aniso_light_azimuth_deg"] = float(side_setup.aniso_light_azimuth_deg)
         d["aniso_angle_min_deg"] = float(side_setup.aniso_angle_min_deg)
@@ -824,6 +830,19 @@ def _canonical_side_setup_for_env_sig(side_setup: SideReliefSetup) -> Dict[str, 
             d["aniso_relight_specular"] = float(side_setup.aniso_relight_specular)
             d["aniso_relight_shininess"] = float(side_setup.aniso_relight_shininess)
             d["aniso_relight_contrast"] = float(side_setup.aniso_relight_contrast)
+        if side_setup.aniso_mapping_mode == "two_image_flip":
+            d["aniso_flip_mode"] = side_setup.aniso_flip_mode
+            d["aniso_flip_cell_mm"] = float(side_setup.aniso_flip_cell_mm)
+            d["aniso_flip_angle_a_deg"] = float(side_setup.aniso_flip_angle_a_deg)
+            d["aniso_flip_angle_b_deg"] = float(side_setup.aniso_flip_angle_b_deg)
+            d["aniso_flip_dark_thresh"] = float(side_setup.aniso_flip_dark_thresh)
+            d["aniso_flip_skip_dark"] = bool(side_setup.aniso_flip_skip_dark)
+            d["aniso_image_b_filename"] = side_setup.aniso_image_b_filename
+            d["aniso_image_b_scale_pct"] = float(side_setup.aniso_image_b_scale_pct)
+            d["aniso_image_b_offset_x"] = float(side_setup.aniso_image_b_offset_x)
+            d["aniso_image_b_offset_y"] = float(side_setup.aniso_image_b_offset_y)
+            d["aniso_image_b_rotate_deg"] = float(side_setup.aniso_image_b_rotate_deg)
+            d["aniso_image_b_invert"] = bool(side_setup.aniso_image_b_invert)
     if side_setup.tile_input:
         d["tile_mirror"] = bool(side_setup.tile_mirror)
     if side_setup.add_coin_rim:
@@ -871,6 +890,19 @@ def _canonical_side_setup_for_env_sig(side_setup: SideReliefSetup) -> Dict[str, 
                 ld["field_feather"] = float(layer.field_feather)
             if layer.source_type == "image":
                 ld["image_invert"] = bool(layer.image_invert)
+            elif layer.source_type == "text":
+                ld["image_invert"] = bool(layer.image_invert)
+                ld["text_content"] = layer.text_content
+                ld["text_font"] = layer.text_font
+                ld["text_size_mm"] = float(layer.text_size_mm)
+                ld["text_layout"] = layer.text_layout
+                ld["text_arc_radius_mm"] = float(layer.text_arc_radius_mm)
+                ld["text_arc_start_deg"] = float(layer.text_arc_start_deg)
+                ld["text_arc_flip"] = bool(layer.text_arc_flip)
+                ld["text_letter_spacing"] = float(layer.text_letter_spacing)
+                ld["text_bold"] = bool(layer.text_bold)
+                ld["text_italic"] = bool(layer.text_italic)
+                ld["text_bevel_mm"] = float(layer.text_bevel_mm)
             else:
                 ld["mode"] = layer.mode
                 ld["code"] = layer.code
@@ -922,16 +954,16 @@ def _compute_side_env_sig(
         ov_map = overlay_images if overlay_images is not None else SESSION.overlay_images
         layer_fps = []
         for layer in active_overlays:
-            if layer.source_type == "image":
+            if layer.source_type in ("image", "text"):
                 ov_entry = ov_map.get(f"{side}:{layer.id}")
-                if ov_entry is None:
+                if ov_entry is None and layer.source_type == "image":
                     ov_entry = ov_map.get(side)
                 if ov_entry is not None:
                     layer_fps.append(
-                        [layer.id, "image", ov_entry.filename, ov_entry.sha256, ov_entry.width, ov_entry.height]
+                        [layer.id, layer.source_type, ov_entry.filename, ov_entry.sha256, ov_entry.width, ov_entry.height]
                     )
                 else:
-                    layer_fps.append([layer.id, "image", "missing"])
+                    layer_fps.append([layer.id, layer.source_type, "missing"])
             elif fn_relief.overlay_layer_uses_client_raster(layer):
                 ov_key = fn_relief.overlay_layer_raster_key(side_setup, layer)
                 layer_fps.append([layer.id, "raster", ov_key, fn_relief.get_raster(ov_key) is not None])
@@ -944,11 +976,19 @@ def _compute_side_env_sig(
                     ]
                 )
         overlay_fp = layer_fps
+    aniso_b_fp: object = None
+    if side_setup.aniso_mapping_mode == "two_image_flip":
+        b_entry = SESSION.aniso_images.get(f"{side}:image_b")
+        if b_entry is not None:
+            aniso_b_fp = [b_entry.filename, b_entry.sha256, b_entry.width, b_entry.height]
+        else:
+            aniso_b_fp = "missing"
     flip_axis_relevant = (
         side == "reverse" and side_setup.source_type in ("procedural", "mesh")
     )
     payload = {
         "side": side,
+        "aniso_image_b": aniso_b_fp,
         "blank": {
             "diameter": float(proj.blank.diameter),
             "thickness": float(proj.blank.thickness),
@@ -1117,7 +1157,7 @@ def _compute_op_calc_sig(
             "raster_angle_deg": float(op.raster_angle_deg),
             "effective_radial_direction": (
                 resolve_radial_direction(op, blank)
-                if op.strategy in (StrategyType.FACE_TOP, StrategyType.SPIRAL_FINISH, StrategyType.CHAMFER_RIM)
+                if op.strategy in (StrategyType.FACE_TOP, StrategyType.SPIRAL_FINISH, StrategyType.CHAMFER_RIM, StrategyType.RIM_ENGRAVE)
                 else "n/a"
             ),
             "effective_cut_direction": resolve_cut_direction(op, blank),
@@ -1474,6 +1514,7 @@ class WorkspaceSession:
         self.assets: Dict[str, UploadedAsset] = {}
         self.overlay_images: Dict[str, UploadedOverlayImage] = {}
         self.aniso_images: Dict[str, UploadedOverlayImage] = {}
+        self._library_assets_dirty: bool = False
         self.cached_results: Dict[str, List[OperationResult]] = {}
         self.cam_cache: Dict[str, SideCamCache] = {}
         self._gen_cancel_events: Dict[str, threading.Event] = {}
@@ -1735,6 +1776,8 @@ class WorkspaceSession:
         self, sync_tools_library: bool = True, sync_assets: bool = True
     ) -> None:
         with self._lock:
+            if sync_assets:
+                self._library_assets_dirty = True
             _ensure_tool_categories(self.project.tools)
             if sync_tools_library:
                 self._save_tool_library(self.project.tools)
@@ -1943,6 +1986,7 @@ class WorkspaceSession:
             self._global_tools = [t.model_copy(deep=True) for t in self.project.tools]
             self.assets = {}
             self.overlay_images = {}
+            self.aniso_images = {}
 
     def get_asset_status(self) -> Dict[str, Dict]:
         status: Dict[str, Dict] = {}
@@ -2288,13 +2332,26 @@ def get_project() -> CoinProject:
 @app.post("/api/project")
 def update_project(project: CoinProject) -> CoinProject:
     with SESSION._lock:
+        if (
+            SESSION.active_project_id is not None
+            and project.project_id is not None
+            and project.project_id != SESSION.active_project_id
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Stale project update rejected: payload project_id={project.project_id!r} "
+                    f"does not match active_project_id={SESSION.active_project_id!r}."
+                ),
+            )
         _ensure_tool_categories(project.tools)
         if project.project_id is None and SESSION.active_project_id is not None:
             project.project_id = SESSION.active_project_id
-        else:
+        elif project.project_id is not None:
             SESSION.active_project_id = project.project_id
         SESSION.project = project
         SESSION._save_persisted_session(sync_tools_library=True, sync_assets=False)
+        _auto_sync_active_library_project_locked()
         return SESSION.project
 
 
@@ -2728,6 +2785,28 @@ def _hydrate_project_into_session(
             height=int(oh),
         )
 
+    new_aniso: Dict[str, UploadedOverlayImage] = {}
+    for a_key, info in (assets_manifest.get("aniso_images") or {}).items():
+        if not isinstance(info, dict):
+            continue
+        fpath_str = info.get("path")
+        if not fpath_str:
+            continue
+        fpath = Path(fpath_str)
+        if not fpath.exists() or not fpath.is_file():
+            continue
+        a_raw = fpath.read_bytes()
+        a_img = decode_image_to_float_array(a_raw)
+        ah, aw = a_img.shape
+        new_aniso[str(a_key)] = UploadedOverlayImage(
+            filename=info.get("filename") or fpath.name,
+            raw_bytes=a_raw,
+            decoded_img=a_img,
+            sha256=info.get("sha256") or hashlib.sha256(a_raw).hexdigest(),
+            width=int(aw),
+            height=int(ah),
+        )
+
     with SESSION._lock:
         lib_tools = SESSION.get_library_tools()
         default_map = {d.id: d for d in build_default_tools()}
@@ -2742,8 +2821,51 @@ def _hydrate_project_into_session(
         SESSION.active_project_id = proj.project_id
         SESSION.assets = new_assets
         SESSION.overlay_images = new_overlays
+        SESSION.aniso_images = new_aniso
         SESSION.invalidate_side_cache("both")
         SESSION._save_persisted_session(sync_tools_library=True, sync_assets=True)
+        SESSION._library_assets_dirty = False
+
+
+def _collect_session_active_assets_locked() -> Dict[str, Any]:
+    return {
+        "relief": dict(SESSION.assets),
+        "overlay_images": dict(SESSION.overlay_images),
+        "aniso_images": dict(SESSION.aniso_images),
+    }
+
+
+def _auto_sync_active_library_project_locked(force_assets: bool = False) -> None:
+    """Persist active non-template project edits (and dirty assets) back to `projects/<id>/`."""
+    pid = SESSION.active_project_id
+    if not pid or SESSION.project.is_template:
+        return
+    try:
+        proj_dir = project_store._project_dir(pid)
+    except ValueError:
+        return
+    if not (proj_dir / "project.json").exists():
+        return
+    meta_path = proj_dir / "meta.json"
+    if meta_path.exists():
+        try:
+            disk_meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+            if isinstance(disk_meta, dict) and disk_meta.get("is_template"):
+                return
+        except Exception:
+            pass
+    need_assets = bool(force_assets or SESSION._library_assets_dirty)
+    try:
+        project_store.save_project(
+            SESSION.project,
+            project_id=pid,
+            active_assets=_collect_session_active_assets_locked() if need_assets else None,
+            is_template=False,
+        )
+        if need_assets:
+            SESSION._library_assets_dirty = False
+    except Exception:
+        pass
 
 
 class SaveProjectLibraryRequest(BaseModel):
@@ -2796,11 +2918,20 @@ def save_library_project(req: SaveProjectLibraryRequest) -> Dict[str, Any]:
             target_id: Optional[str] = None
         else:
             target_id = req.project_id or proj.project_id or SESSION.active_project_id
+            if (
+                SESSION.active_project_id is not None
+                and target_id is not None
+                and target_id != SESSION.active_project_id
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Stale project save rejected: target project_id={target_id!r} "
+                        f"does not match active_project_id={SESSION.active_project_id!r}."
+                    ),
+                )
 
-        active_assets = {
-            "relief": dict(SESSION.assets),
-            "overlay_images": dict(SESSION.overlay_images),
-        }
+        active_assets = _collect_session_active_assets_locked()
         try:
             meta = project_store.save_project(
                 proj,
@@ -2816,6 +2947,7 @@ def save_library_project(req: SaveProjectLibraryRequest) -> Dict[str, Any]:
             SESSION.project = proj
             SESSION.active_project_id = meta["id"]
             SESSION._save_persisted_session(sync_tools_library=True, sync_assets=False)
+            SESSION._library_assets_dirty = False
 
         return {
             "project": proj.model_dump(),
@@ -3093,8 +3225,16 @@ class PreviewRequest(BaseModel):
 def preview_relief(req: PreviewRequest) -> Dict:
     with SESSION._lock:
         _ensure_tool_categories(req.project.tools)
-        SESSION.project = req.project
-        SESSION._save_persisted_session(sync_tools_library=True, sync_assets=False)
+        is_stale_project = (
+            SESSION.active_project_id is not None
+            and req.project.project_id is not None
+            and req.project.project_id != SESSION.active_project_id
+        )
+        if not is_stale_project:
+            if req.project.project_id is None and SESSION.active_project_id is not None:
+                req.project.project_id = SESSION.active_project_id
+            SESSION.project = req.project
+            SESSION._save_persisted_session(sync_tools_library=True, sync_assets=False)
         asset_status = SESSION.get_asset_status()
     # Cap interactive preview grid spacing to >= 0.08mm so slider updates stay <50ms,
     # while /api/generate-toolpaths uses fine grid spacing (clamped only by MAX_GRID_SIDE).
@@ -3106,7 +3246,7 @@ def preview_relief(req: PreviewRequest) -> Dict:
     grid = create_coin_grid(preview_blank)
     norm = SESSION.get_norm_relief(req.side, grid, project=req.project)
     side_setup = req.project.obverse if req.side == "obverse" else req.project.reverse
-    target_z = build_target_surface_z(norm, grid, side_setup)
+    target_z = build_target_surface_z(norm, grid, side_setup, overlay_images=SESSION._side_overlay_images_map(req.side))
 
     z_b64, w, h = _encode_grid_f32(target_z)
     # Also compute % of interior coin face covered by non-zero relief so UI can report model coverage!
@@ -3154,14 +3294,9 @@ def preview_anisotropic_field(
     side_setup = proj.obverse if side == "obverse" else proj.reverse
     ops = proj.operations_obverse if side == "obverse" else proj.operations_reverse
 
-    target_op: Optional[OperationParams] = None
+    requested_op: Optional[OperationParams] = None
     if op_id:
-        target_op = next((o for o in ops if o.id == op_id), None)
-    if target_op is None:
-        target_op = next(
-            (o for o in ops if o.enabled and o.strategy == StrategyType.ANISOTROPIC_ENGRAVE),
-            None,
-        )
+        requested_op = next((o for o in ops if o.id == op_id), None)
 
     # Cap grid to <= 256x256 for instant interactive preview
     min_dx_for_256 = (float(proj.blank.diameter) + 2.0) / 250.0
@@ -3170,22 +3305,188 @@ def preview_anisotropic_field(
     grid = create_coin_grid(preview_blank, max_grid_side=257)
     norm = SESSION.get_norm_relief(side, grid, project=proj)
 
-    aniso_img_grid: Optional[np.ndarray] = None
-    if target_op is not None and target_op.aniso_source == "image":
-        with SESSION._lock:
-            a_entry = SESSION.aniso_images.get(f"{side}:{target_op.id}")
-        if a_entry is not None:
-            aniso_img_grid = sample_image_relief_transformed(
-                a_entry.decoded_img, grid, setup=side_setup
+    with SESSION._lock:
+        ov_entry = SESSION.overlay_images.get(side)
+        ov_img = ov_entry.decoded_img if ov_entry is not None else None
+        ov_imgs = SESSION._side_overlay_images_map(side)
+        b_entry = SESSION.aniso_images.get(f"{side}:image_b")
+        aniso_img_by_op = {
+            o.id: SESSION.aniso_images.get(f"{side}:{o.id}")
+            for o in ops
+            if o.strategy == StrategyType.ANISOTROPIC_ENGRAVE and o.aniso_source == "image"
+        }
+
+    aniso_img_b_grid: Optional[np.ndarray] = None
+    has_any_two_image_flip = (side_setup.aniso_mapping_mode == "two_image_flip") or any(
+        o.enabled
+        and o.strategy == StrategyType.ANISOTROPIC_ENGRAVE
+        and o.aniso_mapping_mode == "two_image_flip"
+        for o in ops
+    )
+    if has_any_two_image_flip and b_entry is not None:
+        aniso_img_b_grid = sample_aniso_image_b_for_side(b_entry.decoded_img, grid, side_setup)
+
+    has_aniso_overlays = side_setup.has_active_anisotropic_overlays()
+
+    def _eval_op_field(op: OperationParams) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        op_norm = norm
+        op_ov_scalar: Optional[np.ndarray] = None
+        op_ov_mask: Optional[np.ndarray] = None
+        if op.aniso_source == "side_input" and has_aniso_overlays:
+            ov_res = fn_relief.evaluate_anisotropic_overlay_field(
+                op_norm,
+                grid,
+                side_setup,
+                region_filter=op.aniso_region_mask,
+                overlay_image=ov_img,
+                overlay_images=ov_imgs,
+                clearance_mm=float(op.aniso_clearance_mm),
+            )
+            if ov_res is not None:
+                op_ov_scalar, op_ov_mask = ov_res
+
+        if (
+            op_ov_scalar is None
+            and op.aniso_region_mask == "rim_only"
+            and op.aniso_source == "side_input"
+            and side_setup.add_coin_rim
+            and float(side_setup.rim_width) > 0.0
+            and any(
+                l.mask_mode == "rim_only" and l.blend != "anisotropic"
+                for l in side_setup.effective_overlay_layers()
+            )
+        ):
+            from .geometry import _apply_rim_only_overlays_z
+
+            z_rim = _apply_rim_only_overlays_z(
+                np.zeros(grid.shape, dtype=np.float32), grid, side_setup, ov_imgs, 0.0
+            )
+            r_outer_rim = float(grid.cut_radius)
+            r_inner_rim = max(0.0, r_outer_rim - float(side_setup.rim_width))
+            rim_ann = grid.cut_mask & (grid.radius_map >= r_inner_rim) & (grid.radius_map <= r_outer_rim)
+            if np.any(rim_ann):
+                rz = z_rim[rim_ann]
+                rz_lo, rz_hi = float(rz.min()), float(rz.max())
+                if rz_hi - rz_lo > 1e-4:
+                    op_norm = op_norm.copy()
+                    op_norm[rim_ann] = np.clip(
+                        (z_rim[rim_ann] - np.float32(rz_lo)) / np.float32(rz_hi - rz_lo),
+                        0.0,
+                        1.0,
+                    ).astype(np.float32)
+
+        op_img_grid: Optional[np.ndarray] = None
+        if op.aniso_source == "image":
+            a_entry = aniso_img_by_op.get(op.id)
+            if a_entry is not None:
+                op_img_grid = sample_image_relief_transformed(
+                    a_entry.decoded_img, grid, setup=side_setup
+                )
+
+        return compute_anisotropic_field(
+            op_norm,
+            grid,
+            side_setup,
+            op=op,
+            aniso_image_norm=op_img_grid,
+            aniso_image_b_norm=aniso_img_b_grid,
+            aniso_overlay_scalar=op_ov_scalar,
+            aniso_overlay_mask=op_ov_mask,
+            use_overlay_mask_directly=False,
+        )
+
+    if requested_op is not None:
+        theta, mask_u8, lum = _eval_op_field(requested_op)
+        meta_op: Optional[OperationParams] = requested_op
+    else:
+        enabled_aniso_ops = [
+            o for o in ops if o.enabled and o.strategy == StrategyType.ANISOTROPIC_ENGRAVE
+        ]
+        non_rim_ops = [o for o in enabled_aniso_ops if o.aniso_region_mask != "rim_only"]
+        rim_ops = [o for o in enabled_aniso_ops if o.aniso_region_mask == "rim_only"]
+
+        theta = np.zeros(grid.shape, dtype=np.float32)
+        mask_u8 = np.zeros(grid.shape, dtype=np.uint8)
+        lum = np.zeros(grid.shape, dtype=np.float32)
+        has_any_layer = False
+
+        def _composite_layer(
+            l_theta: np.ndarray, l_mask: np.ndarray, l_lum: np.ndarray
+        ) -> None:
+            nonlocal theta, mask_u8, lum, has_any_layer
+            l_active = np.asarray(l_mask, dtype=np.uint8) > 0
+            l_mask_01 = np.where(l_active, np.uint8(1), np.uint8(0)).astype(np.uint8)
+            if not has_any_layer:
+                theta = np.asarray(l_theta, dtype=np.float32).copy()
+                mask_u8 = l_mask_01
+                lum = np.asarray(l_lum, dtype=np.float32).copy()
+                has_any_layer = True
+            else:
+                theta = np.where(l_active, np.asarray(l_theta, dtype=np.float32), theta)
+                lum = np.where(l_active, np.asarray(l_lum, dtype=np.float32), lum)
+                mask_u8 = np.maximum(mask_u8, l_mask_01)
+
+        # 1. Base / inner-field anisotropic texture
+        if non_rim_ops:
+            for op in non_rim_ops:
+                _composite_layer(*_eval_op_field(op))
+        elif side_setup.surface_mode == "anisotropic":
+            _composite_layer(
+                *compute_anisotropic_field(
+                    norm,
+                    grid,
+                    side_setup,
+                    op=None,
+                    aniso_image_b_norm=aniso_img_b_grid,
+                )
             )
 
-    theta, mask_u8, lum = compute_anisotropic_field(
-        norm,
-        grid,
-        side_setup,
-        op=target_op,
-        aniso_image_norm=aniso_img_grid,
-    )
+        # 2. Enabled blend=="anisotropic" overlay layers (rim_only, field_only, model_only, all)
+        if has_aniso_overlays:
+            ov_res = fn_relief.evaluate_anisotropic_overlay_field(
+                norm,
+                grid,
+                side_setup,
+                region_filter=None,
+                overlay_image=ov_img,
+                overlay_images=ov_imgs,
+                clearance_mm=0.0,
+            )
+            if ov_res is not None:
+                ov_scalar, ov_mask = ov_res
+                _composite_layer(
+                    *compute_anisotropic_field(
+                        norm,
+                        grid,
+                        side_setup,
+                        op=None,
+                        aniso_image_b_norm=aniso_img_b_grid,
+                        aniso_overlay_scalar=ov_scalar,
+                        aniso_overlay_mask=ov_mask,
+                        use_overlay_mask_directly=True,
+                    )
+                )
+
+        # 3. Enabled rim_only anisotropic_engrave ops
+        for op in rim_ops:
+            _composite_layer(*_eval_op_field(op))
+
+        # 4. Fallback when side has no anisotropic mode, ops, or overlays
+        if not has_any_layer:
+            theta, mask_u8, lum = compute_anisotropic_field(
+                norm,
+                grid,
+                side_setup,
+                op=None,
+                aniso_image_b_norm=aniso_img_b_grid,
+            )
+
+        if non_rim_ops:
+            meta_op = non_rim_ops[0]
+        elif rim_ops and side_setup.surface_mode != "anisotropic":
+            meta_op = rim_ops[0]
+        else:
+            meta_op = None
 
     h, w = theta.shape
     theta_u8 = np.clip(np.rint(np.mod(theta, math.pi) / math.pi * 255.0), 0, 255).astype(np.uint8)
@@ -3193,13 +3494,13 @@ def preview_anisotropic_field(
     lum_u8 = np.clip(np.rint(np.clip(lum, 0.0, 1.0) * 255.0), 0, 255).astype(np.uint8)
 
     eff_light_az = (
-        float(target_op.aniso_light_azimuth_deg)
-        if (target_op is not None and target_op.aniso_light_azimuth_deg is not None)
+        float(meta_op.aniso_light_azimuth_deg)
+        if (meta_op is not None and meta_op.aniso_light_azimuth_deg is not None)
         else float(side_setup.aniso_light_azimuth_deg)
     )
     eff_mapping_mode = (
-        target_op.aniso_mapping_mode
-        if (target_op is not None and target_op.aniso_mapping_mode)
+        meta_op.aniso_mapping_mode
+        if (meta_op is not None and meta_op.aniso_mapping_mode)
         else side_setup.aniso_mapping_mode
     )
 
@@ -3217,7 +3518,64 @@ def preview_anisotropic_field(
         "surface_mode": side_setup.surface_mode,
         "light_azimuth_deg": eff_light_az,
         "mapping_mode": eff_mapping_mode,
-        "op_id": target_op.id if target_op is not None else None,
+        "op_id": meta_op.id if meta_op is not None else None,
+    }
+
+
+@app.post("/api/upload/aniso-image-b/{side}")
+async def upload_aniso_image_b(
+    side: Literal["obverse", "reverse"],
+    file: UploadFile = File(...),
+) -> Dict:
+    """Upload Image B for Two-Image Directional ('Flip') Anisotropic Coin mode."""
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Uploaded Image B is empty.")
+    fname = file.filename or "aniso_image_b.png"
+    ext = fname.lower().rsplit(".", 1)[-1] if "." in fname else ""
+    if ext not in ("png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"):
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported image type. Upload .png, .jpg, .webp, .bmp, or .tif/.tiff.",
+        )
+    try:
+        decoded_img = decode_image_to_float_array(raw)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to decode Image B: {exc}") from exc
+
+    ih, iw = decoded_img.shape
+    sha = hashlib.sha256(raw).hexdigest()
+    entry = UploadedOverlayImage(
+        filename=fname,
+        raw_bytes=raw,
+        decoded_img=decoded_img,
+        sha256=sha,
+        width=int(iw),
+        height=int(ih),
+    )
+
+    img8 = np.clip(np.flipud(decoded_img) * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    pil_thumb = Image.fromarray(img8, mode="L")
+    pil_thumb.thumbnail((160, 160))
+    buf = io.BytesIO()
+    pil_thumb.save(buf, format="PNG")
+    thumb_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    store_key = f"{side}:image_b"
+    with SESSION._lock:
+        SESSION.aniso_images[store_key] = entry
+        side_setup = SESSION.project.obverse if side == "obverse" else SESSION.project.reverse
+        side_setup.aniso_image_b_filename = fname
+        SESSION.invalidate_side_cache(side)
+        SESSION._save_persisted_session(sync_tools_library=False, sync_assets=True)
+
+    return {
+        "ok": True,
+        "side": side,
+        "filename": fname,
+        "width": int(iw),
+        "height": int(ih),
+        "thumbnail_png_b64": thumb_b64,
     }
 
 
@@ -3372,7 +3730,7 @@ async def upload_relief(
                 if not preserve_settings:
                     setup.offset_x = 0.0
                     setup.offset_y = 0.0
-                    setup.scale_pct = 90.0
+                    setup.scale_pct = 100.0
                     setup.aspect_ratio_x = 1.0
                     setup.rotate_deg = 0.0
                     setup.z_floor_pct = 0.0
@@ -3469,6 +3827,152 @@ async def upload_overlay_image(
     return resp
 
 
+_SYSTEM_FONTS_CACHE: Optional[List[str]] = None
+_FONT_PAREN_RE = re.compile(r"\s*\([^)]*\)\s*$")
+_FONT_STYLE_SUFFIX_RE = re.compile(
+    r"(?:\s+(?:Regular|Bold|Italic|Oblique|Light|Semilight|SemiLight|ExtraLight|Thin|Medium|Semibold|SemiBold|DemiBold|ExtraBold|Heavy))+$",
+    re.IGNORECASE,
+)
+
+
+def _enumerate_system_fonts() -> List[str]:
+    """Enumerate installed OS font family names (Windows Registry + Fonts dir, or fc-list on POSIX)."""
+    global _SYSTEM_FONTS_CACHE
+    if _SYSTEM_FONTS_CACHE is not None:
+        return list(_SYSTEM_FONTS_CACHE)
+
+    seen_lower: Dict[str, str] = {}
+
+    def _add_family(raw_name: str) -> None:
+        cleaned = _FONT_PAREN_RE.sub("", str(raw_name or "")).strip()
+        if not cleaned:
+            return
+        for part in cleaned.split("&"):
+            fam = part.strip()
+            if not fam:
+                continue
+            base = _FONT_STYLE_SUFFIX_RE.sub("", fam).strip()
+            name = base if base else fam
+            if not name or name.startswith("@"):
+                continue
+            key = name.lower()
+            if key not in seen_lower:
+                seen_lower[key] = name
+
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            reg_path = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"
+            for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                try:
+                    with winreg.OpenKey(hive, reg_path) as key:
+                        idx = 0
+                        while True:
+                            try:
+                                val_name, _val_data, _val_type = winreg.EnumValue(key, idx)
+                                _add_family(val_name)
+                                idx += 1
+                            except OSError:
+                                break
+                except OSError:
+                    continue
+        except Exception:
+            pass
+
+        if not seen_lower:
+            win_fonts_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+            if win_fonts_dir.is_dir():
+                for fp in win_fonts_dir.iterdir():
+                    if fp.suffix.lower() in (".ttf", ".otf", ".ttc"):
+                        _add_family(fp.stem.replace("_", " ").replace("-", " "))
+    else:
+        try:
+            import subprocess
+
+            proc = subprocess.run(
+                ["fc-list", ":", "family"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                for line in proc.stdout.splitlines():
+                    for fam in line.split(","):
+                        _add_family(fam)
+        except Exception:
+            pass
+
+        if not seen_lower:
+            for d_str in ("/usr/share/fonts", "/Library/Fonts", str(Path.home() / "Library" / "Fonts")):
+                d = Path(d_str)
+                if d.is_dir():
+                    for fp in d.rglob("*"):
+                        if fp.suffix.lower() in (".ttf", ".otf", ".ttc"):
+                            _add_family(fp.stem.replace("_", " ").replace("-", " "))
+
+    fonts = sorted(seen_lower.values(), key=lambda s: s.lower())
+    _SYSTEM_FONTS_CACHE = fonts
+    return list(fonts)
+
+
+@app.get("/api/system-fonts")
+def list_system_fonts() -> Dict[str, List[str]]:
+    """Return sorted, deduplicated list of installed OS font families."""
+    return {"fonts": _enumerate_system_fonts()}
+
+
+@app.post("/api/upload/overlay-text-raster/{side}/{layer_id}")
+async def upload_overlay_text_raster(
+    side: Literal["obverse", "reverse"],
+    layer_id: str,
+    file: UploadFile = File(...),
+) -> Dict:
+    """Accept a PNG raster uploaded from the browser Canvas text renderer for a Text Overlay layer."""
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Uploaded text overlay raster is empty.")
+    fname = file.filename or f"text_overlay_{layer_id}.png"
+    try:
+        decoded_img = decode_image_to_float_array(raw)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to decode text overlay raster: {exc}") from exc
+
+    ih, iw = decoded_img.shape
+    sha = hashlib.sha256(raw).hexdigest()
+    entry = UploadedOverlayImage(
+        filename=fname,
+        raw_bytes=raw,
+        decoded_img=decoded_img,
+        sha256=sha,
+        width=int(iw),
+        height=int(ih),
+    )
+
+    store_key = f"{side}:{layer_id}"
+    with SESSION._lock:
+        SESSION.overlay_images[store_key] = entry
+        setup = SESSION.project.obverse if side == "obverse" else SESSION.project.reverse
+        for layer in setup.func_overlays:
+            if layer.id == layer_id:
+                layer.source_type = "text"
+                layer.image_filename = fname
+                break
+        SESSION.invalidate_side_cache(side)
+        SESSION._save_persisted_session(sync_tools_library=False, sync_assets=True)
+
+    return {
+        "ok": True,
+        "side": side,
+        "layer_id": layer_id,
+        "filename": fname,
+        "width": int(iw),
+        "height": int(ih),
+        "sha256": sha,
+    }
+
+
 @app.delete("/api/overlay-image")
 def delete_overlay_image(
     side: Literal["obverse", "reverse"] = Query("obverse"),
@@ -3516,7 +4020,7 @@ def reset_procedural(side: Literal["obverse", "reverse", "both"] = Query("both")
             setup.shared_two_sided = False
             setup.offset_x = 0.0
             setup.offset_y = 0.0
-            setup.scale_pct = 90.0
+            setup.scale_pct = 100.0
             setup.aspect_ratio_x = 1.0
             setup.rotate_deg = 0.0
             setup.tile_input = False
@@ -3760,7 +4264,7 @@ def parametric_preview(req: ParametricPreviewRequest) -> Dict:
     grid = create_coin_grid(preview_blank, max_grid_side=240)
     if op.parametric_z_ref == "relief":
         norm_rel = SESSION.get_norm_relief(req.side, grid, project=proj)
-        target_z = build_target_surface_z(norm_rel, grid, side_setup)
+        target_z = build_target_surface_z(norm_rel, grid, side_setup, overlay_images=SESSION._side_overlay_images_map(req.side))
     else:
         target_z = np.full(grid.shape, -float(side_setup.face_depth), dtype=np.float32)
 
@@ -3869,8 +4373,16 @@ def _iter_generate_toolpaths_events(
     try:
         with SESSION._lock:
             _ensure_tool_categories(req.project.tools)
-            SESSION.project = req.project
-            SESSION._save_persisted_session(sync_tools_library=True, sync_assets=False)
+            is_stale_project = (
+                SESSION.active_project_id is not None
+                and req.project.project_id is not None
+                and req.project.project_id != SESSION.active_project_id
+            )
+            if not is_stale_project:
+                if req.project.project_id is None and SESSION.active_project_id is not None:
+                    req.project.project_id = SESSION.active_project_id
+                SESSION.project = req.project
+                SESSION._save_persisted_session(sync_tools_library=True, sync_assets=False)
         proj = req.project
         side_setup = proj.obverse if req.side == "obverse" else proj.reverse
         ops = proj.operations_obverse if req.side == "obverse" else proj.operations_reverse
@@ -3950,7 +4462,9 @@ def _iter_generate_toolpaths_events(
             if cache.fine_target_z is None or cache.fine_norm is None:
                 fine_norm = SESSION.get_norm_relief(req.side, cache.fine_grid, project=proj)
                 cache.fine_norm = fine_norm
-                cache.fine_target_z = build_target_surface_z(fine_norm, cache.fine_grid, side_setup)
+                cache.fine_target_z = build_target_surface_z(
+                    fine_norm, cache.fine_grid, side_setup, overlay_images=SESSION._side_overlay_images_map(req.side)
+                )
             return cache.fine_grid, cache.fine_target_z
 
         def get_rough_env() -> Tuple[CoinGrid, np.ndarray]:
@@ -3959,7 +4473,9 @@ def _iter_generate_toolpaths_events(
             if cache.rough_grid is None or cache.rough_target_z is None:
                 cache.rough_grid = create_coin_grid(rough_blank)
                 rough_norm = SESSION.get_norm_relief(req.side, cache.rough_grid, project=proj)
-                cache.rough_target_z = build_target_surface_z(rough_norm, cache.rough_grid, side_setup)
+                cache.rough_target_z = build_target_surface_z(
+                    rough_norm, cache.rough_grid, side_setup, overlay_images=SESSION._side_overlay_images_map(req.side)
+                )
             return cache.rough_grid, cache.rough_target_z
 
         # Reference grid for viewport bounds (reused from SideCamCache across incremental runs)
@@ -4097,12 +4613,21 @@ def _iter_generate_toolpaths_events(
                 op_stock_in = active_stock.copy()
 
             aniso_img_grid: Optional[np.ndarray] = None
-            if op.strategy == StrategyType.ANISOTROPIC_ENGRAVE and op.aniso_source == "image":
-                aniso_entry = SESSION.aniso_images.get(f"{req.side}:{op.id}")
-                if aniso_entry is not None:
-                    aniso_img_grid = sample_image_relief_transformed(
-                        aniso_entry.decoded_img, op_grid, setup=side_setup
-                    )
+            aniso_img_b_grid: Optional[np.ndarray] = None
+            if op.strategy == StrategyType.ANISOTROPIC_ENGRAVE:
+                if op.aniso_source == "image":
+                    aniso_entry = SESSION.aniso_images.get(f"{req.side}:{op.id}")
+                    if aniso_entry is not None:
+                        aniso_img_grid = sample_image_relief_transformed(
+                            aniso_entry.decoded_img, op_grid, setup=side_setup
+                        )
+                eff_map = op.aniso_mapping_mode or side_setup.aniso_mapping_mode
+                if eff_map == "two_image_flip":
+                    b_entry = SESSION.aniso_images.get(f"{req.side}:image_b")
+                    if b_entry is not None:
+                        aniso_img_b_grid = sample_aniso_image_b_for_side(
+                            b_entry.decoded_img, op_grid, side_setup
+                        )
 
             res = plan_operation(
                 op=op,
@@ -4118,6 +4643,8 @@ def _iter_generate_toolpaths_events(
                 mesh_tris_coin=mesh_tris_coin,
                 norm_relief=cache.fine_norm if op.strategy == StrategyType.ANISOTROPIC_ENGRAVE else None,
                 aniso_image_norm=aniso_img_grid,
+                aniso_image_b_norm=aniso_img_b_grid,
+                overlay_images=SESSION._side_overlay_images_map(req.side) if op.strategy == StrategyType.ANISOTROPIC_ENGRAVE else None,
             )
 
             # Re-check cancellation/superseding AFTER expensive plan_operation completes
@@ -4621,7 +5148,9 @@ def _iter_import_nc_events(
     if cache.fine_target_z is None or cache.fine_norm is None:
         fine_norm = SESSION.get_norm_relief(side, cache.fine_grid, project=proj)
         cache.fine_norm = fine_norm
-        cache.fine_target_z = build_target_surface_z(fine_norm, cache.fine_grid, side_setup)
+        cache.fine_target_z = build_target_surface_z(
+            fine_norm, cache.fine_grid, side_setup, overlay_images=SESSION._side_overlay_images_map(side)
+        )
 
     ref_grid = cache.fine_grid
     ref_target_z = cache.fine_target_z
@@ -4649,7 +5178,9 @@ def _iter_import_nc_events(
         if cache.rough_grid is None or cache.rough_target_z is None:
             cache.rough_grid = create_coin_grid(rough_blank)
             rough_norm = SESSION.get_norm_relief(side, cache.rough_grid, project=proj)
-            cache.rough_target_z = build_target_surface_z(rough_norm, cache.rough_grid, side_setup)
+            cache.rough_target_z = build_target_surface_z(
+                rough_norm, cache.rough_grid, side_setup, overlay_images=SESSION._side_overlay_images_map(side)
+            )
         return cache.rough_grid, cache.rough_target_z
 
     if not cache.target_z_b64 or cache.target_grid_w <= 0 or cache.target_grid_h <= 0:
@@ -4809,12 +5340,21 @@ def _iter_import_nc_events(
                 op_stock_in = active_stock.copy()
 
             aniso_img_grid: Optional[np.ndarray] = None
-            if op.strategy == StrategyType.ANISOTROPIC_ENGRAVE and op.aniso_source == "image":
-                aniso_entry = SESSION.aniso_images.get(f"{side}:{op.id}")
-                if aniso_entry is not None:
-                    aniso_img_grid = sample_image_relief_transformed(
-                        aniso_entry.decoded_img, op_grid, setup=side_setup
-                    )
+            aniso_img_b_grid: Optional[np.ndarray] = None
+            if op.strategy == StrategyType.ANISOTROPIC_ENGRAVE:
+                if op.aniso_source == "image":
+                    aniso_entry = SESSION.aniso_images.get(f"{side}:{op.id}")
+                    if aniso_entry is not None:
+                        aniso_img_grid = sample_image_relief_transformed(
+                            aniso_entry.decoded_img, op_grid, setup=side_setup
+                        )
+                eff_map = op.aniso_mapping_mode or side_setup.aniso_mapping_mode
+                if eff_map == "two_image_flip":
+                    b_entry = SESSION.aniso_images.get(f"{side}:image_b")
+                    if b_entry is not None:
+                        aniso_img_b_grid = sample_aniso_image_b_for_side(
+                            b_entry.decoded_img, op_grid, side_setup
+                        )
 
             res = plan_operation(
                 op=op,
@@ -4830,6 +5370,8 @@ def _iter_import_nc_events(
                 mesh_tris_coin=mesh_tris_coin,
                 norm_relief=cache.fine_norm if op.strategy == StrategyType.ANISOTROPIC_ENGRAVE else None,
                 aniso_image_norm=aniso_img_grid,
+                aniso_image_b_norm=aniso_img_b_grid,
+                overlay_images=SESSION._side_overlay_images_map(side) if op.strategy == StrategyType.ANISOTROPIC_ENGRAVE else None,
             )
             if not SESSION.is_gen_active(side, cancel_event):
                 _commit_import_if_user_cancelled()
@@ -5394,7 +5936,8 @@ def _push_exported_gcode_to_monitor(
 def export_gcode_endpoint(req: ExportGcodeRequest) -> Dict:
     if req.only_cached:
         side_ops = req.project.operations_obverse if req.side == "obverse" else req.project.operations_reverse
-        disabled_ids = {op.id for op in side_ops if not op.enabled}
+        explicit_ids = set(req.selected_op_ids) if req.selected_op_ids is not None else set()
+        disabled_ids = {op.id for op in side_ops if not op.enabled and op.id not in explicit_ids}
         op_results = [r for r in SESSION.cached_results.get(req.side, []) if r.op_id not in disabled_ids]
         if not op_results:
             raise HTTPException(
@@ -5461,7 +6004,8 @@ def export_gcode_endpoint(req: ExportGcodeRequest) -> Dict:
 def download_gcode_bundle(req: ExportGcodeRequest) -> Response:
     if req.only_cached:
         side_ops = req.project.operations_obverse if req.side == "obverse" else req.project.operations_reverse
-        disabled_ids = {op.id for op in side_ops if not op.enabled}
+        explicit_ids = set(req.selected_op_ids) if req.selected_op_ids is not None else set()
+        disabled_ids = {op.id for op in side_ops if not op.enabled and op.id not in explicit_ids}
         op_results = [r for r in SESSION.cached_results.get(req.side, []) if r.op_id not in disabled_ids]
         if not op_results:
             raise HTTPException(
@@ -5537,7 +6081,8 @@ def get_z1_status_endpoint(url: Optional[str] = Query(default=None)) -> Dict[str
 def _prepare_z1_job_submission(req: SendZ1JobRequest):
     if req.only_cached:
         side_ops = req.project.operations_obverse if req.side == "obverse" else req.project.operations_reverse
-        disabled_ids = {op.id for op in side_ops if not op.enabled}
+        explicit_ids = set(req.op_ids) if req.op_ids is not None else set()
+        disabled_ids = {op.id for op in side_ops if not op.enabled and op.id not in explicit_ids}
         op_results = [r for r in SESSION.cached_results.get(req.side, []) if r.op_id not in disabled_ids]
         if not op_results:
             raise HTTPException(
@@ -5563,6 +6108,7 @@ def _prepare_z1_job_submission(req: SendZ1JobRequest):
         zero_at_post_facing_rim=req.zero_at_post_facing_rim,
         z_offset_mm=req.z_offset_mm,
         include_coincam_tags=eff_tags,
+        suppress_probing=(not bool(req.auto_z_probe)),
     )
     if not files:
         raise HTTPException(status_code=400, detail="No selected operations with toolpaths to export.")
@@ -5585,10 +6131,11 @@ def _prepare_z1_job_submission(req: SendZ1JobRequest):
         px = round(float(req.probe_x or 0.0), 4)
         py = round(float(req.probe_y or 0.0), 4)
 
-    xmin, ymin, _xmax, _ymax = compute_gcode_xy_bbox(chosen_file.content)
+    bbox = compute_gcode_xyz_bbox(chosen_file.content)
+    xmin, ymin = bbox["xmin"], bbox["ymin"]
     z_probe_offset_x, z_probe_offset_y = compute_probe_offsets(xmin, ymin, px, py)
     base_url = resolve_z1_monitor_url(req.z1_monitor_url)
-    return chosen_file, nc_bytes, px, py, xmin, ymin, z_probe_offset_x, z_probe_offset_y, base_url
+    return chosen_file, nc_bytes, px, py, xmin, ymin, z_probe_offset_x, z_probe_offset_y, base_url, bbox
 
 
 @app.post("/api/z1/send-job")
@@ -5603,6 +6150,7 @@ def send_z1_job_endpoint(req: SendZ1JobRequest) -> Dict[str, Any]:
         z_probe_offset_x,
         z_probe_offset_y,
         base_url,
+        bbox,
     ) = _prepare_z1_job_submission(req)
 
     result = submit_z1_job(
@@ -5616,6 +6164,7 @@ def send_z1_job_endpoint(req: SendZ1JobRequest) -> Dict[str, Any]:
         z_probe_offset_y=z_probe_offset_y,
         auto_blow=bool(req.auto_blow),
         start=bool(req.start),
+        bbox=bbox,
     )
 
     return {
@@ -5631,6 +6180,7 @@ def send_z1_job_endpoint(req: SendZ1JobRequest) -> Dict[str, Any]:
         "probe_y": py,
         "xmin": xmin,
         "ymin": ymin,
+        "bbox": bbox,
         "z_probe_offset_x": z_probe_offset_x,
         "z_probe_offset_y": z_probe_offset_y,
         "z1_response": result.get("z1_response"),
@@ -5650,6 +6200,7 @@ def send_z1_job_async_endpoint(req: SendZ1JobRequest) -> Dict[str, Any]:
         z_probe_offset_x,
         z_probe_offset_y,
         base_url,
+        bbox,
     ) = _prepare_z1_job_submission(req)
 
     result = start_z1_job_async(
@@ -5663,6 +6214,7 @@ def send_z1_job_async_endpoint(req: SendZ1JobRequest) -> Dict[str, Any]:
         z_probe_offset_y=z_probe_offset_y,
         auto_blow=bool(req.auto_blow),
         start=bool(req.start),
+        bbox=bbox,
     )
 
     return {
@@ -5688,6 +6240,7 @@ def send_z1_job_async_endpoint(req: SendZ1JobRequest) -> Dict[str, Any]:
         "probe_y": py,
         "xmin": xmin,
         "ymin": ymin,
+        "bbox": bbox,
         "z_probe_offset_x": z_probe_offset_x,
         "z_probe_offset_y": z_probe_offset_y,
         "z1_monitor_url": base_url,

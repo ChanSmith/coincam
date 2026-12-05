@@ -1,4 +1,4 @@
-use crate::models::{BlankSetup, SideReliefSetup};
+use crate::models::{BlankSetup, OverlayLayer, SideReliefSetup};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 
 #[cfg(feature = "parallel")]
@@ -1241,6 +1241,180 @@ pub fn build_target_surface_z(
     z_surf
 }
 
+/// Composite a single `mask_mode == "rim_only"` overlay layer directly onto `z_surf`
+/// AFTER the raised coin rim has been built in `build_target_surface_z`.
+///
+/// Restricted strictly to `r >= r_inner && r <= r_blank` (within `grid.cut_mask`),
+/// supporting `"subtract"` (deboss into rim top), `"add"` (emboss on rim),
+/// `"max"`, and `"multiply"`.
+pub fn apply_rim_only_overlay_to_z(
+    z_surf: &mut [f32],
+    ov_vals: &[f32],
+    grid: &CoinGrid,
+    setup: &SideReliefSetup,
+    blend: &str,
+    depth_mm: f64,
+    is_signed: bool,
+) {
+    if blend == "anisotropic" {
+        return;
+    }
+    if !setup.add_coin_rim || setup.rim_width <= 0.0 {
+        return;
+    }
+    let n = z_surf.len();
+    if n == 0 || ov_vals.len() != n || grid.radius_map.len() != n || grid.cut_mask.len() != n {
+        return;
+    }
+    let r_blank = (grid.blank_radius() + 1e-4) as f32;
+    let r_cut = grid.cut_radius();
+    let rim_w = setup.rim_width.max(0.0);
+    let r_inner = (r_cut - rim_w).max(0.0) as f32;
+    let d = depth_mm as f32;
+
+    for idx in 0..n {
+        if !grid.cut_mask[idx] {
+            continue;
+        }
+        let r = grid.radius_map[idx];
+        if r < r_inner || r > r_blank {
+            continue;
+        }
+        let ov = ov_vals[idx];
+        if !ov.is_finite() {
+            continue;
+        }
+        let z = z_surf[idx];
+        z_surf[idx] = match blend {
+            "subtract" => z - ov * d,
+            "max" => z.max(z + ov * d),
+            "multiply" => z - (1.0 - ov) * d,
+            _ => {
+                let delta = if is_signed {
+                    (2.0 * ov - 1.0) * d
+                } else {
+                    ov * d
+                };
+                z + delta
+            }
+        };
+    }
+}
+
+/// Evaluate enabled `blend == "anisotropic"` overlay layers and composite them into
+/// `(aniso_scalar_norm: Vec<f32>, aniso_overlay_mask: Vec<u8>)` for the requested region.
+///
+/// - `region_filter = None`: combines all enabled `blend == "anisotropic"` layers on the side.
+/// - `region_filter = Some("rim_only")`: selects only `mask_mode == "rim_only"` layers.
+/// - `region_filter = Some("all")`: selects all non-`rim_only` layers.
+/// - `region_filter = Some("field_only" | "model_only")`: selects layers with matching `mask_mode`.
+///
+/// `eval_layer(layer, base_radius_mm)` evaluates a single overlay layer into a `[0, 1]` `Vec<f32>`
+/// of length `grid.ny * grid.nx` (supporting function, image, and text sources).
+pub fn evaluate_anisotropic_overlay_field<F>(
+    base_norm: &[f32],
+    grid: &CoinGrid,
+    setup: &SideReliefSetup,
+    region_filter: Option<&str>,
+    clearance_mm: f64,
+    mut eval_layer: F,
+) -> Option<(Vec<f32>, Vec<u8>)>
+where
+    F: FnMut(&OverlayLayer, f64) -> Option<Vec<f32>>,
+{
+    let n = grid.ny * grid.nx;
+    if n == 0 || base_norm.len() != n || grid.cut_mask.len() != n || grid.radius_map.len() != n {
+        return None;
+    }
+
+    let layers: Vec<OverlayLayer> = setup
+        .effective_overlay_layers()
+        .into_iter()
+        .filter(|l| {
+            if l.blend != "anisotropic" {
+                return false;
+            }
+            match region_filter {
+                None => true,
+                Some("rim_only") => l.mask_mode == "rim_only",
+                Some("all") => l.mask_mode != "rim_only",
+                Some(m) => l.mask_mode == m,
+            }
+        })
+        .collect();
+
+    if layers.is_empty() {
+        return None;
+    }
+
+    let has_rim = setup.add_coin_rim && setup.rim_width > 0.0;
+    let r_outer = grid.cut_radius();
+    let r_inner = if has_rim {
+        (r_outer - setup.rim_width).max(0.0)
+    } else {
+        r_outer
+    };
+    let eff_clear = clearance_mm.max(0.0);
+    let r_rim_lo = (r_inner + eff_clear) as f32;
+    let r_rim_hi = (r_outer - eff_clear) as f32;
+    let r_inner_f32 = r_inner as f32;
+
+    let mut out_scalar = vec![0.0_f32; n];
+    let mut out_mask = vec![0_u8; n];
+    let mut evaluated_any = false;
+
+    for layer in &layers {
+        let base_r = if layer.mask_mode == "rim_only" || layer.source_type == "text" {
+            r_outer.max(1.0)
+        } else {
+            r_inner.max(1.0)
+        };
+        let Some(ov_vals) = eval_layer(layer, base_r) else {
+            continue;
+        };
+        if ov_vals.len() != n {
+            continue;
+        }
+
+        let thresh = layer.field_threshold as f32;
+        let is_rim = layer.mask_mode == "rim_only";
+        let is_field = layer.mask_mode == "field_only";
+        let is_model = layer.mask_mode == "model_only";
+
+        for idx in 0..n {
+            if !grid.cut_mask[idx] {
+                continue;
+            }
+            let r = grid.radius_map[idx];
+            let active = if is_rim {
+                has_rim && r_rim_lo < r_rim_hi && r >= r_rim_lo && r <= r_rim_hi
+            } else {
+                let in_inner = !has_rim || r < r_inner_f32;
+                if !in_inner {
+                    false
+                } else if is_field {
+                    base_norm[idx] <= thresh
+                } else if is_model {
+                    base_norm[idx] > thresh
+                } else {
+                    true
+                }
+            };
+            if active {
+                let v = ov_vals[idx];
+                out_scalar[idx] = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+                out_mask[idx] = 1;
+            }
+        }
+        evaluated_any = true;
+    }
+
+    if !evaluated_any {
+        return None;
+    }
+    Some((out_scalar, out_mask))
+}
+
 /// Downsample 2D float32 array cleanly to at most `max_dim` (default 385) and encode as base64 little-endian f32 bytes.
 pub fn encode_grid_f32_b64(
     arr: &[f32],
@@ -1478,5 +1652,141 @@ mod tests {
                 "tiled mirror={mirror}: expected z_floor_pct=40% to reduce active coverage"
             );
         }
+    }
+
+    #[test]
+    fn test_rim_only_overlay_deboss_and_emboss() {
+        let blank = BlankSetup {
+            diameter: 40.0,
+            grid_resolution: 0.5,
+            ..BlankSetup::default()
+        };
+        let grid = create_coin_grid(&blank, MAX_GRID_SIDE);
+        let setup = SideReliefSetup {
+            add_coin_rim: true,
+            rim_width: 2.0,
+            face_depth: 0.2,
+            top_offset: 0.1,
+            relief_depth: 0.8,
+            ..SideReliefSetup::default()
+        };
+        let n = grid.ny * grid.nx;
+        let norm = vec![0.0_f32; n];
+        let base_z = build_target_surface_z(&norm, &grid, &setup);
+
+        // Uniform 1.0 overlay across entire grid
+        let ov = vec![1.0_f32; n];
+        let mut z_deboss = base_z.clone();
+        apply_rim_only_overlay_to_z(&mut z_deboss, &ov, &grid, &setup, "subtract", 0.15, false);
+
+        let mut z_emboss = base_z.clone();
+        apply_rim_only_overlay_to_z(&mut z_emboss, &ov, &grid, &setup, "add", 0.10, false);
+
+        let r_inner = (grid.cut_radius() - setup.rim_width) as f32;
+        let r_blank = grid.blank_radius() as f32;
+        let mut checked_rim = 0usize;
+        let mut checked_inner = 0usize;
+        for idx in 0..n {
+            if !grid.cut_mask[idx] {
+                continue;
+            }
+            let r = grid.radius_map[idx];
+            if r >= r_inner && r <= r_blank + 1e-4 {
+                checked_rim += 1;
+                assert!(
+                    (z_deboss[idx] - (base_z[idx] - 0.15)).abs() < 1e-5,
+                    "rim pixel should be debossed by 0.15mm"
+                );
+                assert!(
+                    (z_emboss[idx] - (base_z[idx] + 0.10)).abs() < 1e-5,
+                    "rim pixel should be embossed by 0.10mm"
+                );
+            } else if r < r_inner - 1e-4 {
+                checked_inner += 1;
+                assert!(
+                    (z_deboss[idx] - base_z[idx]).abs() < 1e-6,
+                    "interior pixel must be untouched by rim_only deboss"
+                );
+                assert!(
+                    (z_emboss[idx] - base_z[idx]).abs() < 1e-6,
+                    "interior pixel must be untouched by rim_only emboss"
+                );
+            }
+        }
+        assert!(checked_rim > 10 && checked_inner > 10);
+    }
+
+    #[test]
+    fn anisotropic_blend_leaves_target_z_flat_and_evaluates_rim_field() {
+        let blank = BlankSetup {
+            diameter: 40.0,
+            thickness: 3.0,
+            rim_margin: 0.0,
+            grid_resolution: 0.5,
+            ..BlankSetup::default()
+        };
+        let grid = create_coin_grid(&blank, 200);
+        let mut layer = OverlayLayer::default();
+        layer.id = "ov_aniso_rim".to_string();
+        layer.enabled = true;
+        layer.source_type = "function".to_string();
+        layer.code = "sin(x)".to_string();
+        layer.blend = "anisotropic".to_string();
+        layer.mask_mode = "rim_only".to_string();
+        layer.depth_mm = 0.2;
+
+        let setup = SideReliefSetup {
+            add_coin_rim: true,
+            rim_width: 2.5,
+            face_depth: 0.2,
+            top_offset: 0.1,
+            relief_depth: 0.8,
+            func_overlays: vec![layer],
+            ..SideReliefSetup::default()
+        };
+        let n = grid.ny * grid.nx;
+        let norm = vec![0.0_f32; n];
+        let base_z = build_target_surface_z(&norm, &grid, &setup);
+
+        // 1. apply_rim_only_overlay_to_z must leave z_surf completely unchanged for blend="anisotropic"
+        let ov_const = vec![1.0_f32; n];
+        let mut z_after = base_z.clone();
+        apply_rim_only_overlay_to_z(&mut z_after, &ov_const, &grid, &setup, "anisotropic", 0.2, false);
+        for idx in 0..n {
+            assert!(
+                (z_after[idx] - base_z[idx]).abs() < 1e-6,
+                "blend=anisotropic must not alter target_z"
+            );
+        }
+
+        // 2. evaluate_anisotropic_overlay_field must produce varying scalar strictly on the rim annulus
+        let res = evaluate_anisotropic_overlay_field(&norm, &grid, &setup, Some("rim_only"), 0.1, |_layer, base_r| {
+            let mut vals = vec![0.0_f32; n];
+            for iy in 0..grid.ny {
+                for ix in 0..grid.nx {
+                    let x_norm = (grid.xs[ix] as f64) / base_r;
+                    vals[iy * grid.nx + ix] = (0.5 + 0.5 * x_norm.sin()) as f32;
+                }
+            }
+            Some(vals)
+        });
+        let (scalar, mask) = res.expect("should evaluate anisotropic rim overlay");
+        let r_inner = (grid.cut_radius() - setup.rim_width + 0.1) as f32;
+        let r_outer = (grid.cut_radius() - 0.1) as f32;
+        let mut active_cnt = 0usize;
+        let mut s_min = f32::INFINITY;
+        let mut s_max = f32::NEG_INFINITY;
+        for idx in 0..n {
+            let r = grid.radius_map[idx];
+            if mask[idx] != 0 {
+                assert!(grid.cut_mask[idx]);
+                assert!(r >= r_inner - 1e-5 && r <= r_outer + 1e-5, "mask pixel outside rim annulus: r={r}");
+                active_cnt += 1;
+                s_min = s_min.min(scalar[idx]);
+                s_max = s_max.max(scalar[idx]);
+            }
+        }
+        assert!(active_cnt > 20, "expected active rim pixels, got {active_cnt}");
+        assert!(s_max - s_min > 0.3, "expected varying scalar on rim, got [{s_min}, {s_max}]");
     }
 }

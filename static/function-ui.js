@@ -9,18 +9,31 @@ const OVERLAY_BLEND_LABELS = {
   max: "Max",
   subtract: "Subtract",
   multiply: "Multiply",
+  anisotropic: "Anisotropic (Flat Shimmer)",
 };
 const OVERLAY_BLEND_SHORT = {
   add: "Add",
   max: "Max",
   subtract: "Sub",
   multiply: "Mul",
+  anisotropic: "Aniso",
 };
 const OVERLAY_MASK_SHORT = {
   all: "All",
   field_only: "Field",
   model_only: "Model",
+  rim_only: "Rim",
 };
+const CURATED_COIN_FONTS = [
+  "Georgia",
+  "Times New Roman",
+  "Garamond",
+  "Cinzel",
+  "Arial Black",
+  "Impact",
+  "Courier New",
+];
+const TEXT_RASTER_SIZE = 1024;
 const PREVIEW_DEBOUNCE_MS = 300;
 
 export const COORDS_FIELDS = ["x", "y", "r", "theta", "x_mm", "y_mm", "r_mm", "R_mm", "tile_ix", "tile_iy", "z", "z_mm"];
@@ -108,6 +121,13 @@ const shared = {
   selectedOverlayLayerId: { obverse: null, reverse: null },
   overlayThumbByKey: {},
   overlayInfoByKey: {},
+  textThumbByKey: {},
+  textInfoByKey: {},
+  textRasterTimers: new Map(),
+  textRasterSeq: new Map(),
+  systemFontsLoaded: false,
+  systemFonts: [],
+  customFonts: [],
 };
 
 function $(id) {
@@ -215,6 +235,17 @@ export function createDefaultOverlayLayer(overrides = {}, existingLayers = []) {
       tile_input: false,
       tile_mirror: false,
       supersample: 1,
+      text_content: "COINCAM",
+      text_font: "Georgia",
+      text_size_mm: 2.2,
+      text_layout: "arc",
+      text_arc_radius_mm: 18.5,
+      text_arc_start_deg: 90.0,
+      text_arc_flip: false,
+      text_letter_spacing: 0.0,
+      text_bold: true,
+      text_italic: false,
+      text_bevel_mm: 0.08,
       ...overrides,
     },
     idx
@@ -226,7 +257,7 @@ export function normalizeOverlayLayer(raw, idx = 0) {
   l.id = typeof l.id === "string" && l.id.trim() ? l.id.trim() : `ov_${idx + 1}`;
   l.name = typeof l.name === "string" && l.name.trim() ? l.name : `Overlay ${idx + 1}`;
   l.enabled = Boolean(l.enabled ?? true);
-  l.source_type = l.source_type === "image" ? "image" : "function";
+  l.source_type = ["function", "image", "text"].includes(l.source_type) ? l.source_type : "function";
   l.image_filename =
     typeof l.image_filename === "string" && l.image_filename.trim() ? l.image_filename : null;
   l.image_invert = Boolean(l.image_invert ?? false);
@@ -235,7 +266,7 @@ export function normalizeOverlayLayer(raw, idx = 0) {
   const fallbackParams =
     l.code === DEFAULT_FUNC_OVERLAY_CODE ? DEFAULT_FUNC_OVERLAY_PARAMS.map((p) => ({ ...p })) : [];
   l.params = normalizeParamList(l.params, fallbackParams);
-  if (!["add", "max", "subtract", "multiply"].includes(l.blend)) l.blend = "add";
+  if (!["add", "max", "subtract", "multiply", "anisotropic"].includes(l.blend)) l.blend = "add";
   const depth = Number(l.depth_mm);
   l.depth_mm = Number.isFinite(depth) ? Math.min(20, Math.max(0, depth)) : 0.15;
   if (!["auto", "unit", "signed", "fit", "custom"].includes(l.range_mode)) l.range_mode = "auto";
@@ -244,7 +275,7 @@ export function normalizeOverlayLayer(raw, idx = 0) {
   l.range_min = Number(l.range_min);
   l.range_max = Number(l.range_max);
   if (!["clamp", "autofit"].includes(l.clamp_mode)) l.clamp_mode = "clamp";
-  const validMaskModes = ["all", "field_only", "model_only"];
+  const validMaskModes = ["all", "field_only", "model_only", "rim_only"];
   let maskMode = validMaskModes.includes(l.mask_mode) ? l.mask_mode : null;
   if (!maskMode) maskMode = l.field_only ? "field_only" : "all";
   l.mask_mode = maskMode;
@@ -264,6 +295,22 @@ export function normalizeOverlayLayer(raw, idx = 0) {
   l.tile_mirror = Boolean(l.tile_mirror ?? false);
   const ss = Number(l.supersample);
   l.supersample = ss === 2 || ss === 4 ? ss : 1;
+  l.text_content = typeof l.text_content === "string" ? l.text_content : "COINCAM";
+  l.text_font = typeof l.text_font === "string" && l.text_font.trim() ? l.text_font.trim() : "Georgia";
+  const tSize = Number(l.text_size_mm);
+  l.text_size_mm = Number.isFinite(tSize) ? Math.min(40, Math.max(0.2, tSize)) : 2.2;
+  l.text_layout = l.text_layout === "straight" ? "straight" : "arc";
+  const tRad = Number(l.text_arc_radius_mm);
+  l.text_arc_radius_mm = Number.isFinite(tRad) ? Math.min(100, Math.max(0.5, tRad)) : 18.5;
+  const tStart = Number(l.text_arc_start_deg);
+  l.text_arc_start_deg = Number.isFinite(tStart) ? Math.min(360, Math.max(-360, tStart)) : 90.0;
+  l.text_arc_flip = Boolean(l.text_arc_flip ?? false);
+  const tSpace = Number(l.text_letter_spacing);
+  l.text_letter_spacing = Number.isFinite(tSpace) ? Math.min(10, Math.max(-2, tSpace)) : 0.0;
+  l.text_bold = l.text_bold === undefined ? true : Boolean(l.text_bold);
+  l.text_italic = Boolean(l.text_italic ?? false);
+  const tBevel = Number(l.text_bevel_mm);
+  l.text_bevel_mm = Number.isFinite(tBevel) ? Math.min(2, Math.max(0, tBevel)) : 0.08;
   return l;
 }
 
@@ -303,7 +350,7 @@ export function normalizeFuncOverlayFields(s) {
       ? DEFAULT_FUNC_OVERLAY_PARAMS.map((p) => ({ ...p }))
       : [];
   s.func_overlay_params = normalizeParamList(s.func_overlay_params, fallbackParams);
-  if (!["add", "max", "subtract", "multiply"].includes(s.func_overlay_blend)) s.func_overlay_blend = "add";
+  if (!["add", "max", "subtract", "multiply", "anisotropic"].includes(s.func_overlay_blend)) s.func_overlay_blend = "add";
   const depth = Number(s.func_overlay_depth_mm);
   s.func_overlay_depth_mm = Number.isFinite(depth) ? Math.min(20, Math.max(0, depth)) : 0.15;
   if (!["auto", "unit", "signed", "fit", "custom"].includes(s.func_overlay_range_mode)) {
@@ -314,7 +361,7 @@ export function normalizeFuncOverlayFields(s) {
   s.func_overlay_range_min = Number(s.func_overlay_range_min);
   s.func_overlay_range_max = Number(s.func_overlay_range_max);
   if (!["clamp", "autofit"].includes(s.func_overlay_clamp_mode)) s.func_overlay_clamp_mode = "clamp";
-  const validMaskModes = ["all", "field_only", "model_only"];
+  const validMaskModes = ["all", "field_only", "model_only", "rim_only"];
   let maskMode = validMaskModes.includes(s.func_overlay_mask_mode) ? s.func_overlay_mask_mode : null;
   if (!maskMode) {
     maskMode = s.func_overlay_field_only ? "field_only" : "all";
@@ -1400,7 +1447,9 @@ function renderOverlayLayerList(s) {
       const isSelected = selected && layer.id === selected.id;
       const maskShort = OVERLAY_MASK_SHORT[layer.mask_mode] || "All";
       const blendShort = OVERLAY_BLEND_SHORT[layer.blend] || "Add";
-      const srcShort = layer.source_type === "image" ? "Img" : "Fn";
+      const srcShort = layer.source_type === "image" ? "Img" : layer.source_type === "text" ? "Txt" : "Fn";
+      const srcTitle =
+        layer.source_type === "image" ? "Texture Image" : layer.source_type === "text" ? "Text" : "Function";
       const rowCls = [
         "func-overlay-layer-row",
         isSelected ? "selected" : "",
@@ -1414,7 +1463,7 @@ function renderOverlayLayerList(s) {
         <span class="ov-layer-pills">
           <span class="ov-pill ov-pill-mask-${esc(layer.mask_mode)}" title="Mask: ${esc(maskShort)}">${esc(maskShort)}</span>
           <span class="ov-pill ov-pill-blend" title="Blend: ${esc(OVERLAY_BLEND_LABELS[layer.blend] || blendShort)}">${esc(blendShort)}</span>
-          <span class="ov-pill ov-pill-src-${esc(layer.source_type)}" title="Source: ${layer.source_type === "image" ? "Texture Image" : "Function"}">${esc(srcShort)}</span>
+          <span class="ov-pill ov-pill-src-${esc(layer.source_type)}" title="Source: ${esc(srcTitle)}">${esc(srcShort)}</span>
         </span>
         <span class="ov-layer-actions">
           <button type="button" class="ov-act-btn" data-layer-up="${esc(layer.id)}" ${idx === 0 ? "disabled" : ""} title="Move layer up">↑</button>
@@ -1425,6 +1474,345 @@ function renderOverlayLayerList(s) {
       </div>`;
     })
     .join("");
+}
+
+// --------------------------------------------------------------------------
+// Text Overlay Rasterizer (1024x1024 offscreen canvas, 1:1 coin mm mapping)
+// --------------------------------------------------------------------------
+function computeCoinRadii(s = activeSide()) {
+  const proj = shared.ctx?.getProject?.();
+  const blank = proj?.blank || {};
+  const rOuter = Math.max(0.5, 0.5 * Number(blank.diameter || 40) - Number(blank.rim_margin || 0));
+  const rimWidth = s?.add_coin_rim ? Math.max(0, Number(s.rim_width || 0)) : 0;
+  const rInner = Math.max(1.0, rOuter - rimWidth);
+  return {
+    rOuter,
+    rInner,
+    rCut: rOuter,
+    rimCenter: Number(((rInner + rOuter) / 2).toFixed(2)),
+    fieldRadius: Number((0.78 * rInner).toFixed(2)),
+  };
+}
+
+function populateSystemFontsDatalist() {
+  const dl = $("systemFontsList");
+  if (!dl) return;
+  const seen = new Set();
+  const ordered = [];
+  const add = (name) => {
+    const clean = String(name || "").trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    ordered.push(clean);
+  };
+  for (const f of shared.customFonts) add(f);
+  for (const f of CURATED_COIN_FONTS) add(f);
+  for (const f of shared.systemFonts) add(f);
+  dl.innerHTML = ordered.map((f) => `<option value="${esc(f)}"></option>`).join("");
+}
+
+async function loadSystemFontsOnce() {
+  if (shared.systemFontsLoaded) return;
+  shared.systemFontsLoaded = true;
+  populateSystemFontsDatalist();
+  try {
+    const b = activeBackend();
+    if (typeof b?.getSystemFonts === "function") {
+      const res = await b.getSystemFonts();
+      if (Array.isArray(res?.fonts) && res.fonts.length > 0) {
+        shared.systemFonts = res.fonts;
+        populateSystemFontsDatalist();
+      }
+    }
+  } catch (_) {
+    // Non-fatal; curated presets + custom font upload remain available
+  }
+}
+
+async function handleCustomFontFile(file) {
+  if (!file) return;
+  if (typeof FontFace !== "function" || typeof document === "undefined" || !document.fonts) {
+    shared.ctx?.showToast?.("Browser FontFace API is unavailable.", "error");
+    return;
+  }
+  try {
+    const buf = await file.arrayBuffer();
+    const rawBase = String(file.name || "CustomFont").replace(/\.[^.]+$/, "").trim();
+    const family = rawBase.replace(/["'\\]/g, "") || "CustomFont";
+    const face = new FontFace(family, buf);
+    const loaded = await face.load();
+    document.fonts.add(loaded);
+    if (!shared.customFonts.includes(family)) {
+      shared.customFonts.unshift(family);
+    }
+    populateSystemFontsDatalist();
+    const fontInput = $("funcOverlayTextFont");
+    if (fontInput) fontInput.value = family;
+    const s = activeSide();
+    const layer = getSelectedOverlayLayer(s);
+    if (s && layer) {
+      layer.text_font = family;
+      scheduleOverlayTextRasterSync(s, layer, { immediate: true });
+    }
+    shared.ctx?.showToast?.(`Loaded custom font: ${family}`, "success");
+  } catch (err) {
+    shared.ctx?.showToast?.(`Failed to load font: ${err?.message || err}`, "error");
+  }
+}
+
+function drawTextLayerGlyphs(ctx, layer, W, H, pxPerMm) {
+  const textRaw = String(layer.text_content ?? "");
+  if (!textRaw.trim()) return;
+  const cx = W * 0.5;
+  const cy = H * 0.5;
+  const fontSizePx = Math.max(4, Number(layer.text_size_mm || 2.2) * pxPerMm);
+  const weight = layer.text_bold ? "bold " : "";
+  const style = layer.text_italic ? "italic " : "";
+  const family = String(layer.text_font || "Georgia").replace(/"/g, "");
+  ctx.font = `${style}${weight}${fontSizePx.toFixed(2)}px "${family}", Georgia, serif`;
+  ctx.fillStyle = "#ffffff";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+
+  const letterSpacingPx = Number(layer.text_letter_spacing || 0) * pxPerMm;
+
+  if (layer.text_layout === "straight") {
+    const lines = textRaw.split(/\r?\n/);
+    const lineHeight = fontSizePx * 1.22;
+    const startY = cy - ((lines.length - 1) * lineHeight) * 0.5;
+    for (let li = 0; li < lines.length; li++) {
+      const line = lines[li];
+      const y = startY + li * lineHeight;
+      if (Math.abs(letterSpacingPx) < 0.05) {
+        ctx.fillText(line, cx, y);
+      } else {
+        const chars = Array.from(line);
+        const advances = chars.map((ch, idx) => {
+          if (idx === 0) return ctx.measureText(ch).width;
+          const pairW = ctx.measureText(chars[idx - 1] + ch).width;
+          const prevW = ctx.measureText(chars[idx - 1]).width;
+          return Math.max(0.5, pairW - prevW);
+        });
+        const totalW =
+          advances.reduce((acc, v) => acc + v, 0) + Math.max(0, chars.length - 1) * letterSpacingPx;
+        let curX = cx - totalW * 0.5;
+        for (let i = 0; i < chars.length; i++) {
+          const w = advances[i];
+          ctx.fillText(chars[i], curX + w * 0.5, y);
+          curX += w + letterSpacingPx;
+        }
+      }
+    }
+    return;
+  }
+
+  // Curved Arc layout (single line; collapse newlines to spaces)
+  const line = textRaw.replace(/\r?\n/g, " ");
+  const chars = Array.from(line);
+  if (chars.length === 0) return;
+
+  const radiusPx = Math.max(8, Number(layer.text_arc_radius_mm || 18.5) * pxPerMm);
+  const advances = chars.map((ch, idx) => {
+    if (idx === 0) return ctx.measureText(ch).width;
+    const pairW = ctx.measureText(chars[idx - 1] + ch).width;
+    const prevW = ctx.measureText(chars[idx - 1]).width;
+    return Math.max(0.5, pairW - prevW);
+  });
+  const totalLen =
+    advances.reduce((acc, v) => acc + v, 0) + Math.max(0, chars.length - 1) * letterSpacingPx;
+  const totalAngle = totalLen / radiusPx;
+
+  // Coin angle: 90° = top (+Y), 270° = bottom (-Y), 0° = right (+X).
+  // Canvas angle (Y down): canvasRad = -coinDeg * PI / 180.
+  const startDeg = Number.isFinite(Number(layer.text_arc_start_deg)) ? Number(layer.text_arc_start_deg) : 90.0;
+  const centerCanvasRad = (-startDeg * Math.PI) / 180.0;
+  const flip = Boolean(layer.text_arc_flip);
+  const dir = flip ? -1 : 1; // top arc goes clockwise (+); bottom upright arc goes CCW (-)
+  let curAngle = centerCanvasRad - dir * (totalAngle * 0.5);
+
+  for (let i = 0; i < chars.length; i++) {
+    const w = advances[i];
+    const halfStep = (w * 0.5) / radiusPx;
+    const charAngle = curAngle + dir * halfStep;
+    const x = cx + radiusPx * Math.cos(charAngle);
+    const y = cy + radiusPx * Math.sin(charAngle);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(flip ? charAngle - Math.PI * 0.5 : charAngle + Math.PI * 0.5);
+    ctx.fillText(chars[i], 0, 0);
+    ctx.restore();
+    curAngle += dir * ((w + letterSpacingPx) / radiusPx);
+  }
+}
+
+async function renderOverlayTextCanvas(layer, s = activeSide()) {
+  if (typeof document === "undefined") return null;
+  const W = TEXT_RASTER_SIZE;
+  const H = TEXT_RASTER_SIZE;
+  const { rCut } = computeCoinRadii(s);
+  const diamMm = Math.max(1.0, 2.0 * rCut);
+  const pxPerMm = W / diamMm;
+
+  const glyphCanvas = document.createElement("canvas");
+  glyphCanvas.width = W;
+  glyphCanvas.height = H;
+  const gctx = glyphCanvas.getContext("2d");
+  if (!gctx) return null;
+  gctx.clearRect(0, 0, W, H);
+  drawTextLayerGlyphs(gctx, layer, W, H, pxPerMm);
+
+  const outCanvas = document.createElement("canvas");
+  outCanvas.width = W;
+  outCanvas.height = H;
+  const ctx = outCanvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return null;
+  ctx.fillStyle = "#000000";
+  ctx.fillRect(0, 0, W, H);
+
+  const bevelMm = Math.max(0, Number(layer.text_bevel_mm) || 0);
+  const bevelPx = Math.min(24, bevelMm * pxPerMm);
+  if (bevelPx > 0.35) {
+    // Smooth multi-ring bevel ramp: wide soft wall + mid transition + crisp plateau
+    ctx.save();
+    ctx.filter = `blur(${bevelPx.toFixed(2)}px)`;
+    ctx.globalAlpha = 0.50;
+    ctx.drawImage(glyphCanvas, 0, 0);
+    ctx.filter = `blur(${(bevelPx * 0.45).toFixed(2)}px)`;
+    ctx.globalAlpha = 0.75;
+    ctx.drawImage(glyphCanvas, 0, 0);
+    ctx.filter = "none";
+    ctx.globalAlpha = 1.0;
+    ctx.drawImage(glyphCanvas, 0, 0);
+    ctx.restore();
+  } else {
+    ctx.drawImage(glyphCanvas, 0, 0);
+  }
+
+  const imgData = ctx.getImageData(0, 0, W, H).data;
+  const float32 = new Float32Array(W * H);
+  for (let i = 0; i < W * H; i++) {
+    float32[i] = imgData[i * 4] / 255.0;
+  }
+
+  const pngBlob = await new Promise((resolve) => {
+    outCanvas.toBlob((blob) => resolve(blob), "image/png");
+  });
+
+  // Compact 160x160 thumbnail for sidebar preview
+  const thumbCanvas = document.createElement("canvas");
+  thumbCanvas.width = 160;
+  thumbCanvas.height = 160;
+  const tctx = thumbCanvas.getContext("2d");
+  let thumbUrl = null;
+  if (tctx) {
+    tctx.drawImage(outCanvas, 0, 0, 160, 160);
+    // Subtle circular coin rim guide on thumbnail only (not in exported raster!)
+    const { rInner, rOuter } = computeCoinRadii(s);
+    const scaleT = 80 / Math.max(0.5, rOuter);
+    tctx.strokeStyle = "rgba(255, 200, 80, 0.35)";
+    tctx.lineWidth = 1;
+    tctx.beginPath();
+    tctx.arc(80, 80, Math.max(2, rInner * scaleT), 0, Math.PI * 2);
+    tctx.stroke();
+    thumbUrl = thumbCanvas.toDataURL("image/png");
+  }
+
+  return {
+    width: W,
+    height: H,
+    diamMm,
+    float32,
+    pngBlob,
+    thumbUrl,
+  };
+}
+
+function updateOverlayTextUI(s) {
+  if (!s) return;
+  const layer = getSelectedOverlayLayer(s);
+  if (!layer || layer.source_type !== "text") return;
+  const sideName = activeSideName();
+  const cacheKey = overlayCacheKey(sideName, layer.id);
+  const thumb = $("funcOverlayTextThumb");
+  if (thumb) {
+    const src = shared.textThumbByKey[cacheKey] || null;
+    if (src) {
+      thumb.src = src;
+      thumb.style.visibility = "visible";
+    } else {
+      thumb.removeAttribute("src");
+      thumb.style.visibility = "hidden";
+    }
+  }
+  const infoEl = $("funcOverlayTextInfo");
+  if (infoEl) {
+    const { rOuter } = computeCoinRadii(s);
+    infoEl.textContent =
+      shared.textInfoByKey[cacheKey] ||
+      `${TEXT_RASTER_SIZE}×${TEXT_RASTER_SIZE} px · Ø${(2 * rOuter).toFixed(1)} mm (1:1)`;
+  }
+}
+
+function scheduleOverlayTextRasterSync(s, layer, { immediate = false } = {}) {
+  if (!s || !layer || layer.source_type !== "text") return;
+  const sideName = activeSideName();
+  const layerId = layer.id;
+  const cacheKey = overlayCacheKey(sideName, layerId);
+
+  const prevTimer = shared.textRasterTimers.get(cacheKey);
+  if (prevTimer) {
+    clearTimeout(prevTimer);
+    shared.textRasterTimers.delete(cacheKey);
+  }
+
+  const run = async () => {
+    shared.textRasterTimers.delete(cacheKey);
+    const seq = (shared.textRasterSeq.get(cacheKey) || 0) + 1;
+    shared.textRasterSeq.set(cacheKey, seq);
+
+    try {
+      const rendered = await renderOverlayTextCanvas(layer, s);
+      if (!rendered) return;
+      if (shared.textRasterSeq.get(cacheKey) !== seq) return;
+
+      if (rendered.thumbUrl) {
+        shared.textThumbByKey[cacheKey] = rendered.thumbUrl;
+      }
+      shared.textInfoByKey[cacheKey] = `${rendered.width}×${rendered.height} px · Ø${rendered.diamMm.toFixed(1)} mm (1:1)`;
+      if (activeSideName() === sideName && getSelectedOverlayLayer(activeSide())?.id === layerId) {
+        updateOverlayTextUI(s);
+      }
+
+      const b = activeBackend();
+      if (typeof b?.uploadOverlayTextRaster === "function" && rendered.pngBlob) {
+        const res = await b.uploadOverlayTextRaster(
+          sideName,
+          layerId,
+          rendered.pngBlob,
+          rendered.float32,
+          rendered.width,
+          rendered.height
+        );
+        if (shared.textRasterSeq.get(cacheKey) !== seq) return;
+        layer.image_filename = res?.filename || `${sideName}_${layerId}_text.png`;
+        try {
+          shared.ctx?.onOverlayChange?.({ refreshRelief: Boolean(layer.enabled) });
+        } catch (_) {
+          // ignore host refresh errors
+        }
+      }
+    } catch (err) {
+      shared.ctx?.showToast?.(`Text overlay raster sync failed: ${err?.message || err}`, "error");
+    }
+  };
+
+  if (immediate) {
+    run();
+  } else {
+    shared.textRasterTimers.set(cacheKey, setTimeout(run, 180));
+  }
 }
 
 function updateOverlayImageUI(s) {
@@ -1487,15 +1875,25 @@ function updateOverlayImageUI(s) {
 }
 
 function syncOverlaySourcePanels(layer) {
-  const isImage = layer?.source_type === "image";
+  const srcType = layer?.source_type || "function";
+  const isImage = srcType === "image";
+  const isText = srcType === "text";
+  const isFunc = !isImage && !isText;
   const btnFunc = $("btnOverlaySrcFunc");
   const btnImg = $("btnOverlaySrcImage");
-  if (btnFunc) btnFunc.classList.toggle("active", !isImage);
+  const btnText = $("btnOverlaySrcText");
+  if (btnFunc) btnFunc.classList.toggle("active", isFunc);
   if (btnImg) btnImg.classList.toggle("active", isImage);
+  if (btnText) btnText.classList.toggle("active", isText);
   const funcPanel = $("funcOverlayPanel");
   const imgPanel = $("funcOverlayImagePanel");
-  if (funcPanel) funcPanel.style.display = isImage ? "none" : "block";
+  const textPanel = $("funcOverlayTextPanel");
+  if (funcPanel) funcPanel.style.display = isFunc ? "block" : "none";
   if (imgPanel) imgPanel.style.display = isImage ? "block" : "none";
+  if (textPanel) textPanel.style.display = isText ? "block" : "none";
+  if (isText) {
+    loadSystemFontsOnce();
+  }
 }
 
 function setOverlayExpanded(expanded) {
@@ -1515,7 +1913,8 @@ function setOverlayExpanded(expanded) {
       if (layer) {
         syncOverlaySourcePanels(layer);
         updateOverlayImageUI(s);
-        if (layer.source_type !== "image") {
+        updateOverlayTextUI(s);
+        if (layer.source_type === "function") {
           getOverlayPanel().syncFromProject(s, { force: true, visible: true });
         }
       }
@@ -1550,15 +1949,49 @@ function syncSelectedLayerEditorFromProject(s, { force = false } = {}) {
   setVal("funcOverlayTileMirror", layer.tile_mirror);
   setVal("funcOverlayImageInvert", layer.image_invert);
 
+  // Text Overlay fields
+  setVal("funcOverlayTextContent", layer.text_content ?? "");
+  setVal("funcOverlayTextLayout", layer.text_layout || "arc");
+  setVal("funcOverlayTextFont", layer.text_font || "Georgia");
+  setVal("funcOverlayTextBold", layer.text_bold !== false);
+  setVal("funcOverlayTextItalic", Boolean(layer.text_italic));
+  setVal("funcOverlayTextSizeMm", layer.text_size_mm ?? 2.2);
+  setVal("funcOverlayTextLetterSpacing", layer.text_letter_spacing ?? 0.0);
+  setVal("funcOverlayTextBevelMm", layer.text_bevel_mm ?? 0.08);
+  setVal("funcOverlayTextArcRadiusMm", layer.text_arc_radius_mm ?? 18.5);
+  setVal("funcOverlayTextArcStartDeg", layer.text_arc_start_deg ?? 90.0);
+  setVal("funcOverlayTextArcFlip", Boolean(layer.text_arc_flip));
+
   const fieldRow = $("funcOverlayFieldRow");
-  if (fieldRow) fieldRow.style.display = layer.mask_mode !== "all" ? "" : "none";
+  if (fieldRow) {
+    fieldRow.style.display = layer.mask_mode === "field_only" || layer.mask_mode === "model_only" ? "" : "none";
+  }
+  updateOverlayAnisoDepthUI(layer);
   const mirrorRow = $("funcOverlayTileMirrorRow");
   if (mirrorRow) mirrorRow.style.display = layer.tile_input ? "" : "none";
+  const textArcRow = $("funcOverlayTextArcRow");
+  if (textArcRow) textArcRow.style.display = layer.text_layout === "straight" ? "none" : "block";
 
   syncOverlaySourcePanels(layer);
   updateOverlayImageUI(s);
-  if (shared.overlayExpanded && layer.source_type !== "image") {
+  updateOverlayTextUI(s);
+  if (shared.overlayExpanded && layer.source_type === "function") {
     getOverlayPanel().syncFromProject(s, { force, visible: true });
+  }
+  if (layer.source_type === "text") {
+    const cacheKey = overlayCacheKey(activeSideName(), layer.id);
+    if (!shared.textThumbByKey[cacheKey]) {
+      renderOverlayTextCanvas(layer, s)
+        .then((rendered) => {
+          if (!rendered) return;
+          if (rendered.thumbUrl) shared.textThumbByKey[cacheKey] = rendered.thumbUrl;
+          shared.textInfoByKey[cacheKey] = `${rendered.width}×${rendered.height} px · Ø${rendered.diamMm.toFixed(1)} mm (1:1)`;
+          if (getSelectedOverlayLayer(activeSide())?.id === layer.id) {
+            updateOverlayTextUI(s);
+          }
+        })
+        .catch(() => {});
+    }
   }
 }
 
@@ -1582,6 +2015,23 @@ export function readFuncOverlayFromDOM(s) {
   return s;
 }
 
+function updateOverlayAnisoDepthUI(layer) {
+  const isAniso = Boolean(layer && layer.blend === "anisotropic");
+  const depthInput = $("funcOverlayDepthMm");
+  const depthField = $("funcOverlayDepthField");
+  const noteEl = $("funcOverlayAnisoDepthNote");
+  if (depthInput) {
+    depthInput.disabled = isAniso;
+    depthInput.style.opacity = isAniso ? "0.45" : "";
+  }
+  if (depthField) {
+    depthField.classList.toggle("dimmed", isAniso);
+  }
+  if (noteEl) {
+    noteEl.style.display = isAniso ? "block" : "none";
+  }
+}
+
 function readOverlayControlsIntoSide(s) {
   if (!s) return;
   normalizeFuncOverlayFields(s);
@@ -1591,7 +2041,7 @@ function readOverlayControlsIntoSide(s) {
     return;
   }
   const blendEl = $("funcOverlayBlend");
-  if (blendEl && ["add", "max", "subtract", "multiply"].includes(blendEl.value)) {
+  if (blendEl && ["add", "max", "subtract", "multiply", "anisotropic"].includes(blendEl.value)) {
     layer.blend = blendEl.value;
   }
   const depthEl = $("funcOverlayDepthMm");
@@ -1604,7 +2054,7 @@ function readOverlayControlsIntoSide(s) {
     layer.clamp_mode = clampEl.value;
   }
   const maskModeEl = $("funcOverlayMaskMode");
-  if (maskModeEl && ["all", "field_only", "model_only"].includes(maskModeEl.value)) {
+  if (maskModeEl && ["all", "field_only", "model_only", "rim_only"].includes(maskModeEl.value)) {
     layer.mask_mode = maskModeEl.value;
   }
   const threshEl = $("funcOverlayFieldThreshold");
@@ -1643,6 +2093,45 @@ function readOverlayControlsIntoSide(s) {
   if (mirrorEl) layer.tile_mirror = Boolean(mirrorEl.checked);
   const invertImgEl = $("funcOverlayImageInvert");
   if (invertImgEl) layer.image_invert = Boolean(invertImgEl.checked);
+
+  // Text overlay controls
+  const txtContentEl = $("funcOverlayTextContent");
+  if (txtContentEl) layer.text_content = String(txtContentEl.value ?? "");
+  const txtLayoutEl = $("funcOverlayTextLayout");
+  if (txtLayoutEl) layer.text_layout = txtLayoutEl.value === "straight" ? "straight" : "arc";
+  const txtFontEl = $("funcOverlayTextFont");
+  if (txtFontEl && txtFontEl.value.trim()) layer.text_font = txtFontEl.value.trim();
+  const txtBoldEl = $("funcOverlayTextBold");
+  if (txtBoldEl) layer.text_bold = Boolean(txtBoldEl.checked);
+  const txtItalicEl = $("funcOverlayTextItalic");
+  if (txtItalicEl) layer.text_italic = Boolean(txtItalicEl.checked);
+  const txtSizeEl = $("funcOverlayTextSizeMm");
+  if (txtSizeEl) {
+    const v = Number(txtSizeEl.value);
+    if (Number.isFinite(v)) layer.text_size_mm = Math.min(40, Math.max(0.2, v));
+  }
+  const txtSpaceEl = $("funcOverlayTextLetterSpacing");
+  if (txtSpaceEl) {
+    const v = Number(txtSpaceEl.value);
+    if (Number.isFinite(v)) layer.text_letter_spacing = Math.min(10, Math.max(-2, v));
+  }
+  const txtBevelEl = $("funcOverlayTextBevelMm");
+  if (txtBevelEl) {
+    const v = Number(txtBevelEl.value);
+    if (Number.isFinite(v)) layer.text_bevel_mm = Math.min(2, Math.max(0, v));
+  }
+  const txtRadEl = $("funcOverlayTextArcRadiusMm");
+  if (txtRadEl) {
+    const v = Number(txtRadEl.value);
+    if (Number.isFinite(v)) layer.text_arc_radius_mm = Math.min(100, Math.max(0.5, v));
+  }
+  const txtStartEl = $("funcOverlayTextArcStartDeg");
+  if (txtStartEl) {
+    const v = Number(txtStartEl.value);
+    if (Number.isFinite(v)) layer.text_arc_start_deg = Math.min(360, Math.max(-360, v));
+  }
+  const txtFlipEl = $("funcOverlayTextArcFlip");
+  if (txtFlipEl) layer.text_arc_flip = Boolean(txtFlipEl.checked);
 
   syncLegacyOverlayEnabledFlag(s);
 }
@@ -1919,14 +2408,34 @@ function bindOverlayControlEvents() {
     });
   }
 
-  const onOverlayControlChange = ({ affectsPreview = false } = {}) => {
+  const onOverlayControlChange = ({ affectsPreview = false, maskChanged = false } = {}) => {
     const s = activeSide();
     if (!s) return;
+    const prevLayer = getSelectedOverlayLayer(s);
+    const prevMask = prevLayer?.mask_mode;
     readOverlayControlsIntoSide(s);
     const layer = getSelectedOverlayLayer(s);
     if (!layer) return;
+
+    // Auto-default blend="subtract" (deboss into rim top) when switching a Text layer to rim_only (unless already anisotropic)
+    if (
+      maskChanged &&
+      layer.source_type === "text" &&
+      layer.mask_mode === "rim_only" &&
+      prevMask !== "rim_only" &&
+      layer.blend !== "anisotropic"
+    ) {
+      layer.blend = "subtract";
+      const blendEl = $("funcOverlayBlend");
+      if (blendEl) blendEl.value = "subtract";
+    }
+
+    updateOverlayAnisoDepthUI(layer);
+
     const fieldRow = $("funcOverlayFieldRow");
-    if (fieldRow) fieldRow.style.display = layer.mask_mode !== "all" ? "" : "none";
+    if (fieldRow) {
+      fieldRow.style.display = layer.mask_mode === "field_only" || layer.mask_mode === "model_only" ? "" : "none";
+    }
     const mirrorRow = $("funcOverlayTileMirrorRow");
     if (mirrorRow) mirrorRow.style.display = layer.tile_input ? "" : "none";
     renderOverlayLayerList(s);
@@ -1936,7 +2445,7 @@ function bindOverlayControlEvents() {
     } catch (_) {
       // ignore host refresh errors
     }
-    if (affectsPreview && shared.overlayExpanded && layer.source_type !== "image") {
+    if (affectsPreview && shared.overlayExpanded && layer.source_type === "function") {
       getOverlayPanel().requestPreview();
     }
   };
@@ -1945,15 +2454,26 @@ function bindOverlayControlEvents() {
     const s = activeSide();
     const layer = getSelectedOverlayLayer(s);
     if (!s || !layer) return;
-    const next = srcType === "image" ? "image" : "function";
+    const next = srcType === "image" ? "image" : srcType === "text" ? "text" : "function";
     if (layer.source_type === next) return;
     layer.source_type = next;
+    if (next === "text") {
+      if (!layer.text_content) layer.text_content = "COINCAM";
+      const radii = computeCoinRadii(s);
+      if (layer.mask_mode === "rim_only") {
+        if (layer.blend !== "anisotropic") layer.blend = "subtract";
+        layer.text_arc_radius_mm = radii.rimCenter;
+      } else if (!Number.isFinite(Number(layer.text_arc_radius_mm)) || Number(layer.text_arc_radius_mm) <= 0) {
+        layer.text_arc_radius_mm = radii.fieldRadius;
+      }
+    }
     renderOverlayLayerList(s);
-    syncOverlaySourcePanels(layer);
-    updateOverlayImageUI(s);
+    syncSelectedLayerEditorFromProject(s, { force: true });
     updateOverlayBadge(s);
     if (next === "function" && shared.overlayExpanded) {
       getOverlayPanel().syncFromProject(s, { force: true, visible: true });
+    } else if (next === "text") {
+      scheduleOverlayTextRasterSync(s, layer, { immediate: true });
     }
     try {
       shared.ctx?.onOverlayChange?.({ refreshRelief: Boolean(layer.enabled) });
@@ -1964,11 +2484,12 @@ function bindOverlayControlEvents() {
 
   $("btnOverlaySrcFunc")?.addEventListener("click", () => setOverlaySourceType("function"));
   $("btnOverlaySrcImage")?.addEventListener("click", () => setOverlaySourceType("image"));
+  $("btnOverlaySrcText")?.addEventListener("click", () => setOverlaySourceType("text"));
 
   $("funcOverlayBlend")?.addEventListener("change", () => onOverlayControlChange());
   $("funcOverlayDepthMm")?.addEventListener("change", () => onOverlayControlChange());
   $("funcOverlayClampMode")?.addEventListener("change", () => onOverlayControlChange());
-  $("funcOverlayMaskMode")?.addEventListener("change", () => onOverlayControlChange());
+  $("funcOverlayMaskMode")?.addEventListener("change", () => onOverlayControlChange({ maskChanged: true }));
   $("funcOverlayFieldThreshold")?.addEventListener("change", () => onOverlayControlChange());
   $("funcOverlayFieldFeather")?.addEventListener("change", () => onOverlayControlChange());
   $("funcOverlayScalePct")?.addEventListener("change", () => onOverlayControlChange({ affectsPreview: true }));
@@ -1994,6 +2515,69 @@ function bindOverlayControlEvents() {
   $("funcOverlayTileInput")?.addEventListener("change", () => onOverlayControlChange({ affectsPreview: true }));
   $("funcOverlayTileMirror")?.addEventListener("change", () => onOverlayControlChange({ affectsPreview: true }));
   $("funcOverlayImageInvert")?.addEventListener("change", () => onOverlayControlChange());
+
+  // Text Overlay controls
+  const onTextControlInput = ({ immediate = false } = {}) => {
+    const s = activeSide();
+    if (!s) return;
+    readOverlayControlsIntoSide(s);
+    const layer = getSelectedOverlayLayer(s);
+    if (!layer || layer.source_type !== "text") return;
+    const textArcRow = $("funcOverlayTextArcRow");
+    if (textArcRow) textArcRow.style.display = layer.text_layout === "straight" ? "none" : "block";
+    scheduleOverlayTextRasterSync(s, layer, { immediate });
+  };
+
+  for (const id of [
+    "funcOverlayTextContent",
+    "funcOverlayTextFont",
+    "funcOverlayTextSizeMm",
+    "funcOverlayTextLetterSpacing",
+    "funcOverlayTextBevelMm",
+    "funcOverlayTextArcRadiusMm",
+    "funcOverlayTextArcStartDeg",
+  ]) {
+    const el = $(id);
+    el?.addEventListener("input", () => onTextControlInput({ immediate: false }));
+    el?.addEventListener("change", () => onTextControlInput({ immediate: true }));
+  }
+  for (const id of ["funcOverlayTextLayout", "funcOverlayTextBold", "funcOverlayTextItalic", "funcOverlayTextArcFlip"]) {
+    $(id)?.addEventListener("change", () => onTextControlInput({ immediate: true }));
+  }
+
+  $("btnTextSnapRim")?.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const s = activeSide();
+    const layer = getSelectedOverlayLayer(s);
+    if (!s || !layer) return;
+    const { rimCenter } = computeCoinRadii(s);
+    layer.text_arc_radius_mm = rimCenter;
+    const el = $("funcOverlayTextArcRadiusMm");
+    if (el) el.value = String(rimCenter);
+    scheduleOverlayTextRasterSync(s, layer, { immediate: true });
+  });
+
+  $("btnTextSnapField")?.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const s = activeSide();
+    const layer = getSelectedOverlayLayer(s);
+    if (!s || !layer) return;
+    const { fieldRadius } = computeCoinRadii(s);
+    layer.text_arc_radius_mm = fieldRadius;
+    const el = $("funcOverlayTextArcRadiusMm");
+    if (el) el.value = String(fieldRadius);
+    scheduleOverlayTextRasterSync(s, layer, { immediate: true });
+  });
+
+  const fontFileInput = $("funcOverlayFontFile");
+  $("btnOverlayLoadFont")?.addEventListener("click", () => fontFileInput?.click());
+  fontFileInput?.addEventListener("change", (ev) => {
+    const file = ev.target?.files?.[0];
+    if (file) handleCustomFontFile(file);
+    if (ev.target) ev.target.value = "";
+  });
 
   const fileInput = $("funcOverlayImageFile");
   $("btnUploadOverlayImage")?.addEventListener("click", () => fileInput?.click());

@@ -52,6 +52,7 @@ pub enum StrategyType {
     RasterFinish,
     RestDetail,
     ChamferRim,
+    RimEngrave,
     ParametricCurve,
     AnisotropicEngrave,
 }
@@ -65,6 +66,7 @@ impl StrategyType {
             StrategyType::RasterFinish => "raster_finish",
             StrategyType::RestDetail => "rest_detail",
             StrategyType::ChamferRim => "chamfer_rim",
+            StrategyType::RimEngrave => "rim_engrave",
             StrategyType::ParametricCurve => "parametric_curve",
             StrategyType::AnisotropicEngrave => "anisotropic_engrave",
         }
@@ -440,6 +442,24 @@ fn default_1_u32() -> u32 {
 fn default_overlay_name() -> String {
     "Overlay 1".to_string()
 }
+fn default_text_font() -> String {
+    "Georgia".to_string()
+}
+fn default_text_layout() -> String {
+    "arc".to_string()
+}
+fn default_2_0_f64() -> f64 {
+    2.0
+}
+fn default_18_0_f64() -> f64 {
+    18.0
+}
+fn default_adaptive_interleaved() -> String {
+    "adaptive_interleaved".to_string()
+}
+fn default_0_50_f64() -> f64 {
+    0.50
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct FuncParamDef {
@@ -506,6 +526,29 @@ pub struct OverlayLayer {
     pub tile_mirror: bool,
     #[serde(default = "default_1_u32")]
     pub supersample: u32,
+    // Text overlay fields (source_type == "text")
+    #[serde(default)]
+    pub text_content: String,
+    #[serde(default = "default_text_font")]
+    pub text_font: String,
+    #[serde(default = "default_2_0_f64")]
+    pub text_size_mm: f64,
+    #[serde(default = "default_text_layout")]
+    pub text_layout: String,
+    #[serde(default = "default_18_0_f64")]
+    pub text_arc_radius_mm: f64,
+    #[serde(default = "default_90_f64")]
+    pub text_arc_start_deg: f64,
+    #[serde(default)]
+    pub text_arc_flip: bool,
+    #[serde(default)]
+    pub text_letter_spacing: f64,
+    #[serde(default)]
+    pub text_bold: bool,
+    #[serde(default)]
+    pub text_italic: bool,
+    #[serde(default)]
+    pub text_bevel_mm: f64,
 }
 
 impl Default for OverlayLayer {
@@ -536,6 +579,17 @@ impl Default for OverlayLayer {
             tile_input: false,
             tile_mirror: false,
             supersample: 1,
+            text_content: String::new(),
+            text_font: default_text_font(),
+            text_size_mm: 2.0,
+            text_layout: default_text_layout(),
+            text_arc_radius_mm: 18.0,
+            text_arc_start_deg: 90.0,
+            text_arc_flip: false,
+            text_letter_spacing: 0.0,
+            text_bold: false,
+            text_italic: false,
+            text_bevel_mm: 0.0,
         }
     }
 }
@@ -720,15 +774,41 @@ pub struct SideReliefSetup {
     pub aniso_relight_shininess: f64,
     #[serde(default = "default_1_f64")]
     pub aniso_relight_contrast: f64,
+    // Two-Image Directional ("Flip") Anisotropic fields
+    #[serde(default = "default_adaptive_interleaved")]
+    pub aniso_flip_mode: String,
+    #[serde(default = "default_0_50_f64")]
+    pub aniso_flip_cell_mm: f64,
+    #[serde(default)]
+    pub aniso_flip_angle_a_deg: f64,
+    #[serde(default = "default_90_f64")]
+    pub aniso_flip_angle_b_deg: f64,
+    #[serde(default = "default_0_08_f64")]
+    pub aniso_flip_dark_thresh: f64,
+    #[serde(default)]
+    pub aniso_flip_skip_dark: bool,
+    #[serde(default)]
+    pub aniso_image_b_filename: Option<String>,
+    #[serde(default = "default_100_f64")]
+    pub aniso_image_b_scale_pct: f64,
+    #[serde(default)]
+    pub aniso_image_b_offset_x: f64,
+    #[serde(default)]
+    pub aniso_image_b_offset_y: f64,
+    #[serde(default)]
+    pub aniso_image_b_rotate_deg: f64,
+    #[serde(default)]
+    pub aniso_image_b_invert: bool,
 }
 
 impl SideReliefSetup {
-    /// Effective 3-way overlay mask mode (`"all"`, `"field_only"`, `"model_only"`),
+    /// Effective overlay mask mode (`"all"`, `"field_only"`, `"model_only"`, `"rim_only"`),
     /// honoring legacy `func_overlay_field_only` when `func_overlay_mask_mode == "all"`.
     pub fn effective_overlay_mask_mode(&self) -> &str {
         match self.func_overlay_mask_mode.as_str() {
             "field_only" => "field_only",
             "model_only" => "model_only",
+            "rim_only" => "rim_only",
             _ => {
                 if self.func_overlay_field_only {
                     "field_only"
@@ -777,6 +857,7 @@ impl SideReliefSetup {
                 tile_input: self.func_overlay_tile_input,
                 tile_mirror: self.func_overlay_tile_mirror,
                 supersample: self.func_overlay_supersample,
+                ..OverlayLayer::default()
             }]
         } else {
             Vec::new()
@@ -790,6 +871,13 @@ impl SideReliefSetup {
         } else {
             self.func_overlay_enabled
         }
+    }
+
+    /// Whether any enabled overlay layer uses `blend == "anisotropic"`.
+    pub fn has_active_anisotropic_overlays(&self) -> bool {
+        self.effective_overlay_layers()
+            .iter()
+            .any(|l| l.blend == "anisotropic")
     }
 }
 
@@ -866,6 +954,18 @@ impl Default for SideReliefSetup {
             aniso_relight_specular: 0.35,
             aniso_relight_shininess: 24.0,
             aniso_relight_contrast: 1.0,
+            aniso_flip_mode: default_adaptive_interleaved(),
+            aniso_flip_cell_mm: 0.50,
+            aniso_flip_angle_a_deg: 0.0,
+            aniso_flip_angle_b_deg: 90.0,
+            aniso_flip_dark_thresh: 0.08,
+            aniso_flip_skip_dark: false,
+            aniso_image_b_filename: None,
+            aniso_image_b_scale_pct: 100.0,
+            aniso_image_b_offset_x: 0.0,
+            aniso_image_b_offset_y: 0.0,
+            aniso_image_b_rotate_deg: 0.0,
+            aniso_image_b_invert: false,
         }
     }
 }

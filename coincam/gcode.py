@@ -519,16 +519,20 @@ def _emit_operation_block(
     entry_x = float(moves[0].x) if moves else 0.0
     entry_y = float(moves[0].y) if moves else 0.0
 
-    # For same-tool subsequent operations, ensure Z is retracted >= safe_z before horizontal XY move
-    if not is_initial_entry:
+    # Retract to machine Z-top (G53 G0 Z-1.0000) on initial entry / after T<n> M6 so the
+    # horizontal transit from the Makera Z1 tool-setting probe to the workpiece clears
+    # clamps, vises, and stock at full Z clearance. When continuing with the same tool
+    # already over the workpiece, ensure Z >= safe_z before moving horizontally.
+    if is_initial_entry:
+        lines.append("G53 G0 Z-1.0000")
+        cur_z: Optional[float] = None
+    else:
         cur_z = prev_z
         if cur_z is None or cur_z < safe_z - 1e-4:
             lines.append(f"G0 Z{safe_z:.4f}")
             cur_z = safe_z
-    else:
-        cur_z = None
 
-    # Move horizontally to operation entry XY FIRST — strictly before spindle M3 and before any Z descent!
+    # Move horizontally to operation entry XY — strictly after Z retract and before spindle M3 / Z descent!
     lines.append(f"G0 X{entry_x:.4f} Y{entry_y:.4f}")
     if tool.tool_type == ToolType.DIAMOND_DRAG or int(op.rpm) <= 0:
         lines.append("M5 ; Spindle OFF (Diamond Drag Bit)")
@@ -539,9 +543,9 @@ def _emit_operation_block(
 
     if is_initial_entry:
         high_z = max(15.0, safe_z)
-        lines.append(f"G0 Z{high_z:.4f}")
-        if abs(high_z - safe_z) > 1e-4:
-            lines.append(f"G0 Z{safe_z:.4f}")
+        if high_z > safe_z + 1e-4:
+            lines.append(f"G0 Z{high_z:.4f}")
+        lines.append(f"G0 Z{safe_z:.4f}")
         last_z: Optional[float] = safe_z
     else:
         last_z = cur_z
@@ -644,6 +648,7 @@ def export_side_gcode(
     zero_at_post_facing_rim: bool = False,
     z_offset_mm: float = 0.0,
     include_coincam_tags: Optional[bool] = None,
+    suppress_probing: bool = False,
 ) -> List[GeneratedGcodeFile]:
     """
     Post-process computed `op_results` for `side` into Makera Z1 `.nc` G-code file(s),
@@ -677,7 +682,8 @@ def export_side_gcode(
 
     z_probe_lines: List[str] = []
     z_probe_summary = ""
-    if al.z_probe_enabled:
+    effective_z_probe = bool(al.z_probe_enabled) and not bool(suppress_probing)
+    if effective_z_probe:
         z_probe_lines, z_probe_summary = build_z_probe_gcode_lines(project.blank, side_setup, al)
 
     # Prepare Z-warp surface if in circular 3D compensation mode
@@ -686,25 +692,31 @@ def export_side_gcode(
     al_summary = "Auto-leveling disabled (flat nominal Z)"
 
     if al.mode == AutoLevelMode.INSCRIBED_G32:
-        g32 = compute_inscribed_g32(project.blank.diameter, al)
-        al_summary = f"Inscribed-Square Firmware G32 ({g32.width_a:.2f}x{g32.length_b:.2f}mm, {g32.grid_points_x}x{g32.grid_points_y} pts)"
-        al_header_lines = [
-            f"; Auto-Leveling: Safe Inscribed-Square G32 inside {project.blank.diameter:.1f}mm round blank",
-            "M370",
-            g32.gcode_command,
-        ]
-        if al.z_probe_enabled and al.z_probe_pause_prompt:
-            retract_after_g32 = max(
-                float(project.blank.safe_z),
-                float(al.probe_clearance_z) + float(al.z_probe_offset),
-            )
-            al_header_lines.extend(
-                [
-                    f"G0 Z{retract_after_g32:.3f}",
-                    "; Detach Z-probe clip/puck before spindle start!",
-                    "M0",
-                ]
-            )
+        if suppress_probing:
+            al_summary = "In-file G32 probing suppressed (using active WCS / machine state)"
+            al_header_lines = [
+                "; In-file G32 probing suppressed (auto_z_probe=False)",
+            ]
+        else:
+            g32 = compute_inscribed_g32(project.blank.diameter, al)
+            al_summary = f"Inscribed-Square Firmware G32 ({g32.width_a:.2f}x{g32.length_b:.2f}mm, {g32.grid_points_x}x{g32.grid_points_y} pts)"
+            al_header_lines = [
+                f"; Auto-Leveling: Safe Inscribed-Square G32 inside {project.blank.diameter:.1f}mm round blank",
+                "M370",
+                g32.gcode_command,
+            ]
+            if effective_z_probe and al.z_probe_pause_prompt:
+                retract_after_g32 = max(
+                    float(project.blank.safe_z),
+                    float(al.probe_clearance_z) + float(al.z_probe_offset),
+                )
+                al_header_lines.extend(
+                    [
+                        f"G0 Z{retract_after_g32:.3f}",
+                        "; Detach Z-probe clip/puck before spindle start!",
+                        "M0",
+                    ]
+                )
     elif al.mode in (AutoLevelMode.OFFLINE_CIRCULAR, AutoLevelMode.LIVE_Z1_PROBE):
         valid_meas = [m for m in measurements if m.z is not None]
         if len(valid_meas) >= 3:
@@ -725,9 +737,9 @@ def export_side_gcode(
                 "M370",
             ]
     else:
-        al_header_lines = []
+        al_header_lines = ["M370 ; Clear active bed-leveling mesh"]
 
-    combined_summary = f"{z_probe_summary} + {al_summary}" if al.z_probe_enabled else al_summary
+    combined_summary = f"{z_probe_summary} + {al_summary}" if effective_z_probe else al_summary
     rim_z_shift = float(side_setup.face_depth) if (zero_at_post_facing_rim and float(side_setup.face_depth) > 0.0) else 0.0
     extra_z_offset = float(z_offset_mm) if math.isfinite(float(z_offset_mm)) else 0.0
     z_shift = rim_z_shift + extra_z_offset
@@ -809,13 +821,18 @@ def export_side_gcode(
         if side == "reverse":
             hdr.append(f"; Two-Sided: Flip coin blank across {project.blank.flip_axis}-axis keeping center at X0 Y0")
         hdr.append("")
-        hdr.append("G90 G21")
-        if include_probing:
+        hdr.append("G90 G21 G54")
+        if include_probing and not suppress_probing:
             if first_tool_for_probing is not None:
                 hdr.append(f"; Initial tool calibration before probing: T{first_tool_for_probing.tool_number}")
                 hdr.append(f"T{first_tool_for_probing.tool_number} M6")
-            if al.z_probe_enabled:
+                hdr.append("G53 G0 Z-1.0000")
+            if effective_z_probe:
                 hdr.extend(z_probe_lines)
+            hdr.extend(al_header_lines)
+        elif suppress_probing:
+            if al.z_probe_enabled:
+                hdr.append("; In-file Z-probe suppressed (auto_z_probe=False)")
             hdr.extend(al_header_lines)
         else:
             if al.z_probe_enabled:
@@ -851,8 +868,10 @@ def export_side_gcode(
             if tag not in seen_tools:
                 seen_tools.append(tag)
 
-        needs_pre_probe_tool_cal = bool(prepared_blocks) and (
-            al.z_probe_enabled or al.mode == AutoLevelMode.INSCRIBED_G32
+        needs_pre_probe_tool_cal = (
+            bool(prepared_blocks)
+            and not bool(suppress_probing)
+            and (effective_z_probe or al.mode == AutoLevelMode.INSCRIBED_G32)
         )
         pre_cal_tool = prepared_blocks[0][1] if needs_pre_probe_tool_cal else None
         mkr_hdr = _build_mkr_header_lines(project.blank, prepared_blocks)
@@ -898,8 +917,10 @@ def export_side_gcode(
     else:
         for idx, (op, tool, moves, est_sec) in enumerate(prepared_blocks):
             is_first_file = idx == 0
-            needs_pre_probe_tool_cal = is_first_file and (
-                al.z_probe_enabled or al.mode == AutoLevelMode.INSCRIBED_G32
+            needs_pre_probe_tool_cal = (
+                is_first_file
+                and not bool(suppress_probing)
+                and (effective_z_probe or al.mode == AutoLevelMode.INSCRIBED_G32)
             )
             pre_cal_tool = tool if needs_pre_probe_tool_cal else None
             tool_tag = [f"T{tool.tool_number}: {_sanitize_mkr_text(tool.name)} (D={tool.diameter}mm)"]
@@ -1297,8 +1318,8 @@ def parse_coincam_nc_file(nc_text: str) -> ParsedNcFile:
                         cur_op.tool_name = str(result.tools_by_number[t_val].get("name", ""))
             continue
 
-        # Ignore non-motion / probing / dwell / homing / end commands
-        if any(g in (4.0, 10.0, 28.0, 32.0, 38.2, 38.3, 38.4, 38.5) for g in g_codes):
+        # Ignore non-motion / probing / dwell / homing / machine-coord / end commands
+        if any(g in (4.0, 10.0, 28.0, 32.0, 38.2, 38.3, 38.4, 38.5, 53.0) for g in g_codes):
             if any(g in (32.0, 38.2, 38.3) for g in g_codes) and cur_op is None:
                 in_probing = True
             continue

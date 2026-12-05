@@ -31,7 +31,7 @@ class OverlayLayer(BaseModel):
     id: str = "ov_1"
     name: str = "Overlay 1"
     enabled: bool = True
-    source_type: Literal["function", "image"] = "function"
+    source_type: Literal["function", "image", "text"] = "function"
     image_filename: Optional[str] = None
     image_invert: bool = False
     mode: Literal["simple", "wgsl", "glsl"] = "simple"
@@ -39,13 +39,13 @@ class OverlayLayer(BaseModel):
     params: List[FunctionParam] = Field(
         default_factory=lambda: [FunctionParam(**p) for p in DEFAULT_FUNC_OVERLAY_PARAMS],
     )
-    blend: Literal["add", "max", "subtract", "multiply"] = "add"
+    blend: Literal["add", "max", "subtract", "multiply", "anisotropic"] = "add"
     depth_mm: float = Field(default=0.15, ge=0.0, le=20.0)
     range_mode: Literal["auto", "unit", "signed", "fit", "custom"] = "auto"
     range_min: float = 0.0
     range_max: float = 1.0
     clamp_mode: Literal["clamp", "autofit"] = "clamp"
-    mask_mode: Literal["all", "field_only", "model_only"] = "all"
+    mask_mode: Literal["all", "field_only", "model_only", "rim_only"] = "all"
     field_threshold: float = Field(default=0.08, ge=0.0, le=1.0)
     field_feather: float = Field(default=0.05, ge=0.0, le=0.5)
     scale_pct: float = Field(default=100.0, gt=5.0, le=400.0)
@@ -55,6 +55,18 @@ class OverlayLayer(BaseModel):
     tile_input: bool = False
     tile_mirror: bool = False
     supersample: Literal[1, 2, 4] = 1
+    # Text Overlay metadata (source_type == "text")
+    text_content: str = ""
+    text_font: str = "Georgia"
+    text_size_mm: float = Field(default=3.0, gt=0.2, le=50.0)
+    text_layout: Literal["arc", "straight"] = "arc"
+    text_arc_radius_mm: float = Field(default=15.0, ge=0.5, le=100.0)
+    text_arc_start_deg: float = Field(default=90.0, ge=-360.0, le=360.0)
+    text_arc_flip: bool = False
+    text_letter_spacing: float = Field(default=0.0, ge=-20.0, le=50.0)
+    text_bold: bool = False
+    text_italic: bool = False
+    text_bevel_mm: float = Field(default=0.15, ge=0.0, le=5.0)
 
 
 
@@ -285,9 +297,9 @@ class SideReliefSetup(BaseModel):
         default_factory=lambda: [FunctionParam(**p) for p in DEFAULT_FUNC_OVERLAY_PARAMS],
         description="User parameters for the function overlay",
     )
-    func_overlay_blend: Literal["add", "max", "subtract", "multiply"] = Field(
+    func_overlay_blend: Literal["add", "max", "subtract", "multiply", "anisotropic"] = Field(
         default="add",
-        description="Blend mode for compositing overlay onto base relief: add, max, subtract, multiply",
+        description="Blend mode for compositing overlay onto base relief: add, max, subtract, multiply, or anisotropic (flat shimmer)",
     )
     func_overlay_depth_mm: float = Field(
         default=0.15,
@@ -367,7 +379,7 @@ class SideReliefSetup(BaseModel):
     )
     # Anisotropic Appearance Fabrication fields
     surface_mode: Literal["relief", "anisotropic"] = "relief"
-    aniso_mapping_mode: Literal["brightness", "direct_angle", "contour_flow"] = "direct_angle"
+    aniso_mapping_mode: Literal["brightness", "direct_angle", "contour_flow", "two_image_flip"] = "direct_angle"
     aniso_light_azimuth_deg: float = Field(default=90.0, ge=0.0, le=360.0)
     aniso_angle_min_deg: float = Field(default=0.0, ge=0.0, le=180.0)
     aniso_angle_max_deg: float = Field(default=180.0, ge=0.0, le=180.0)
@@ -380,6 +392,19 @@ class SideReliefSetup(BaseModel):
     aniso_relight_specular: float = Field(default=0.35, ge=0.0, le=2.0)
     aniso_relight_shininess: float = Field(default=24.0, ge=1.0, le=128.0)
     aniso_relight_contrast: float = Field(default=1.0, ge=0.2, le=3.0)
+    # Two-Image Directional ("Flip") Anisotropic fields
+    aniso_flip_mode: Literal["adaptive_interleaved", "smooth_blend"] = "adaptive_interleaved"
+    aniso_flip_cell_mm: float = Field(default=0.50, ge=0.05, le=10.0)
+    aniso_flip_angle_a_deg: float = Field(default=0.0, ge=0.0, le=360.0)
+    aniso_flip_angle_b_deg: float = Field(default=90.0, ge=0.0, le=360.0)
+    aniso_flip_dark_thresh: float = Field(default=0.08, ge=0.0, le=1.0)
+    aniso_flip_skip_dark: bool = False
+    aniso_image_b_filename: Optional[str] = None
+    aniso_image_b_scale_pct: float = Field(default=100.0, gt=5.0, le=400.0)
+    aniso_image_b_offset_x: float = Field(default=0.0, ge=-150.0, le=150.0)
+    aniso_image_b_offset_y: float = Field(default=0.0, ge=-150.0, le=150.0)
+    aniso_image_b_rotate_deg: float = Field(default=0.0, ge=-360.0, le=360.0)
+    aniso_image_b_invert: bool = False
 
     def effective_overlay_layers(self) -> List[OverlayLayer]:
         """Return enabled overlay layers; synthesizes a legacy layer if func_overlays is empty and func_overlay_enabled is True."""
@@ -425,6 +450,9 @@ class SideReliefSetup(BaseModel):
     def has_active_overlays(self) -> bool:
         return len(self.effective_overlay_layers()) > 0
 
+    def has_active_anisotropic_overlays(self) -> bool:
+        return any(layer.blend == "anisotropic" for layer in self.effective_overlay_layers())
+
 
 class StrategyType(str, Enum):
     FACE_TOP = "face_top"                  # Flat top-skimming facing pass across blank & rim
@@ -433,6 +461,7 @@ class StrategyType(str, Enum):
     RASTER_FINISH = "raster_finish"        # Circular-clipped zig-zag raster
     REST_DETAIL = "rest_detail"            # Localized rest-only micro-engraving / crevice clearing
     CHAMFER_RIM = "chamfer_rim"            # Conical inner/outer rim edge chamfering pass
+    RIM_ENGRAVE = "rim_engrave"            # Localized rim-annulus engraving pass (text / functions / patterns)
     PARAMETRIC_CURVE = "parametric_curve"  # Parametric f(t, k) / JS script toolpath curves
     ANISOTROPIC_ENGRAVE = "anisotropic_engrave"  # Directional micro-groove anisotropic shading pass
 
@@ -622,14 +651,14 @@ class OperationParams(BaseModel):
     aniso_algorithm: Literal["stripe_phasor", "streamlines"] = "stripe_phasor"
     aniso_engrave_depth_mm: float = Field(default=0.03, ge=0.005, le=3.0)
     aniso_depth_mod_mm: float = Field(default=0.0, ge=0.0, le=0.5)
-    aniso_region_mask: Literal["all", "field_only", "model_only"] = "all"
+    aniso_region_mask: Literal["all", "field_only", "model_only", "rim_only"] = "all"
     aniso_field_threshold: float = Field(default=0.08, ge=0.0, le=1.0)
     aniso_clearance_mm: float = Field(default=0.25, ge=0.0, le=5.0)
     aniso_source: Literal["side_input", "preset", "image"] = "side_input"
     aniso_preset: Literal["sunburst", "concentric", "swirl", "wave", "checker", "guilloche"] = "sunburst"
     aniso_preset_freq: float = Field(default=6.0, ge=0.5, le=40.0)
     aniso_image_filename: Optional[str] = None
-    aniso_mapping_mode: Optional[Literal["brightness", "direct_angle", "contour_flow"]] = None
+    aniso_mapping_mode: Optional[Literal["brightness", "direct_angle", "contour_flow", "two_image_flip"]] = None
     aniso_light_azimuth_deg: Optional[float] = None
     aniso_stitch_tol_mm: float = Field(default=0.15, ge=0.0, le=2.0)
     aniso_drape_on_relief: bool = True

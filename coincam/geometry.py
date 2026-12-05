@@ -4,7 +4,7 @@ import io
 import math
 import struct
 from dataclasses import dataclass
-from typing import Literal, Optional, Tuple
+from typing import Dict, Literal, Optional, Tuple
 
 import numba
 import numpy as np
@@ -775,10 +775,83 @@ def generate_procedural_coin_relief(
     )
 
 
+def _apply_rim_only_overlays_z(
+    z_surf: np.ndarray,
+    grid: CoinGrid,
+    setup: SideReliefSetup,
+    overlay_images: Optional[Dict[str, np.ndarray]],
+    z_rim_top: float,
+) -> np.ndarray:
+    """
+    Composite any enabled `mask_mode == "rim_only"` overlay layers onto `z_surf`
+    AFTER the raised coin rim has been constructed, strictly masked to the rim
+    annulus (`r >= r_inner && r <= r_blank`). Supports both `subtract` (deboss)
+    and `add` (emboss), as well as `max` and `multiply`.
+    """
+    if not (setup.add_coin_rim and float(setup.rim_width) > 0.0):
+        return z_surf
+    rim_layers = [
+        l for l in setup.effective_overlay_layers()
+        if l.mask_mode == "rim_only" and l.blend != "anisotropic"
+    ]
+    if not rim_layers:
+        return z_surf
+
+    from . import function_relief as fn_relief
+
+    r_inner = max(0.0, float(grid.cut_radius) - float(setup.rim_width))
+    rim_annulus = grid.cut_mask & (grid.radius_map >= r_inner) & (grid.radius_map <= float(grid.blank_radius))
+    if not np.any(rim_annulus):
+        return z_surf
+
+    out = z_surf.astype(np.float32, copy=True)
+    for layer in rim_layers:
+        proxy = fn_relief.overlay_layer_proxy_setup(setup, layer)
+        is_signed = False
+        if layer.source_type in ("image", "text"):
+            img = overlay_images.get(layer.id) if overlay_images is not None else None
+            if img is None:
+                continue
+            img_arr = np.asarray(img, dtype=np.float32)
+            if layer.image_invert:
+                img_arr = np.clip(np.float32(1.0) - img_arr, np.float32(0.0), np.float32(1.0))
+            ov = sample_image_relief_transformed(img_arr, grid, setup=proxy)
+        else:
+            res = fn_relief.function_relief_on_grid(
+                grid.xs,
+                grid.ys,
+                grid.cut_mask,
+                2.0 * float(grid.cut_radius),
+                proxy,
+                relief_depth_mm=float(setup.relief_depth),
+            )
+            if res.errors or res.needs_client_raster:
+                continue
+            ov = res.norm
+            is_signed = res.range_info.mode == "signed"
+
+        depth = np.float32(max(0.0, float(layer.depth_mm)))
+        if depth <= 1e-7:
+            continue
+        blend = layer.blend
+        if blend == "subtract":
+            out = np.where(rim_annulus, out - ov * depth, out)
+        elif blend == "add":
+            delta = (np.float32(2.0) * ov - np.float32(1.0)) * depth if is_signed else ov * depth
+            out = np.where(rim_annulus, out + delta, out)
+        elif blend == "max":
+            out = np.where(rim_annulus, np.maximum(out, np.float32(z_rim_top) + ov * depth), out)
+        elif blend == "multiply":
+            out = np.where(rim_annulus, out - (np.float32(1.0) - ov) * depth, out)
+
+    return out.astype(np.float32, copy=False)
+
+
 def build_target_surface_z(
     norm_relief: np.ndarray,
     grid: CoinGrid,
     setup: SideReliefSetup,
+    overlay_images: Optional[Dict[str, np.ndarray]] = None,
 ) -> np.ndarray:
     """
     Convert a [0, 1] normalized relief into physical Z coordinates (mm)
@@ -799,6 +872,7 @@ def build_target_surface_z(
             r_inner = max(0.0, float(grid.cut_radius) - float(setup.rim_width))
             inner_mask = grid.cut_mask & (grid.radius_map < r_inner)
             z_surf = np.where(inner_mask, np.float32(z_relief_top), z_surf)
+        z_surf = _apply_rim_only_overlays_z(z_surf, grid, setup, overlay_images, z_rim_top)
         z_surf = np.where(grid.cut_mask, z_surf, np.float32(0.0)).astype(np.float32)
         return z_surf
 
@@ -813,6 +887,7 @@ def build_target_surface_z(
     z_surf = z_bottom + rel * (z_relief_top - z_bottom)
 
     r_cut = grid.cut_radius
+    rim_top_eff = z_rim_top
     if setup.add_coin_rim and setup.rim_width > 0.0:
         r_inner = max(0.0, r_cut - float(setup.rim_width))
         if abs(float(setup.rim_height_ratio) - 1.0) <= 1e-6:
@@ -822,5 +897,6 @@ def build_target_surface_z(
         rim_mask = grid.cut_mask & (grid.radius_map >= r_inner)
         z_surf = np.where(rim_mask, np.maximum(z_surf, np.float32(rim_top_eff)), z_surf)
 
+    z_surf = _apply_rim_only_overlays_z(z_surf, grid, setup, overlay_images, rim_top_eff)
     z_surf = np.where(grid.cut_mask, z_surf, 0.0).astype(np.float32)
     return z_surf

@@ -255,11 +255,12 @@
             </div>
 
             <label class="field">
-              <span>Mapping Mode <span class="help-tip" data-tip="How the input image, 3D model, or function maps to micro-groove orientation angles: Brightness → Shading creates photorealistic directional luster; Direct Angle maps intensity linearly to groove angle; Edge / Contour Flow aligns grooves with image contours.">?</span></span>
+              <span>Mapping Mode <span class="help-tip" data-tip="How the input image, 3D model, or function maps to micro-groove orientation angles: Brightness → Shading creates photorealistic directional luster; Direct Angle maps intensity linearly to groove angle; Edge / Contour Flow aligns grooves with image contours; Two-Image Flip encodes two separate images visible from orthogonal light angles.">?</span></span>
               <select id="anisoMappingMode">
                 <option value="brightness">Brightness → Shading (Inria)</option>
                 <option value="direct_angle">Direct Angle</option>
                 <option value="contour_flow">Edge / Contour Flow</option>
+                <option value="two_image_flip">Two-Image Flip (A ↔ B)</option>
               </select>
             </label>
 
@@ -287,6 +288,76 @@
                 <input type="checkbox" id="anisoContourPerp" />
                 <span>Perpendicular to Contours <span class="help-tip" data-tip="Orient grooves across gradient contours instead of following along them.">?</span></span>
               </label>
+            </div>
+
+            <!-- Two-Image Flip (A ↔ B) sub-panel -->
+            <div class="aniso-flip-box" id="anisoTwoImageFlipBox" style="display:none;">
+              <div class="row-between" style="margin-bottom:6px;">
+                <span class="sub-heading" style="margin:0;">Image B (Second Light Angle)</span>
+                <span class="aniso-img-b-badge empty" id="anisoImageBFilename">No Image B</span>
+              </div>
+              <div class="row-between" style="gap:6px; margin-bottom:6px;">
+                <input type="file" id="anisoImageBFile" accept=".png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,image/*" style="display:none;" />
+                <button type="button" class="btn btn-primary btn-xs" id="btnUploadAnisoImageB">Upload Image B</button>
+                <label class="check-row" style="margin:0;" title="Invert light and dark values of Image B">
+                  <input type="checkbox" id="anisoImageBInvert" />
+                  <span>Invert B</span>
+                </label>
+              </div>
+              <div class="grid-2" style="margin-bottom:4px;">
+                <label class="field" style="margin-bottom:4px;">
+                  <span>Scale (%)</span>
+                  <input type="number" id="anisoImageBScalePct" step="1" min="5" max="400" value="100" />
+                </label>
+                <label class="field" style="margin-bottom:4px;">
+                  <span>Rotate (°)</span>
+                  <input type="number" id="anisoImageBRotateDeg" step="1" min="-360" max="360" value="0" />
+                </label>
+                <label class="field" style="margin-bottom:4px;">
+                  <span>Offset X (mm)</span>
+                  <input type="number" id="anisoImageBOffsetX" step="0.5" min="-150" max="150" value="0" />
+                </label>
+                <label class="field" style="margin-bottom:4px;">
+                  <span>Offset Y (mm)</span>
+                  <input type="number" id="anisoImageBOffsetY" step="0.5" min="-150" max="150" value="0" />
+                </label>
+              </div>
+
+              <div class="grid-2" style="margin-bottom:4px;">
+                <label class="field" style="margin-bottom:4px;">
+                  <span>Flip Mode <span class="help-tip" data-tip="Adaptive Interleaved alternates micro-cells where A and B overlap for crisp separation; Smooth Orthogonal Blend smoothly interpolates groove angles between A and B.">?</span></span>
+                  <select id="anisoFlipMode">
+                    <option value="adaptive_interleaved">Adaptive Interleaved</option>
+                    <option value="smooth_blend">Smooth Orthogonal Blend</option>
+                  </select>
+                </label>
+                <label class="field" style="margin-bottom:4px;" id="anisoFlipCellWrap">
+                  <span>Interleave Cell (mm) <span class="help-tip" data-tip="Checkerboard cell size in mm for overlapping regions in Adaptive Interleaved mode.">?</span></span>
+                  <input type="number" id="anisoFlipCellMm" step="0.05" min="0.1" max="5" value="0.50" />
+                </label>
+              </div>
+
+              <div class="grid-2" style="margin-bottom:4px;">
+                <label class="field" style="margin-bottom:4px;">
+                  <span>Light Angle A (°)</span>
+                  <input type="number" id="anisoFlipAngleA" step="1" min="0" max="360" value="0" />
+                </label>
+                <label class="field" style="margin-bottom:4px;">
+                  <span>Light Angle B (°)</span>
+                  <input type="number" id="anisoFlipAngleB" step="1" min="0" max="360" value="90" />
+                </label>
+              </div>
+
+              <div class="grid-2" style="align-items:center;">
+                <label class="check-row" style="margin:0;" title="Skip engraving grooves where both Image A and Image B are below Dark Threshold">
+                  <input type="checkbox" id="anisoFlipSkipDark" />
+                  <span>Skip Dark Background</span>
+                </label>
+                <label class="field" style="margin-bottom:0;">
+                  <span>Dark Threshold</span>
+                  <input type="number" id="anisoFlipDarkThresh" step="0.01" min="0" max="1" value="0.08" />
+                </label>
+              </div>
             </div>
 
             <!-- 3D Model Relighting Shader sub-panel -->
@@ -574,22 +645,25 @@
                 <div class="func-mode-toggle" id="funcOverlaySourceToggle" role="tablist">
                   <button type="button" class="pill active" id="btnOverlaySrcFunc" data-overlay-src="function" title="Procedural math expression or WGSL/GLSL shader (supports x, y, r, theta, z, z_mm)">ƒ(x,y,z) Function</button>
                   <button type="button" class="pill" id="btnOverlaySrcImage" data-overlay-src="image" title="Blend an uploaded texture image onto the coin relief">🖼 Texture Image</button>
+                  <button type="button" class="pill" id="btnOverlaySrcText" data-overlay-src="text" title="Curved arc or straight engraved/embossed text overlay (supports system &amp; custom .ttf/.otf fonts)">Aa Text</button>
                 </div>
               </div>
 
               <div class="grid-2" style="margin-top:6px;">
                 <label class="field" style="margin-bottom:4px;">
-                  <span>Blend Mode <span class="help-tip" data-tip="How the overlay combines with the base relief: Add embosses/debosses, Max fills low background without altering tall peaks, Subtract carves, Multiply modulates height.">?</span></span>
+                  <span>Blend Mode <span class="help-tip" data-tip="How the overlay combines with the base relief: Add embosses/debosses, Max fills low background without altering tall peaks, Subtract carves, Multiply modulates height, Anisotropic drives flat BRDF shimmer &amp; micro-grooves without altering Z.">?</span></span>
                   <select id="funcOverlayBlend">
                     <option value="add">Add (Emboss/Deboss)</option>
                     <option value="max">Max (Background Fill)</option>
                     <option value="subtract">Subtract (Carve)</option>
                     <option value="multiply">Multiply</option>
+                    <option value="anisotropic">Anisotropic (Flat Shimmer)</option>
                   </select>
                 </label>
-                <label class="field" style="margin-bottom:4px;">
+                <label class="field" id="funcOverlayDepthField" style="margin-bottom:4px;">
                   <span>Overlay Depth (mm) <span class="help-tip" data-tip="Amplitude of the overlay texture in mm relative to the relief depth.">?</span></span>
                   <input type="number" id="funcOverlayDepthMm" step="0.01" min="0" max="20" value="0.15" />
+                  <span id="funcOverlayAnisoDepthNote" class="hint" style="display:none; font-size:11px; margin-top:3px; color:#9ec5fe;">Flat anisotropic shimmer — depth set on Anisotropic Engrave op</span>
                 </label>
                 <label class="field" style="margin-bottom:4px;">
                   <span>Output Fit <span class="help-tip" data-tip="Clamp [0,1] keeps base relief heights exact and clips overflow; Auto-fit rescales the combined result to fill [0,1].">?</span></span>
@@ -620,11 +694,12 @@
               </div>
 
               <label class="field" style="margin-bottom:4px;">
-                <span>Mask Mode <span class="help-tip" data-tip="Where the overlay applies: Everywhere across the coin, Flat Field Only (base height below Threshold), or Model / Relief Only (base height above Threshold).">?</span></span>
+                <span>Mask Mode <span class="help-tip" data-tip="Where the overlay applies: Everywhere across the coin, Flat Field Only (base height below Threshold), Model / Relief Only (base height above Threshold), or Rim Only (composited directly onto the raised coin rim).">?</span></span>
                 <select id="funcOverlayMaskMode">
                   <option value="all">Everywhere</option>
                   <option value="field_only">Flat Field Only</option>
                   <option value="model_only">Model / Relief Only</option>
+                  <option value="rim_only">Rim Only</option>
                 </select>
               </label>
               <div class="grid-2" id="funcOverlayFieldRow" style="display:none; margin-bottom:4px;">
@@ -669,6 +744,99 @@
                     <span>Invert Texture</span>
                   </label>
                 </div>
+              </div>
+
+              <!-- Text Overlay Panel (shown when Overlay Source = Text) -->
+              <div class="overlay-text-panel" id="funcOverlayTextPanel" style="display:none;">
+                <div class="overlay-text-top-row">
+                  <div class="overlay-text-input-col">
+                    <label class="field" style="margin-bottom:4px;">
+                      <span>Text <span class="help-tip" data-tip="Text to engrave or emboss. Supports multi-line text in Straight layout.">?</span></span>
+                      <textarea id="funcOverlayTextContent" rows="2" placeholder="LIBERTY · 2026" spellcheck="false"></textarea>
+                    </label>
+                  </div>
+                  <img id="funcOverlayTextThumb" class="func-thumb overlay-text-thumb" alt="Text overlay preview" title="1:1 coin-coordinate grayscale preview of text mask" />
+                </div>
+
+                <div class="grid-2" style="margin-bottom:4px;">
+                  <label class="field" style="margin-bottom:4px;">
+                    <span>Layout</span>
+                    <select id="funcOverlayTextLayout">
+                      <option value="arc">Curved Arc</option>
+                      <option value="straight">Straight</option>
+                    </select>
+                  </label>
+                  <div class="field" style="margin-bottom:4px;">
+                    <span>Style</span>
+                    <div class="overlay-text-style-row">
+                      <label class="overlay-style-chip" title="Bold weight">
+                        <input type="checkbox" id="funcOverlayTextBold" checked />
+                        <span><strong>B</strong> Bold</span>
+                      </label>
+                      <label class="overlay-style-chip" title="Italic style">
+                        <input type="checkbox" id="funcOverlayTextItalic" />
+                        <span><em>I</em> Italic</span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="overlay-font-row" style="margin-bottom:6px;">
+                  <label class="field" style="margin:0; flex:1;">
+                    <span>Font <span class="help-tip" data-tip="Choose a curated coin font, search all installed OS system fonts (Server Mode), or load any local .ttf/.otf font file.">?</span></span>
+                    <input type="text" id="funcOverlayTextFont" list="systemFontsList" value="Georgia" placeholder="Search or pick a font…" autocomplete="off" />
+                    <datalist id="systemFontsList">
+                      <option value="Georgia"></option>
+                      <option value="Times New Roman"></option>
+                      <option value="Garamond"></option>
+                      <option value="Cinzel"></option>
+                      <option value="Arial Black"></option>
+                      <option value="Impact"></option>
+                      <option value="Courier New"></option>
+                    </datalist>
+                  </label>
+                  <input type="file" id="funcOverlayFontFile" accept=".ttf,.otf,.woff,.woff2" style="display:none;" />
+                  <button type="button" class="btn btn-secondary btn-xs overlay-load-font-btn" id="btnOverlayLoadFont" title="Load a custom .ttf or .otf font file from disk">+ Load .ttf/.otf</button>
+                </div>
+
+                <div class="grid-3" style="margin-bottom:4px;">
+                  <label class="field" style="margin-bottom:4px;">
+                    <span>Size (mm)</span>
+                    <input type="number" id="funcOverlayTextSizeMm" step="0.1" min="0.3" max="40" value="2.2" />
+                  </label>
+                  <label class="field" style="margin-bottom:4px;">
+                    <span>Letter Spacing</span>
+                    <input type="number" id="funcOverlayTextLetterSpacing" step="0.05" min="-2" max="10" value="0" />
+                  </label>
+                  <label class="field" style="margin-bottom:4px;">
+                    <span>Bevel / Soften (mm) <span class="help-tip" data-tip="Smooth edge slope width in mm for cleaner V-bit and ball-nose engraving walls.">?</span></span>
+                    <input type="number" id="funcOverlayTextBevelMm" step="0.02" min="0" max="2" value="0.08" />
+                  </label>
+                </div>
+
+                <div id="funcOverlayTextArcRow">
+                  <div class="grid-2" style="margin-bottom:4px;">
+                    <label class="field" style="margin-bottom:4px;">
+                      <span class="row-between" style="gap:4px;">
+                        <span>Arc Radius (mm)</span>
+                        <span class="overlay-snap-btns">
+                          <button type="button" class="btn btn-ghost btn-xs overlay-snap-btn" id="btnTextSnapRim" title="Snap arc radius to the center of the raised coin rim: (r_inner + r_outer) / 2">Rim</button>
+                          <button type="button" class="btn btn-ghost btn-xs overlay-snap-btn" id="btnTextSnapField" title="Snap arc radius to outer coin field: 0.78 × r_inner">Field</button>
+                        </span>
+                      </span>
+                      <input type="number" id="funcOverlayTextArcRadiusMm" step="0.1" min="0.5" max="100" value="18.5" />
+                    </label>
+                    <label class="field" style="margin-bottom:4px;">
+                      <span>Start Angle (°) <span class="help-tip" data-tip="Center angle of the text arc in coin coordinates: 90° = top center, 270° = bottom center, 0° = right.">?</span></span>
+                      <input type="number" id="funcOverlayTextArcStartDeg" step="1" min="-360" max="360" value="90" />
+                    </label>
+                  </div>
+                  <label class="check-row" style="margin-top:2px; margin-bottom:4px;" title="Flip bottom-arc text so it reads left-to-right upright along the lower half of the coin">
+                    <input type="checkbox" id="funcOverlayTextArcFlip" />
+                    <span>Bottom / Upright Flip</span>
+                  </label>
+                </div>
+                <div class="muted-note" id="funcOverlayTextInfo">1024×1024 px · 1:1 coin mm mapping</div>
               </div>
 
               <!-- Second Function Editor instance (overlay) -->
@@ -1122,6 +1290,18 @@
             <input type="range" id="anisoViewContrast" min="0.2" max="2.5" step="0.05" value="1.15" />
             <span class="aniso-vp-val" id="anisoViewContrastVal">1.15</span>
           </label>
+          <div class="aniso-vp-actions">
+            <button type="button" class="pill active aniso-vp-btn" id="anisoGizmoToggle" aria-pressed="true" title="Show or hide the 3D virtual light position &amp; direction gizmo">☀ Gizmo</button>
+            <button type="button" class="pill aniso-vp-btn" id="anisoSweepToggle" aria-pressed="false" title="Animate light orbit or coin rotation to preview brushed-metal shimmer">▶ Sweep</button>
+            <span class="aniso-vp-flip-btns" id="anisoFlipViewBtns" style="display:none;">
+              <button type="button" class="pill aniso-vp-btn" id="anisoViewABtn" title="Snap Light Azimuth to Image A angle">☀ View A</button>
+              <button type="button" class="pill aniso-vp-btn" id="anisoViewBBtn" title="Snap Light Azimuth to Image B angle">☀ View B</button>
+            </span>
+            <select id="anisoSweepMode" class="aniso-vp-select" aria-label="Sweep animation mode" title="Sweep animation mode: orbit the virtual light or rotate the coin">
+              <option value="orbit_light" selected>Orbit Light</option>
+              <option value="rotate_coin">Rotate Coin</option>
+            </select>
+          </div>
         </div>
       </div>
 
@@ -1342,28 +1522,38 @@
               <span>Auto-Blow <span class="help-tip" data-tip="Enable Makera Z1 built-in air blow / chip clearing during the cut.">?</span></span>
             </label>
           </div>
-
-          <label class="field" style="margin-top:10px; margin-bottom:6px;">
-            <span>Z-Probe Target <span class="help-tip" data-tip="Work-coordinate (X, Y) point where Z1 probes Z=0. Independent of the 'Z=0 at Post-Facing Rim' export shift.">?</span></span>
-            <select id="z1ProbeMode">
-              <option value="origin" selected>Work Origin (0, 0)</option>
-              <option value="rim">Rim Center</option>
-              <option value="custom">Custom (X, Y)</option>
-            </select>
+          <label class="check-row" style="margin-top:8px;" title="Shift exported Z coordinates so Z=0 sits on the post-facing rim top instead of the raw blank top">
+            <input type="checkbox" id="z1ZeroAtPostFacingRim" />
+            <span>Zero at Post-Facing Rim <span class="muted-note" id="z1ZeroAtPostFacingRimHint" style="display:inline; margin-left:4px;"></span></span>
           </label>
 
-          <div class="grid-2 z1-probe-coords-grid">
-            <label class="field" style="margin-bottom:0;">
-              <span>Probe X (mm)</span>
-              <input type="number" id="z1ProbeX" step="0.01" value="0.00" readonly />
-            </label>
-            <label class="field" style="margin-bottom:0;">
-              <span>Probe Y (mm)</span>
-              <input type="number" id="z1ProbeY" step="0.01" value="0.00" readonly />
-            </label>
+          <div class="z1-probe-off-warn" id="z1AutoZProbeWarn" style="display:none;" role="alert">
+            ⚠ Auto Z-Probe OFF: Z1 will use active G54 work zero; pre-flight soft-limit check still runs.
           </div>
-          <div class="muted-note z1-probe-hint" id="z1ProbeTargetHint">
-            Probes at Work Origin (0.00, 0.00 mm). Independent of Z=0 at Post-Facing Rim.
+
+          <div class="z1-probe-target-section" id="z1ProbeTargetSection">
+            <label class="field" style="margin-top:10px; margin-bottom:6px;">
+              <span>Z-Probe Target <span class="help-tip" data-tip="Work-coordinate (X, Y) point where Z1 probes Z=0. Independent of the 'Zero at Post-Facing Rim' export shift.">?</span></span>
+              <select id="z1ProbeMode">
+                <option value="origin" selected>Work Origin (0, 0)</option>
+                <option value="rim">Rim Center</option>
+                <option value="custom">Custom (X, Y)</option>
+              </select>
+            </label>
+
+            <div class="grid-2 z1-probe-coords-grid">
+              <label class="field" style="margin-bottom:0;">
+                <span>Probe X (mm)</span>
+                <input type="number" id="z1ProbeX" step="0.01" value="0.00" readonly />
+              </label>
+              <label class="field" style="margin-bottom:0;">
+                <span>Probe Y (mm)</span>
+                <input type="number" id="z1ProbeY" step="0.01" value="0.00" readonly />
+              </label>
+            </div>
+            <div class="muted-note z1-probe-hint" id="z1ProbeTargetHint">
+              Probes at Work Origin (0.00, 0.00 mm). Independent of Z=0 at Post-Facing Rim.
+            </div>
           </div>
         </div>
 

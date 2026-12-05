@@ -90,19 +90,22 @@ def query_z1_status(base_url: str, timeout: float = 1.5) -> Dict[str, Any]:
     }
 
 
-def compute_gcode_xy_bbox(nc_text: str) -> Tuple[float, float, float, float]:
-    """Parse G0/G1/G2/G3 work-coordinate X/Y moves and return (xmin, ymin, xmax, ymax)."""
+def compute_gcode_xyz_bbox(nc_text: str) -> Dict[str, float]:
+    """Parse G0/G1/G2/G3 work-coordinate X/Y/Z moves and return {xmin, xmax, ymin, ymax, zmin, zmax}."""
     if not nc_text:
-        return (0.0, 0.0, 0.0, 0.0)
+        return {"xmin": 0.0, "xmax": 0.0, "ymin": 0.0, "ymax": 0.0, "zmin": 0.0, "zmax": 0.0}
 
     motion_mode: Optional[int] = None
     is_relative = False
     cur_x: Optional[float] = None
     cur_y: Optional[float] = None
+    cur_z: Optional[float] = None
     xmin = math.inf
     ymin = math.inf
+    zmin = math.inf
     xmax = -math.inf
     ymax = -math.inf
+    zmax = -math.inf
 
     for raw_line in nc_text.splitlines():
         line = _PARENS_COMMENT_RE.sub(" ", raw_line)
@@ -120,6 +123,7 @@ def compute_gcode_xy_bbox(nc_text: str) -> Tuple[float, float, float, float]:
         non_work_line = False
         x_val: Optional[float] = None
         y_val: Optional[float] = None
+        z_val: Optional[float] = None
 
         for letter, num_str in words:
             code = letter.upper()
@@ -152,15 +156,22 @@ def compute_gcode_xy_bbox(nc_text: str) -> Tuple[float, float, float, float]:
                     y_val = float(num_str)
                 except ValueError:
                     pass
+            elif code == "Z":
+                try:
+                    z_val = float(num_str)
+                except ValueError:
+                    pass
 
         if non_work_line:
             continue
 
-        if motion_mode in (0, 1, 2, 3) and (x_val is not None or y_val is not None):
+        if motion_mode in (0, 1, 2, 3) and (x_val is not None or y_val is not None or z_val is not None):
             if x_val is not None:
                 cur_x = (cur_x or 0.0) + x_val if is_relative else x_val
             if y_val is not None:
                 cur_y = (cur_y or 0.0) + y_val if is_relative else y_val
+            if z_val is not None:
+                cur_z = (cur_z or 0.0) + z_val if is_relative else z_val
 
             if cur_x is not None:
                 if cur_x < xmin:
@@ -172,14 +183,32 @@ def compute_gcode_xy_bbox(nc_text: str) -> Tuple[float, float, float, float]:
                     ymin = cur_y
                 if cur_y > ymax:
                     ymax = cur_y
+            if cur_z is not None:
+                if cur_z < zmin:
+                    zmin = cur_z
+                if cur_z > zmax:
+                    zmax = cur_z
 
-    if xmin == math.inf and ymin == math.inf:
-        return (0.0, 0.0, 0.0, 0.0)
     if xmin == math.inf:
         xmin = xmax = 0.0
     if ymin == math.inf:
         ymin = ymax = 0.0
-    return (round(xmin, 4), round(ymin, 4), round(xmax, 4), round(ymax, 4))
+    if zmin == math.inf:
+        zmin = zmax = 0.0
+    return {
+        "xmin": round(xmin, 4),
+        "xmax": round(xmax, 4),
+        "ymin": round(ymin, 4),
+        "ymax": round(ymax, 4),
+        "zmin": round(zmin, 4),
+        "zmax": round(zmax, 4),
+    }
+
+
+def compute_gcode_xy_bbox(nc_text: str) -> Tuple[float, float, float, float]:
+    """Parse G0/G1/G2/G3 work-coordinate X/Y moves and return (xmin, ymin, xmax, ymax)."""
+    bb = compute_gcode_xyz_bbox(nc_text)
+    return (bb["xmin"], bb["ymin"], bb["xmax"], bb["ymax"])
 
 
 def compute_probe_offsets(
@@ -289,6 +318,7 @@ def _build_z1_job_multipart(
     z_probe_offset_y: float,
     auto_blow: bool,
     start: bool,
+    bbox: Optional[Dict[str, float]] = None,
 ) -> Tuple[bytes, str]:
     fields = {
         "auto_z_probe": "true" if auto_z_probe else "false",
@@ -299,6 +329,10 @@ def _build_z1_job_multipart(
         "auto_blow": "true" if auto_blow else "false",
         "start": "true" if start else "false",
     }
+    if bbox is not None:
+        fields["bbox"] = json.dumps(
+            {k: round(float(v), 4) for k, v in bbox.items() if k in ("xmin", "xmax", "ymin", "ymax", "zmin", "zmax")}
+        )
     return encode_multipart_form_data(
         fields=fields,
         file_field="file",
@@ -320,6 +354,7 @@ def submit_z1_job(
     z_probe_offset_y: float,
     auto_blow: bool,
     start: bool,
+    bbox: Optional[Dict[str, float]] = None,
     timeout: Optional[float] = None,
 ) -> Dict[str, Any]:
     """POST multipart/form-data job upload/run request to `<base_url>/api/z1/jobs`."""
@@ -340,6 +375,7 @@ def submit_z1_job(
         z_probe_offset_y=z_probe_offset_y,
         auto_blow=auto_blow,
         start=start,
+        bbox=bbox,
     )
     req = urllib.request.Request(
         endpoint,
@@ -421,6 +457,7 @@ def start_z1_job_async(
     z_probe_offset_y: float,
     auto_blow: bool,
     start: bool,
+    bbox: Optional[Dict[str, float]] = None,
     timeout: float = 15.0,
 ) -> Dict[str, Any]:
     """Start an async Z1 upload/run task via `POST <base_url>/api/z1/jobs?async=1`."""
@@ -437,6 +474,7 @@ def start_z1_job_async(
         z_probe_offset_y=z_probe_offset_y,
         auto_blow=auto_blow,
         start=start,
+        bbox=bbox,
     )
     req = urllib.request.Request(
         endpoint,

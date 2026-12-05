@@ -3,8 +3,10 @@ use std::sync::OnceLock;
 use coincam_core::anisotropic::{
     build_region_mask as core_build_region_mask,
     compute_anisotropic_field as core_compute_anisotropic_field,
+    compute_two_image_flip_field as core_compute_two_image_flip_field,
     generate_streamline_paths as core_generate_streamline_paths,
     generate_stripe_phasor_paths as core_generate_stripe_phasor_paths, AnisoFieldConfig,
+    TwoImageFlipConfig,
 };
 use coincam_core::bvh::MeshDropCutterBvh;
 use coincam_core::funcexpr::{self, CancelToken, EvalError, FuncMode, GridSpec};
@@ -826,6 +828,86 @@ fn compute_anisotropic_field_rs<'py>(
 }
 
 #[pyfunction]
+#[pyo3(signature = (img_a, img_b, mask, res_mm, config_json = "{}"))]
+fn compute_two_image_flip_field_rs<'py>(
+    py: Python<'py>,
+    img_a: PyReadonlyArray2<'py, f32>,
+    img_b: PyReadonlyArray2<'py, f32>,
+    mask: PyReadonlyArray2<'py, u8>,
+    res_mm: f64,
+    config_json: &str,
+) -> PyResult<(
+    Bound<'py, PyArray2<f32>>,
+    Bound<'py, PyArray2<u8>>,
+    Bound<'py, PyArray2<f32>>,
+)> {
+    let a_view = img_a.as_array();
+    let (ny, nx) = a_view.dim();
+    let b_view = img_b.as_array();
+    if b_view.dim() != (ny, nx) {
+        return Err(PyValueError::new_err(format!(
+            "img_b shape {:?} does not match img_a shape ({ny}, {nx})",
+            b_view.dim()
+        )));
+    }
+    let m_view = mask.as_array();
+    if m_view.dim() != (ny, nx) {
+        return Err(PyValueError::new_err(format!(
+            "mask shape {:?} does not match img_a shape ({ny}, {nx})",
+            m_view.dim()
+        )));
+    }
+
+    let cfg: TwoImageFlipConfig = if config_json.trim().is_empty() {
+        TwoImageFlipConfig::default()
+    } else {
+        serde_json::from_str(config_json)
+            .map_err(|e| PyValueError::new_err(format!("invalid config_json: {e}")))?
+    };
+
+    let a_std = a_view.as_standard_layout();
+    let b_std = b_view.as_standard_layout();
+    let m_std = m_view.as_standard_layout();
+    let a_slice = a_std
+        .as_slice()
+        .ok_or_else(|| PyValueError::new_err("img_a is not contiguous"))?;
+    let b_slice = b_std
+        .as_slice()
+        .ok_or_else(|| PyValueError::new_err("img_b is not contiguous"))?;
+    let m_slice = m_std
+        .as_slice()
+        .ok_or_else(|| PyValueError::new_err("mask is not contiguous"))?;
+
+    let (theta, out_mask, lum) = py.allow_threads(|| {
+        core_compute_two_image_flip_field(
+            a_slice,
+            b_slice,
+            nx,
+            ny,
+            res_mm,
+            m_slice,
+            &cfg.flip_mode,
+            cfg.cell_mm,
+            cfg.angle_a_deg,
+            cfg.angle_b_deg,
+            cfg.dark_thresh,
+            cfg.skip_dark,
+        )
+    });
+
+    let theta_arr = PyArray1::from_vec(py, theta)
+        .reshape([ny, nx])
+        .map_err(|e| PyValueError::new_err(format!("failed to reshape theta: {e}")))?;
+    let mask_arr = PyArray1::from_vec(py, out_mask)
+        .reshape([ny, nx])
+        .map_err(|e| PyValueError::new_err(format!("failed to reshape out_mask: {e}")))?;
+    let lum_arr = PyArray1::from_vec(py, lum)
+        .reshape([ny, nx])
+        .map_err(|e| PyValueError::new_err(format!("failed to reshape luminance: {e}")))?;
+    Ok((theta_arr, mask_arr, lum_arr))
+}
+
+#[pyfunction]
 #[pyo3(signature = (cut_mask, base_relief_norm, res_mm, region_mask = "all", threshold = 0.08, clearance_mm = 0.25))]
 fn build_anisotropic_region_mask_rs<'py>(
     py: Python<'py>,
@@ -940,6 +1022,7 @@ fn _coincam_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(func_prelude_names, m)?)?;
     m.add_function(wrap_pyfunction!(parametric_eval_curves, m)?)?;
     m.add_function(wrap_pyfunction!(compute_anisotropic_field_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_two_image_flip_field_rs, m)?)?;
     m.add_function(wrap_pyfunction!(build_anisotropic_region_mask_rs, m)?)?;
     m.add_function(wrap_pyfunction!(generate_anisotropic_paths_rs, m)?)?;
     Ok(())

@@ -1,6 +1,7 @@
 use crate::anisotropic::{
-    build_region_mask, compute_anisotropic_field, generate_streamline_paths,
-    generate_stripe_phasor_paths, AnisoFieldConfig, RelightParams,
+    build_region_mask, compute_anisotropic_field, compute_two_image_flip_field,
+    generate_streamline_paths, generate_stripe_phasor_paths, relight_scalar_field,
+    AnisoFieldConfig, RelightParams,
 };
 use crate::geometry::{
     build_target_surface_z, compute_effective_grid_resolution, create_coin_grid, encode_grid_f32_b64,
@@ -3059,6 +3060,8 @@ fn plan_anisotropic_engrave_moves(
     eff_face_depth: f64,
     side_setup: Option<&SideReliefSetup>,
     norm_relief: Option<&[f32]>,
+    aniso_image_b: Option<&[f32]>,
+    aniso_overlay: Option<(&[f32], &[u8])>,
 ) -> (Vec<ToolpathMove>, Vec<String>) {
     let w = grid.nx;
     let h = grid.ny;
@@ -3073,7 +3076,7 @@ fn plan_anisotropic_engrave_moves(
     }
 
     let is_flat_aniso_side = side_setup.is_some_and(|s| s.surface_mode == "anisotropic");
-    let drape_on_relief = !is_flat_aniso_side && op.aniso_drape_on_relief;
+    let is_rim_only = op.aniso_region_mask == "rim_only";
 
     let relief_depth = side_setup.map(|s| s.relief_depth).unwrap_or(0.8).max(1e-6);
     let top_offset = side_setup.map(|s| s.top_offset).unwrap_or(0.0);
@@ -3082,7 +3085,7 @@ fn plan_anisotropic_engrave_moves(
 
     // Use provided normalized scalar relief [0, 1] when available (essential on flat anisotropic
     // sides where target_z is flat at -face_depth), else reconstruct from target_z.
-    let base_norm: Vec<f32> = if let Some(nr) = norm_relief {
+    let mut base_norm: Vec<f32> = if let Some(nr) = norm_relief {
         if nr.len() == n {
             nr.to_vec()
         } else {
@@ -3106,18 +3109,60 @@ fn plan_anisotropic_engrave_moves(
         tmp
     };
 
-    // Build cut_mask_u8 respecting raised coin rim (and rim wall clearance in "all" mode) and optional area mask
-    let exclude_rim = side_setup.is_some_and(|s| s.add_coin_rim && s.rim_width > 0.0);
-    let r_inner = if exclude_rim {
-        let rim_w = side_setup.map(|s| s.rim_width).unwrap_or(0.0);
+    // Build cut_mask_u8 respecting raised coin rim (or targeting rim annulus for "rim_only") and optional area mask
+    let has_rim = side_setup.is_some_and(|s| s.add_coin_rim && s.rim_width > 0.0);
+    let rim_w = side_setup.map(|s| s.rim_width).unwrap_or(0.0);
+    let r_outer = grid.cut_radius();
+    let r_inner_raw = (r_outer - rim_w).max(0.0);
+    let clearance = op.aniso_clearance_mm.max(0.0);
+    let r_rim_lo = r_inner_raw + clearance;
+    let r_rim_hi = r_outer - clearance;
+
+    let valid_aniso_ov = if op.aniso_source == "side_input" {
+        aniso_overlay.filter(|(s, m)| s.len() == n && m.len() == n)
+    } else {
+        None
+    };
+
+    if valid_aniso_ov.is_none() && is_rim_only && op.aniso_source == "side_input" && has_rim {
+        let mut rz_min = f32::INFINITY;
+        let mut rz_max = f32::NEG_INFINITY;
+        for i in 0..n {
+            if grid.cut_mask[i] {
+                let r = grid.radius_map[i] as f64;
+                if r >= r_inner_raw && r <= r_outer {
+                    let zv = target_z[i];
+                    if zv < rz_min {
+                        rz_min = zv;
+                    }
+                    if zv > rz_max {
+                        rz_max = zv;
+                    }
+                }
+            }
+        }
+        if rz_max.is_finite() && rz_min.is_finite() && (rz_max - rz_min) > 1e-4 {
+            let inv_span = 1.0 / (rz_max - rz_min);
+            for i in 0..n {
+                if grid.cut_mask[i] {
+                    let r = grid.radius_map[i] as f64;
+                    if r >= r_inner_raw && r <= r_outer {
+                        base_norm[i] = ((target_z[i] - rz_min) * inv_span).clamp(0.0, 1.0);
+                    }
+                }
+            }
+        }
+    }
+
+    let r_inner = if has_rim {
         let rim_clear = if op.aniso_region_mask == "all" {
-            op.aniso_clearance_mm.max(0.0)
+            clearance
         } else {
             0.0
         };
-        (grid.cut_radius() - rim_w - rim_clear).max(0.0)
+        (r_outer - rim_w - rim_clear).max(0.0)
     } else {
-        grid.cut_radius()
+        r_outer
     };
     let mut cut_mask_u8 = vec![0_u8; n];
     for iy in 0..h {
@@ -3128,7 +3173,12 @@ fn plan_anisotropic_engrave_moves(
             if !grid.cut_mask[idx] {
                 continue;
             }
-            if exclude_rim && (grid.radius_map[idx] as f64) >= r_inner {
+            let r = grid.radius_map[idx] as f64;
+            if is_rim_only {
+                if !has_rim || r_rim_lo >= r_rim_hi || r < r_rim_lo || r > r_rim_hi {
+                    continue;
+                }
+            } else if has_rim && r >= r_inner {
                 continue;
             }
             if op.area_mask_enabled {
@@ -3160,7 +3210,7 @@ fn plan_anisotropic_engrave_moves(
     }
 
     // Build region mask (all / field_only / model_only with Euclidean clearance)
-    let region_mask = build_region_mask(
+    let mut region_mask = build_region_mask(
         &cut_mask_u8,
         &base_norm,
         w,
@@ -3170,6 +3220,14 @@ fn plan_anisotropic_engrave_moves(
         op.aniso_field_threshold as f32,
         op.aniso_clearance_mm as f32,
     );
+    if let Some((ov_scalar, ov_mask)) = valid_aniso_ov {
+        base_norm = ov_scalar.to_vec();
+        for i in 0..n {
+            if ov_mask[i] == 0 {
+                region_mask[i] = 0;
+            }
+        }
+    }
 
     // Build AnisoFieldConfig from side_setup + per-op overrides
     let mapping_mode = op
@@ -3192,9 +3250,10 @@ fn plan_anisotropic_engrave_moves(
         contour_perpendicular: side_setup
             .map(|s| s.aniso_contour_perpendicular)
             .unwrap_or(false),
-        relight_enabled: side_setup
-            .map(|s| s.aniso_relight_enabled && s.source_type == "mesh")
-            .unwrap_or(false),
+        relight_enabled: valid_aniso_ov.is_none()
+            && side_setup
+                .map(|s| s.aniso_relight_enabled && s.source_type == "mesh")
+                .unwrap_or(false),
         relight: RelightParams {
             azimuth_deg: side_setup
                 .map(|s| s.aniso_relight_azimuth_deg)
@@ -3214,22 +3273,65 @@ fn plan_anisotropic_engrave_moves(
         ..AnisoFieldConfig::default()
     };
 
-    let (theta, luminance) = compute_anisotropic_field(
-        &base_norm,
-        &region_mask,
-        w,
-        h,
-        dx,
-        if is_flat_aniso_side { 0.0 } else { relief_depth },
-        &cfg,
-    );
+    let eff_relief_depth = if is_flat_aniso_side { 0.0 } else { relief_depth };
+    let (theta, eff_mask, luminance) =
+        if cfg.mapping_mode == "two_image_flip" && cfg.source != "preset" {
+            let img_a: Vec<f32> = if cfg.relight_enabled && eff_relief_depth > 1e-6 {
+                relight_scalar_field(&base_norm, w, h, dx, eff_relief_depth, &cfg.relight)
+            } else {
+                base_norm.clone()
+            };
+            let img_b_owned: Vec<f32>;
+            let img_b_slice: &[f32] = match aniso_image_b {
+                Some(b) if b.len() == n => b,
+                _ => {
+                    img_b_owned = vec![0.0_f32; n];
+                    &img_b_owned
+                }
+            };
+            let flip_mode = side_setup
+                .map(|s| s.aniso_flip_mode.as_str())
+                .unwrap_or("adaptive_interleaved");
+            let cell_mm = side_setup.map(|s| s.aniso_flip_cell_mm).unwrap_or(0.50);
+            let az_a = side_setup.map(|s| s.aniso_flip_angle_a_deg).unwrap_or(0.0);
+            let az_b = side_setup.map(|s| s.aniso_flip_angle_b_deg).unwrap_or(90.0);
+            let dark_thresh = side_setup
+                .map(|s| s.aniso_flip_dark_thresh as f32)
+                .unwrap_or(0.08);
+            let skip_dark = side_setup.map(|s| s.aniso_flip_skip_dark).unwrap_or(false);
+            compute_two_image_flip_field(
+                &img_a,
+                img_b_slice,
+                w,
+                h,
+                dx,
+                &region_mask,
+                flip_mode,
+                cell_mm,
+                az_a,
+                az_b,
+                dark_thresh,
+                skip_dark,
+            )
+        } else {
+            let (th, lum) = compute_anisotropic_field(
+                &base_norm,
+                &region_mask,
+                w,
+                h,
+                dx,
+                eff_relief_depth,
+                &cfg,
+            );
+            (th, region_mask, lum)
+        };
 
     let stepover = op.stepover.max(0.01);
     let stitch_tol = op.aniso_stitch_tol_mm.max(0.0);
     let polylines = if op.aniso_algorithm == "streamlines" {
-        generate_streamline_paths(&theta, &region_mask, w, h, dx, stepover, stitch_tol)
+        generate_streamline_paths(&theta, &eff_mask, w, h, dx, stepover, stitch_tol)
     } else {
-        generate_stripe_phasor_paths(&theta, &region_mask, w, h, dx, stepover, stitch_tol)
+        generate_stripe_phasor_paths(&theta, &eff_mask, w, h, dx, stepover, stitch_tol)
     };
 
     if polylines.is_empty() {
@@ -3239,9 +3341,42 @@ fn plan_anisotropic_engrave_moves(
 
     let safe_z = blank.safe_z.max(0.5);
     let skim_clear = blank.skim_clearance.max(0.2);
+    let mut rim_has_z_var = false;
+    let mut rim_z_vals: Vec<f32> = Vec::new();
+    if is_rim_only {
+        let mut rz_min = f32::INFINITY;
+        let mut rz_max = f32::NEG_INFINITY;
+        for i in 0..n {
+            if eff_mask[i] != 0 {
+                let zv = target_z[i];
+                rim_z_vals.push(zv);
+                if zv < rz_min {
+                    rz_min = zv;
+                }
+                if zv > rz_max {
+                    rz_max = zv;
+                }
+            }
+        }
+        if rz_max.is_finite() && rz_min.is_finite() && (rz_max - rz_min) > 1e-4 {
+            rim_has_z_var = true;
+        }
+    }
+    let drape_on_relief = if is_rim_only {
+        op.aniso_drape_on_relief && rim_has_z_var
+    } else {
+        !is_flat_aniso_side && op.aniso_drape_on_relief
+    };
     let has_flat_proud_rim = is_flat_aniso_side
         && side_setup.is_some_and(|s| s.add_coin_rim && s.rim_width > 0.0 && s.top_offset > 0.0);
-    let flat_ref_z = if is_flat_aniso_side {
+    let flat_ref_z = if is_rim_only {
+        if !is_flat_aniso_side && op.aniso_drape_on_relief && !rim_z_vals.is_empty() {
+            rim_z_vals.sort_by(|a, b| a.total_cmp(b));
+            rim_z_vals[rim_z_vals.len() / 2] as f64
+        } else {
+            -eff_face_depth
+        }
+    } else if is_flat_aniso_side {
         if has_flat_proud_rim {
             -(eff_face_depth + top_offset)
         } else {
@@ -3278,11 +3413,14 @@ fn plan_anisotropic_engrave_moves(
         let sz = sample_z_at(sx, sy);
 
         if let Some((px, py)) = prev_end {
-            let link_max_z = if drape_on_relief {
+            let mut link_max_z = if drape_on_relief {
                 max_z_along_link(target_z, h, w, x0, y0, dx, px, py, sx, sy) as f64
             } else {
                 flat_ref_z.max(-eff_face_depth)
             };
+            if is_rim_only {
+                link_max_z = link_max_z.max(-eff_face_depth);
+            }
             let travel_z = (link_max_z + skim_clear).min(safe_z);
             moves.push(ToolpathMove::new(MoveKind::Rapid, px, py, travel_z, ChainRole::Finish));
             moves.push(ToolpathMove::new(MoveKind::Skim, sx, sy, travel_z, ChainRole::Finish));
@@ -3317,9 +3455,45 @@ pub async fn plan_operation_async(
     face_depth: f64,
     side_setup: Option<&SideReliefSetup>,
     later_ops: Option<&[(OperationParams, ToolDefinition)]>,
+    reachability_cache: Option<&mut ReachabilityCache>,
+    accel: Option<&dyn AsyncComputeAccelerator>,
+    norm_relief: Option<&[f32]>,
+) -> OperationResult {
+    plan_operation_async_with_aniso_b(
+        op,
+        tool,
+        target_z,
+        current_stock_z,
+        grid,
+        blank,
+        face_depth,
+        side_setup,
+        later_ops,
+        reachability_cache,
+        accel,
+        norm_relief,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn plan_operation_async_with_aniso_b(
+    op: &OperationParams,
+    tool: &ToolDefinition,
+    target_z: &[f32],
+    current_stock_z: &[f32],
+    grid: &CoinGrid,
+    blank: &BlankSetup,
+    face_depth: f64,
+    side_setup: Option<&SideReliefSetup>,
+    later_ops: Option<&[(OperationParams, ToolDefinition)]>,
     mut reachability_cache: Option<&mut ReachabilityCache>,
     accel: Option<&dyn AsyncComputeAccelerator>,
     norm_relief: Option<&[f32]>,
+    aniso_image_b: Option<&[f32]>,
+    aniso_overlay: Option<(&[f32], &[u8])>,
 ) -> OperationResult {
     let n_cells = grid.ny * grid.nx;
     let eff_face_depth = if let Some(ss) = side_setup {
@@ -3406,6 +3580,8 @@ pub async fn plan_operation_async(
                 eff_face_depth,
                 side_setup,
                 norm_relief,
+                aniso_image_b,
+                aniso_overlay,
             );
             direct_moves = Some(amoves);
             op_warnings = warns;
@@ -3929,6 +4105,230 @@ pub async fn plan_operation_async(
                                     exempt_stock_prune: true,
                                 });
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        StrategyType::RimEngrave => {
+            // Rim Engrave: drop-cutter concentric circular passes strictly on the rim annulus
+            // (r_inner <= r <= r_outer), skipping untouched flat rim areas and using multi-depth stepdowns.
+            let z_leave = op.stock_to_leave_z as f32;
+            let neg_t = -(blank.thickness as f32);
+            let mut target_shifted = vec![0.0_f32; n_cells];
+            for i in 0..n_cells {
+                if blank.rim_margin <= 1e-5 {
+                    target_shifted[i] = if grid.blank_mask[i] {
+                        target_z[i] + z_leave
+                    } else {
+                        neg_t
+                    };
+                } else {
+                    target_shifted[i] = if grid.cut_mask[i] {
+                        target_z[i] + z_leave
+                    } else {
+                        0.0
+                    };
+                }
+            }
+
+            z_cl = compute_surface_contact_z_with_accel_async(
+                &target_shifted,
+                grid.ny,
+                grid.nx,
+                &cl_kernel.di,
+                &cl_kernel.dj,
+                &cl_kernel.dz,
+                accel,
+            )
+            .await;
+            z_cl_interior = Some(z_cl.clone());
+            contact_initial = compute_surface_contact_z_with_accel_async(
+                &planning_stock,
+                grid.ny,
+                grid.nx,
+                &phys_kernel.di,
+                &phys_kernel.dj,
+                &phys_kernel.dz,
+                accel,
+            )
+            .await;
+
+            let r_outer = r_limit.min(grid.cut_radius());
+            let has_rim = side_setup.is_some_and(|s| s.add_coin_rim && s.rim_width > 1e-4);
+            let r_inner = if has_rim {
+                (grid.cut_radius() - side_setup.unwrap().rim_width).max(0.0)
+            } else {
+                r_outer
+            };
+
+            if has_rim && (r_outer - r_inner) > 1e-4 && r_outer > 0.1 {
+                let skip_finished = op.skip_finished_areas;
+                let rest_thresh = if skip_finished {
+                    op.rest_threshold.max(1e-4) as f32
+                } else {
+                    -1e9_f32
+                };
+                let mut max_excess = 0.0_f32;
+                for i in 0..n_cells {
+                    if grid.cut_mask[i] {
+                        let r = grid.radius_map[i] as f64;
+                        if r >= r_inner && r <= r_outer {
+                            let ex = contact_initial[i] - z_cl[i];
+                            if ex > max_excess {
+                                max_excess = ex;
+                            }
+                        }
+                    }
+                }
+
+                if !skip_finished || max_excess > rest_thresh {
+                    let stepdown = op.max_stepdown.max(0.005);
+                    let n_levels = if op.smart_multi_depth && (max_excess as f64) > stepdown * 1.05 {
+                        (((max_excess as f64) / stepdown).ceil() as usize).clamp(1, 64)
+                    } else {
+                        1
+                    };
+
+                    let eff_step = op.stepover.max(0.01);
+                    let n_rings = (((r_outer - r_inner) / eff_step).ceil() as usize + 1).max(1);
+                    let mut r_vals = Vec::with_capacity(n_rings);
+                    if n_rings == 1 {
+                        r_vals.push(0.5 * (r_inner + r_outer));
+                    } else {
+                        for k in 0..n_rings {
+                            let frac = (k as f64) / ((n_rings - 1) as f64);
+                            r_vals.push(r_inner + frac * (r_outer - r_inner));
+                        }
+                        if outside_in {
+                            r_vals.reverse();
+                        }
+                    }
+
+                    let ds = (0.5 * dx).max(0.02).min(0.08);
+                    let mut z_lvl_grid = vec![0.0_f32; n_cells];
+                    let mut rest_lvl_grid = vec![0.0_f32; n_cells];
+
+                    for lvl in 0..n_levels {
+                        let is_last = lvl + 1 == n_levels;
+                        let prev_off = (lvl as f64 * stepdown) as f32;
+                        let next_off = ((lvl + 1) as f64 * stepdown) as f32;
+                        for i in 0..n_cells {
+                            let z_prev = contact_initial[i] - prev_off;
+                            let z_lvl = if is_last {
+                                z_cl[i]
+                            } else {
+                                z_cl[i].max(contact_initial[i] - next_off)
+                            };
+                            z_lvl_grid[i] = z_lvl;
+                            rest_lvl_grid[i] = z_prev - z_lvl;
+                        }
+
+                        let mut lvl_chains: Vec<CutChain> = Vec::new();
+                        for &r_ring in &r_vals {
+                            if r_ring <= 0.05 {
+                                continue;
+                            }
+                            let n_seg = (((2.0 * PI * r_ring) / ds).ceil() as usize).max(72);
+                            let mut xs_r = Vec::with_capacity(n_seg);
+                            let mut ys_r = Vec::with_capacity(n_seg);
+                            let mut zs_r = Vec::with_capacity(n_seg);
+                            let mut active = Vec::with_capacity(n_seg);
+                            let mut any_active = false;
+                            let mut all_active = true;
+
+                            for k in 0..n_seg {
+                                let mut th = (2.0 * PI * (k as f64)) / (n_seg as f64);
+                                if reverse_dir {
+                                    th = -th;
+                                }
+                                let x = r_ring * th.cos();
+                                let y = r_ring * th.sin();
+                                let z = bilinear_sample(&z_lvl_grid, grid.ny, grid.nx, x, y, x0, y0, dx) as f32;
+                                let rd = bilinear_sample(&rest_lvl_grid, grid.ny, grid.nx, x, y, x0, y0, dx) as f32;
+                                let is_act = !skip_finished || rd > rest_thresh;
+                                if is_act {
+                                    any_active = true;
+                                } else {
+                                    all_active = false;
+                                }
+                                xs_r.push(x as f32);
+                                ys_r.push(y as f32);
+                                zs_r.push(z);
+                                active.push(is_act);
+                            }
+
+                            if !skip_finished || all_active {
+                                let ov_n = 3.min(n_seg);
+                                let mut pts = Vec::with_capacity(n_seg + ov_n);
+                                for k in 0..n_seg {
+                                    pts.push([xs_r[k], ys_r[k], zs_r[k]]);
+                                }
+                                for k in 0..ov_n {
+                                    pts.push([xs_r[k], ys_r[k], zs_r[k]]);
+                                }
+                                lvl_chains.push(CutChain {
+                                    role: ChainRole::RestDetail,
+                                    points: pts,
+                                    reversible: false,
+                                    decimate: true,
+                                    priority: 0,
+                                    pass_group: lvl as i32,
+                                    exempt_stock_prune: false,
+                                });
+                            } else if any_active {
+                                let mut dilated = vec![false; n_seg];
+                                for k in 0..n_seg {
+                                    let prev_k = if k == 0 { n_seg - 1 } else { k - 1 };
+                                    let next_k = if k + 1 == n_seg { 0 } else { k + 1 };
+                                    dilated[k] = active[k] || active[prev_k] || active[next_k];
+                                }
+                                let mut runs = extract_true_runs(&dilated, 2, 2);
+                                if runs.is_empty() {
+                                    continue;
+                                }
+                                if runs.len() > 1 && runs[0].0 == 0 && runs[runs.len() - 1].1 == n_seg - 1 {
+                                    let (s_last, e_last) = runs.pop().unwrap();
+                                    let (s_first, e_first) = runs.remove(0);
+                                    let mut pts = Vec::with_capacity((e_last - s_last + 1) + (e_first - s_first + 1));
+                                    for k in s_last..=e_last {
+                                        pts.push([xs_r[k], ys_r[k], zs_r[k]]);
+                                    }
+                                    for k in s_first..=e_first {
+                                        pts.push([xs_r[k], ys_r[k], zs_r[k]]);
+                                    }
+                                    lvl_chains.push(CutChain {
+                                        role: ChainRole::RestDetail,
+                                        points: pts,
+                                        reversible: true,
+                                        decimate: true,
+                                        priority: 0,
+                                        pass_group: lvl as i32,
+                                        exempt_stock_prune: false,
+                                    });
+                                }
+                                for (s_idx, e_idx) in runs {
+                                    let mut pts = Vec::with_capacity(e_idx - s_idx + 1);
+                                    for k in s_idx..=e_idx {
+                                        pts.push([xs_r[k], ys_r[k], zs_r[k]]);
+                                    }
+                                    lvl_chains.push(CutChain {
+                                        role: ChainRole::RestDetail,
+                                        points: pts,
+                                        reversible: true,
+                                        decimate: true,
+                                        priority: 0,
+                                        pass_group: lvl as i32,
+                                        exempt_stock_prune: false,
+                                    });
+                                }
+                            }
+                        }
+
+                        if !lvl_chains.is_empty() {
+                            lvl_chains = order_chains_nearest_neighbor(lvl_chains);
+                            chains.extend(lvl_chains);
                         }
                     }
                 }
@@ -5350,10 +5750,41 @@ pub fn pack_moves_for_client(moves: &[ToolpathMove]) -> PackedPaths {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+pub struct SideToolpathExtras<'a> {
+    /// Optional pre-built target Z surface (e.g. with post-rim `rim_only` overlays applied).
+    pub target_z_override: Option<&'a [f32]>,
+    /// Optional second image grid (same shape as `norm_relief`) for `aniso_mapping_mode == "two_image_flip"`.
+    pub aniso_image_b: Option<&'a [f32]>,
+    /// Optional pre-evaluated `(op_id, scalar_norm, mask_u8)` for `blend == "anisotropic"` overlays.
+    pub aniso_overlay_by_op: Option<&'a [(String, Vec<f32>, Vec<u8>)]>,
+}
+
 pub async fn generate_side_toolpaths_stream_async(
     project: &CoinProject,
     side: &str,
     norm_relief: &[f32],
+    accel: Option<&dyn AsyncComputeAccelerator>,
+    max_grid_side: usize,
+    on_event: impl FnMut(ToolpathStreamEvent),
+) -> Result<Vec<OperationResult>, String> {
+    generate_side_toolpaths_stream_async_with_extras(
+        project,
+        side,
+        norm_relief,
+        SideToolpathExtras::default(),
+        accel,
+        max_grid_side,
+        on_event,
+    )
+    .await
+}
+
+pub async fn generate_side_toolpaths_stream_async_with_extras(
+    project: &CoinProject,
+    side: &str,
+    norm_relief: &[f32],
+    extras: SideToolpathExtras<'_>,
     accel: Option<&dyn AsyncComputeAccelerator>,
     max_grid_side: usize,
     mut on_event: impl FnMut(ToolpathStreamEvent),
@@ -5381,7 +5812,10 @@ pub async fn generate_side_toolpaths_stream_async(
         ));
     }
 
-    let target_z = build_target_surface_z(norm_relief, &grid, side_setup);
+    let target_z = match extras.target_z_override {
+        Some(tz) if tz.len() == expected_len => tz.to_vec(),
+        _ => build_target_surface_z(norm_relief, &grid, side_setup),
+    };
     let (target_z_b64, target_grid_w, target_grid_h) =
         encode_grid_f32_b64(&target_z, grid.ny, grid.nx, DISPLAY_GRID_MAX_DIM);
 
@@ -5460,7 +5894,12 @@ pub async fn generate_side_toolpaths_stream_async(
             Some(later_ops_by_idx[i].as_slice())
         };
 
-        let res = plan_operation_async(
+        let op_aniso_ov = extras.aniso_overlay_by_op.and_then(|list| {
+            list.iter()
+                .find(|(oid, _, _)| oid == &op.id)
+                .map(|(_, s, m)| (s.as_slice(), m.as_slice()))
+        });
+        let res = plan_operation_async_with_aniso_b(
             op,
             tool,
             &target_z,
@@ -5473,6 +5912,8 @@ pub async fn generate_side_toolpaths_stream_async(
             Some(&mut reachability_cache),
             accel,
             Some(norm_relief),
+            extras.aniso_image_b,
+            op_aniso_ov,
         )
         .await;
         active_stock = res.stock_after.clone();
@@ -5526,11 +5967,32 @@ pub fn generate_side_toolpaths_stream(
     max_grid_side: usize,
     on_event: impl FnMut(ToolpathStreamEvent),
 ) -> Result<Vec<OperationResult>, String> {
-    let adapter = SyncAcceleratorAdapter(accel);
-    poll_ready(generate_side_toolpaths_stream_async(
+    generate_side_toolpaths_stream_with_extras(
         project,
         side,
         norm_relief,
+        SideToolpathExtras::default(),
+        accel,
+        max_grid_side,
+        on_event,
+    )
+}
+
+pub fn generate_side_toolpaths_stream_with_extras(
+    project: &CoinProject,
+    side: &str,
+    norm_relief: &[f32],
+    extras: SideToolpathExtras<'_>,
+    accel: Option<&dyn ComputeAccelerator>,
+    max_grid_side: usize,
+    on_event: impl FnMut(ToolpathStreamEvent),
+) -> Result<Vec<OperationResult>, String> {
+    let adapter = SyncAcceleratorAdapter(accel);
+    poll_ready(generate_side_toolpaths_stream_async_with_extras(
+        project,
+        side,
+        norm_relief,
+        extras,
         Some(&adapter),
         max_grid_side,
         on_event,
@@ -6604,5 +7066,218 @@ mod tests {
                 mv.z
             );
         }
+    }
+
+    #[test]
+    fn test_rim_engrave_cuts_strictly_on_rim_and_carves_stock() {
+        use crate::geometry::apply_rim_only_overlay_to_z;
+
+        let blank = BlankSetup {
+            diameter: 26.0,
+            thickness: 3.0,
+            rim_margin: 0.0,
+            grid_resolution: 0.15,
+            ..BlankSetup::default()
+        };
+        let grid = create_coin_grid(&blank, 513);
+        let norm = vec![0.25_f32; grid.nx * grid.ny];
+        let side = SideReliefSetup {
+            face_depth: 0.10,
+            top_offset: 0.10,
+            relief_depth: 0.40,
+            add_coin_rim: true,
+            rim_width: 2.0,
+            rim_height_ratio: 1.0,
+            ..SideReliefSetup::default()
+        };
+        let mut target_z = build_target_surface_z(&norm, &grid, &side);
+        let mut ov = vec![0.0_f32; grid.nx * grid.ny];
+        for i in 0..grid.ny {
+            for j in 0..grid.nx {
+                let idx = i * grid.nx + j;
+                ov[idx] = (0.5 + 0.5 * (grid.xs[j] as f64).sin()) as f32;
+            }
+        }
+        apply_rim_only_overlay_to_z(&mut target_z, &ov, &grid, &side, "subtract", 0.12, false);
+
+        let stock_before = vec![-(side.face_depth as f32); grid.nx * grid.ny];
+        let tool = crate::models::default_coin_project()
+            .tools
+            .into_iter()
+            .find(|t| t.id == "t14_vbit_010_60deg" || t.tool_type == ToolType::VEngrave)
+            .expect("default_project must include t14_vbit_010_60deg");
+        let op = OperationParams {
+            id: "obv_op_rim_engrave".to_string(),
+            name: "Rim Engrave".to_string(),
+            enabled: true,
+            tool_id: tool.id.clone(),
+            strategy: StrategyType::RimEngrave,
+            stepover: 0.08,
+            max_stepdown: 0.03,
+            rpm: 9000,
+            feed_xy: 300.0,
+            feed_z: 50.0,
+            rest_threshold: 0.01,
+            skip_finished_areas: true,
+            smart_multi_depth: true,
+            ..OperationParams::default()
+        };
+
+        let res = plan_operation(
+            &op,
+            &tool,
+            &target_z,
+            &stock_before,
+            &grid,
+            &blank,
+            side.face_depth,
+            Some(&side),
+            None,
+            None,
+            None,
+        );
+        let r_outer = grid.cut_radius();
+        let r_inner = r_outer - side.rim_width;
+        let cut_moves: Vec<&ToolpathMove> = res
+            .moves
+            .iter()
+            .filter(|m| m.kind == MoveKind::Cut)
+            .collect();
+        assert!(cut_moves.len() > 10, "expected non-empty rim_engrave cut moves");
+        for mv in &cut_moves {
+            let r = mv.x.hypot(mv.y);
+            assert!(
+                r >= r_inner - 1e-3 && r <= r_outer + 1e-3,
+                "cut move r={r:.4} outside rim annulus [{r_inner:.4}, {r_outer:.4}]"
+            );
+        }
+        let mut min_rim_stock = f32::INFINITY;
+        for i in 0..grid.cut_mask.len() {
+            if grid.cut_mask[i] {
+                let r = grid.radius_map[i] as f64;
+                if r >= r_inner + 0.1 && r <= r_outer - 0.1 {
+                    min_rim_stock = min_rim_stock.min(res.stock_after[i]);
+                }
+            }
+        }
+        assert!(
+            min_rim_stock < -(side.face_depth as f32) - 0.05,
+            "expected rim stock to be carved below -0.15, got {min_rim_stock}"
+        );
+    }
+
+    #[test]
+    fn test_anisotropic_engrave_rim_only_flat_proud_rim_and_clearance() {
+        let blank = BlankSetup {
+            diameter: 28.0,
+            thickness: 3.0,
+            rim_margin: 0.5,
+            grid_resolution: 0.15,
+            ..BlankSetup::default()
+        };
+        let grid = create_coin_grid(&blank, 513);
+        let norm = vec![0.5_f32; grid.nx * grid.ny];
+        let side = SideReliefSetup {
+            surface_mode: "anisotropic".to_string(),
+            face_depth: 0.10,
+            top_offset: 0.35, // recessed inner floor at -0.45, proud rim top at -0.10
+            relief_depth: 0.0,
+            add_coin_rim: true,
+            rim_width: 2.2,
+            rim_height_ratio: 1.0,
+            ..SideReliefSetup::default()
+        };
+        let target_z = build_target_surface_z(&norm, &grid, &side);
+        let stock_before = vec![-(side.face_depth as f32); grid.nx * grid.ny];
+        let tool = crate::models::default_coin_project()
+            .tools
+            .into_iter()
+            .find(|t| t.tool_type == ToolType::DiamondDrag)
+            .expect("default_project must include a diamond_drag tool");
+
+        let op = OperationParams {
+            id: "obv_op_aniso_rim".to_string(),
+            name: "Aniso Rim".to_string(),
+            enabled: true,
+            tool_id: tool.id.clone(),
+            strategy: StrategyType::AnisotropicEngrave,
+            stepover: 0.18,
+            aniso_algorithm: "stripe_phasor".to_string(),
+            aniso_engrave_depth_mm: 0.04,
+            aniso_depth_mod_mm: 0.0,
+            aniso_region_mask: "rim_only".to_string(),
+            aniso_clearance_mm: 0.15,
+            aniso_source: "preset".to_string(),
+            aniso_preset: "sunburst".to_string(),
+            aniso_preset_freq: 8.0,
+            ..OperationParams::default()
+        };
+
+        let res = plan_operation(
+            &op,
+            &tool,
+            &target_z,
+            &stock_before,
+            &grid,
+            &blank,
+            side.face_depth,
+            Some(&side),
+            None,
+            None,
+            None,
+        );
+        let r_outer = grid.cut_radius(); // 13.5
+        let r_inner = r_outer - side.rim_width; // 11.3
+        let cut_moves: Vec<&ToolpathMove> = res
+            .moves
+            .iter()
+            .filter(|m| m.kind == MoveKind::Cut)
+            .collect();
+        assert!(
+            cut_moves.len() > 20,
+            "expected non-empty rim_only anisotropic cut moves, got {}",
+            cut_moves.len()
+        );
+        let expected_z = -(side.face_depth + op.aniso_engrave_depth_mm); // -0.14
+        for mv in &cut_moves {
+            let r = mv.x.hypot(mv.y);
+            assert!(
+                r >= r_inner - 0.15 && r <= r_outer + 0.15,
+                "rim_only cut move r={r:.4} outside rim annulus [{r_inner:.4}, {r_outer:.4}]"
+            );
+            assert!(
+                r >= r_inner - 0.15,
+                "rim_only cut move leaked into inner field at r={r:.4}"
+            );
+            assert!(
+                (mv.z - expected_z).abs() < 1e-3,
+                "rim_only cut Z={:.4} must cut at proud rim top {expected_z:.4} (not recessed inner floor -{:.4})",
+                mv.z,
+                side.face_depth + side.top_offset + op.aniso_engrave_depth_mm
+            );
+        }
+
+        // Excessive clearance (> rim_width / 2) must gracefully return empty without panicking
+        let mut op_huge_clear = op.clone();
+        op_huge_clear.aniso_clearance_mm = 5.0;
+        let res_empty = plan_operation(
+            &op_huge_clear,
+            &tool,
+            &target_z,
+            &stock_before,
+            &grid,
+            &blank,
+            side.face_depth,
+            Some(&side),
+            None,
+            None,
+            None,
+        );
+        let cut_empty = res_empty
+            .moves
+            .iter()
+            .filter(|m| m.kind == MoveKind::Cut)
+            .count();
+        assert_eq!(cut_empty, 0, "clearance > rim_width/2 should produce 0 cuts");
     }
 }

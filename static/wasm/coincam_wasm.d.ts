@@ -3,6 +3,8 @@
 
 export function build_anisotropic_region_mask_wasm(cut_mask: Uint8Array | number[], base_relief_norm: Float32Array | number[], w: number, h: number, res_mm: number, region_mask: string, threshold: number, clearance_mm: number): Uint8Array;
 
+export function clear_aniso_image_b(side: string): void;
+
 export function clear_func_raster(): void;
 
 export function clear_overlay_image(side: string): void;
@@ -67,6 +69,8 @@ export function reset_procedural_json(project_json: string, side: string): strin
 
 export function set_aniso_image(side: string, op_id: string, width: number, height: number, data: Float32Array): void;
 
+export function set_aniso_image_b(side: string, width: number, height: number, data: Float32Array): void;
+
 export function set_func_raster(key: string, width: number, height: number, data: Float32Array | number[]): void;
 
 export function set_overlay_image(side: string, width: number, height: number, data: Float32Array): void;
@@ -82,6 +86,7 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly build_anisotropic_region_mask_wasm: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number];
+    readonly clear_aniso_image_b: (a: number, b: number) => void;
     readonly clear_func_raster: () => void;
     readonly clear_overlay_image: (a: number, b: number) => void;
     readonly clear_overlay_image_for_layer: (a: number, b: number, c: number, d: number) => void;
@@ -109,6 +114,7 @@ export interface InitOutput {
     readonly probe_gcode_json: (a: number, b: number) => [number, number, number, number];
     readonly reset_procedural_json: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly set_aniso_image: (a: number, b: number, c: number, d: number, e: number, f: number, g: any) => [number, number];
+    readonly set_aniso_image_b: (a: number, b: number, c: number, d: number, e: any) => [number, number];
     readonly set_func_raster: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
     readonly set_overlay_image: (a: number, b: number, c: number, d: number, e: any) => [number, number];
     readonly set_overlay_image_for_layer: (a: number, b: number, c: number, d: number, e: number, f: number, g: any) => [number, number];

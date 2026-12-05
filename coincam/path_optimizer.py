@@ -94,6 +94,8 @@ class OptimizablePlan:
     tool_diameter: float = 0.0
     naive_cut_length_estimate: float = 0.0
     pre_relief_passes: int = 0
+    mode: str = "relief"
+    skim_z: float = 0.0
 
 
 def build_optimizable_plan(
@@ -1098,6 +1100,101 @@ def _optimize_single_group(
 # ---------------------------------------------------------------------------
 
 
+def _link_anisotropic_chains_into_moves_soa(
+    chains: List[CutChain],
+    safe_z: float,
+    skim_z: float,
+    feed_xy: float,
+    feed_z: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Lightweight skim-retract relinker for anisotropic micro-groove chains.
+    Preserves `skim_z`, `safe_z`, `feed_xy`, `feed_z`, and `move_feed` 1:1 with
+    `_generate_anisotropic_engrave`.
+    """
+    from coincam.toolpath import (
+        CHAIN_ROLE_FINISH,
+        MOVE_KIND_CUT,
+        MOVE_KIND_PLUNGE,
+        MOVE_KIND_RAPID,
+        MOVE_KIND_SKIM,
+    )
+
+    valid_pts = [
+        np.asarray(ch.points, dtype=np.float32)
+        for ch in chains
+        if ch.points is not None and ch.points.ndim == 2 and ch.points.shape[0] >= 2 and ch.points.shape[1] >= 3
+    ]
+    if not valid_pts:
+        return (
+            np.zeros((0, 3), dtype=np.float32),
+            np.zeros((0,), dtype=np.uint8),
+            np.zeros((0,), dtype=np.uint8),
+            np.zeros((0,), dtype=np.float32),
+        )
+
+    total_moves = sum(p.shape[0] + 2 for p in valid_pts) + 1
+    move_xyz = np.empty((total_moves, 3), dtype=np.float32)
+    move_kind = np.empty((total_moves,), dtype=np.uint8)
+    move_role = np.full((total_moves,), CHAIN_ROLE_FINISH, dtype=np.uint8)
+    move_feed = np.empty((total_moves,), dtype=np.float32)
+
+    safe_z_f = np.float32(safe_z)
+    skim_z_f = np.float32(skim_z)
+    feed_xy_f = np.float32(feed_xy)
+    feed_z_f = np.float32(feed_z)
+    skim_feed_f = np.float32(1000.0)
+    zero_f = np.float32(0.0)
+
+    cursor = 0
+    for c_idx, pts in enumerate(valid_pts):
+        n_pts = pts.shape[0]
+        x0 = pts[0, 0]
+        y0 = pts[0, 1]
+        z0 = pts[0, 2]
+
+        # Rapid to groove start at safe_z (first groove) or skim_z (subsequent grooves)
+        move_xyz[cursor, 0] = x0
+        move_xyz[cursor, 1] = y0
+        move_xyz[cursor, 2] = safe_z_f if c_idx == 0 else skim_z_f
+        move_kind[cursor] = MOVE_KIND_RAPID
+        move_feed[cursor] = zero_f
+        cursor += 1
+
+        # Plunge to groove start
+        move_xyz[cursor, 0] = x0
+        move_xyz[cursor, 1] = y0
+        move_xyz[cursor, 2] = z0
+        move_kind[cursor] = MOVE_KIND_PLUNGE
+        move_feed[cursor] = feed_z_f
+        cursor += 1
+
+        # Cut along groove polyline
+        n_cut = n_pts - 1
+        move_xyz[cursor : cursor + n_cut, :3] = pts[1:, :3]
+        move_kind[cursor : cursor + n_cut] = MOVE_KIND_CUT
+        move_feed[cursor : cursor + n_cut] = feed_xy_f
+        cursor += n_cut
+
+        # Skim retract after groove
+        move_xyz[cursor, 0] = pts[-1, 0]
+        move_xyz[cursor, 1] = pts[-1, 1]
+        move_xyz[cursor, 2] = skim_z_f
+        move_kind[cursor] = MOVE_KIND_SKIM
+        move_feed[cursor] = skim_feed_f
+        cursor += 1
+
+    # Final rapid retract to safe_z
+    move_xyz[cursor, 0] = move_xyz[cursor - 1, 0]
+    move_xyz[cursor, 1] = move_xyz[cursor - 1, 1]
+    move_xyz[cursor, 2] = safe_z_f
+    move_kind[cursor] = MOVE_KIND_RAPID
+    move_feed[cursor] = zero_f
+    cursor += 1
+
+    return move_xyz[:cursor], move_kind[:cursor], move_role[:cursor], move_feed[:cursor]
+
+
 def optimize_operation_result_deep(
     result: OperationResult,
     cancel_event: Optional[threading.Event] = None,
@@ -1131,14 +1228,18 @@ def optimize_operation_result_deep(
     t0 = time.perf_counter()
     deadline = t0 + max(0.05, float(time_budget_s))
 
-    # 1. Disjoint-pocket grouping across consecutive Z-levels
-    stepover = float(getattr(plan.op, "stepover", 0.2)) if plan.op is not None else 0.2
-    work_groups = _regroup_disjoint_pockets(
-        plan.groups,
-        tool_diameter=plan.tool_diameter,
-        stepover=stepover,
-        cancel_event=cancel_event,
-    )
+    # 1. Disjoint-pocket grouping across consecutive Z-levels (skip for flat/draped anisotropic mode)
+    is_anisotropic = str(getattr(plan, "mode", "relief")) == "anisotropic"
+    if is_anisotropic:
+        work_groups = list(plan.groups)
+    else:
+        stepover = float(getattr(plan.op, "stepover", 0.2)) if plan.op is not None else 0.2
+        work_groups = _regroup_disjoint_pockets(
+            plan.groups,
+            tool_diameter=plan.tool_diameter,
+            stepover=stepover,
+            cancel_event=cancel_event,
+        )
     if cancel_event is not None and cancel_event.is_set():
         return None
 
@@ -1188,17 +1289,27 @@ def optimize_operation_result_deep(
     if not optimized_chains:
         return None
 
-    # 3. Re-link with the exact same gouge-free linker as coincam/toolpath.py
-    move_xyz, move_kind, move_role = _link_chains_into_moves_soa(
-        chains=optimized_chains,
-        contact_z_before_op=plan.contact_z_before_op,
-        z_cl=plan.z_cl,
-        grid=plan.grid,
-        blank=plan.blank,
-        op=plan.op,
-        z_cl_interior=plan.z_cl_interior,
-        rim_spec=plan.rim_spec,
-    )
+    # 3. Re-link with the appropriate linker for this operation mode
+    move_feed: Optional[np.ndarray] = None
+    if is_anisotropic:
+        move_xyz, move_kind, move_role, move_feed = _link_anisotropic_chains_into_moves_soa(
+            chains=optimized_chains,
+            safe_z=float(plan.safe_z),
+            skim_z=float(plan.skim_z),
+            feed_xy=float(plan.feed_xy),
+            feed_z=float(plan.feed_z),
+        )
+    else:
+        move_xyz, move_kind, move_role = _link_chains_into_moves_soa(
+            chains=optimized_chains,
+            contact_z_before_op=plan.contact_z_before_op,
+            z_cl=plan.z_cl,
+            grid=plan.grid,
+            blank=plan.blank,
+            op=plan.op,
+            z_cl_interior=plan.z_cl_interior,
+            rim_spec=plan.rim_spec,
+        )
 
     if cancel_event is not None and cancel_event.is_set():
         return None
@@ -1252,6 +1363,7 @@ def optimize_operation_result_deep(
         move_xyz=move_xyz,
         move_kind=move_kind,
         move_role=move_role,
+        move_feed=move_feed,
         opt_plan=None,
     )
 

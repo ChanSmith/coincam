@@ -343,15 +343,16 @@ fn emit_operation_block(
     let safe_z = safe_z_override.unwrap_or(blank.safe_z);
     let (entry_x, entry_y) = moves.first().map(|m| (m.x, m.y)).unwrap_or((0.0, 0.0));
 
-    let cur_z = if !is_initial_entry {
+    let cur_z = if is_initial_entry {
+        lines.push("G53 G0 Z-1.0000".to_string());
+        None
+    } else {
         let mut cz = prev_z;
         if cz.is_none() || cz.unwrap() < safe_z - 1e-4 {
             lines.push(format!("G0 Z{safe_z:.4}"));
             cz = Some(safe_z);
         }
         cz
-    } else {
-        None
     };
 
     lines.push(format!("G0 X{entry_x:.4} Y{entry_y:.4}"));
@@ -366,10 +367,10 @@ fn emit_operation_block(
 
     let mut last_z = if is_initial_entry {
         let high_z = safe_z.max(15.0);
-        lines.push(format!("G0 Z{high_z:.4}"));
-        if (high_z - safe_z).abs() > 1e-4 {
-            lines.push(format!("G0 Z{safe_z:.4}"));
+        if high_z > safe_z + 1e-4 {
+            lines.push(format!("G0 Z{high_z:.4}"));
         }
+        lines.push(format!("G0 Z{safe_z:.4}"));
         Some(safe_z)
     } else {
         cur_z
@@ -713,7 +714,7 @@ pub fn export_side_gcode(
             ));
         }
         hdr.push(String::new());
-        hdr.push("G90 G21".to_string());
+        hdr.push("G90 G21 G54".to_string());
 
         if include_probing {
             if let Some(t) = first_tool_for_probing {
@@ -722,6 +723,7 @@ pub fn export_side_gcode(
                     t.tool_number
                 ));
                 hdr.push(format!("T{} M6", t.tool_number));
+                hdr.push("G53 G0 Z-1.0000".to_string());
             }
             if al.z_probe_enabled {
                 hdr.extend(z_probe_lines.iter().cloned());
@@ -943,6 +945,89 @@ mod tests {
         assert!(
             !content.contains(" M3"),
             "diamond drag G-code must not turn spindle on with M3:\n{content}"
+        );
+    }
+
+    #[test]
+    fn test_preamble_has_g54_and_safe_z_before_initial_xy_rapid() {
+        let mut proj = default_coin_project();
+        proj.autolevel.mode = AutoLevelMode::None;
+        proj.autolevel.z_probe_enabled = false;
+        proj.blank.safe_z = 6.5;
+        let op = proj.operations_obverse[0].clone();
+        let res = OperationResult {
+            op_id: op.id.clone(),
+            moves: vec![
+                ToolpathMove::new(MoveKind::Rapid, 12.34, -5.67, 6.5, ChainRole::Finish),
+                ToolpathMove::new(MoveKind::Plunge, 12.34, -5.67, -0.2, ChainRole::Finish),
+                ToolpathMove::new(MoveKind::Cut, 15.0, -5.67, -0.2, ChainRole::Finish),
+            ],
+            stats: OperationStats::default(),
+            stock_after: Vec::new(),
+            rest_thickness: Vec::new(),
+            grid_nx: 0,
+            grid_ny: 0,
+        };
+        let files = export_side_gcode(&proj, "obverse", &[res], None, None, false, 0.0);
+        assert_eq!(files.len(), 1);
+        let content = &files[0].content;
+        assert!(
+            content.contains("G90 G21 G54"),
+            "expected G90 G21 G54 in preamble:\n{content}"
+        );
+        let m6_pos = content
+            .find("M6")
+            .expect("expected initial T<n> M6 tool change");
+        let g53_pos = content
+            .find("G53 G0 Z-1.0000")
+            .expect("expected machine Z-top retract G53 G0 Z-1.0000 after M6");
+        let xy_pos = content
+            .find("G0 X12.3400 Y-5.6700")
+            .expect("expected initial G0 X Y rapid");
+        let high_z_pos = content
+            .find("G0 Z15.0000")
+            .expect("expected G0 Z15.0000 approach above workpiece");
+        let safe_z_pos = content
+            .find("G0 Z6.5000")
+            .expect("expected G0 Z6.5000 safe_z descent above workpiece");
+        assert!(
+            m6_pos < g53_pos && g53_pos < xy_pos && xy_pos < high_z_pos && high_z_pos < safe_z_pos,
+            "Expected M6 -> G53 G0 Z-1.0000 -> G0 X Y -> G0 Z15.0000 -> G0 Z6.5000:\n{content}"
+        );
+    }
+
+    #[test]
+    fn test_pre_probe_m6_emits_g53_z_top_before_probe_xy() {
+        let mut proj = default_coin_project();
+        proj.autolevel.mode = AutoLevelMode::None;
+        proj.autolevel.z_probe_enabled = true;
+        proj.blank.safe_z = 5.0;
+        let op = proj.operations_obverse[0].clone();
+        let res = OperationResult {
+            op_id: op.id.clone(),
+            moves: vec![
+                ToolpathMove::new(MoveKind::Rapid, 10.0, 0.0, 5.0, ChainRole::Finish),
+                ToolpathMove::new(MoveKind::Plunge, 10.0, 0.0, -0.1, ChainRole::Finish),
+            ],
+            stats: OperationStats::default(),
+            stock_after: Vec::new(),
+            rest_thickness: Vec::new(),
+            grid_nx: 0,
+            grid_ny: 0,
+        };
+        let files = export_side_gcode(&proj, "obverse", &[res], None, None, false, 0.0);
+        assert_eq!(files.len(), 1);
+        let content = &files[0].content;
+        let m6_pos = content.find("M6").expect("expected pre-probe T<n> M6");
+        let g53_pos = content
+            .find("G53 G0 Z-1.0000")
+            .expect("expected G53 G0 Z-1.0000 after pre-probe M6");
+        let probe_xy_pos = content
+            .find("G0 X")
+            .expect("expected horizontal rapid to probe XY");
+        assert!(
+            m6_pos < g53_pos && g53_pos < probe_xy_pos,
+            "Expected pre-probe M6 -> G53 G0 Z-1.0000 -> G0 X Y:\n{content}"
         );
     }
 }

@@ -57,6 +57,45 @@ fn default_sunburst() -> String {
 fn default_brightness() -> String {
     "brightness".to_string()
 }
+fn default_adaptive_interleaved() -> String {
+    "adaptive_interleaved".to_string()
+}
+fn default_0_50_f64() -> f64 {
+    0.50
+}
+fn default_0_08_f32() -> f32 {
+    0.08
+}
+
+/// Configuration for `compute_two_image_flip_field` (used by PyO3 & WASM JSON bindings).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct TwoImageFlipConfig {
+    #[serde(default = "default_adaptive_interleaved", alias = "aniso_flip_mode")]
+    pub flip_mode: String,
+    #[serde(default = "default_0_50_f64", alias = "aniso_flip_cell_mm")]
+    pub cell_mm: f64,
+    #[serde(default, alias = "aniso_flip_angle_a_deg")]
+    pub angle_a_deg: f64,
+    #[serde(default = "default_90_f64", alias = "aniso_flip_angle_b_deg")]
+    pub angle_b_deg: f64,
+    #[serde(default = "default_0_08_f32", alias = "aniso_flip_dark_thresh")]
+    pub dark_thresh: f32,
+    #[serde(default, alias = "aniso_flip_skip_dark")]
+    pub skip_dark: bool,
+}
+
+impl Default for TwoImageFlipConfig {
+    fn default() -> Self {
+        Self {
+            flip_mode: default_adaptive_interleaved(),
+            cell_mm: 0.50,
+            angle_a_deg: 0.0,
+            angle_b_deg: 90.0,
+            dark_thresh: 0.08,
+            skip_dark: false,
+        }
+    }
+}
 
 /// Wrap an angle in radians into `[0, PI)`.
 #[inline]
@@ -611,13 +650,121 @@ pub fn compute_anisotropic_field(
     (theta, lum)
 }
 
+/// Compute a two-image directional ("flip") anisotropic orientation field that reveals
+/// Image A under light azimuth `az_a_deg` and Image B under light azimuth `az_b_deg`.
+///
+/// Returns `(theta, out_mask, combined_lum)`:
+/// - `theta`: groove tangent orientation in `[0, PI)` radians per pixel.
+/// - `out_mask`: `0` outside `mask` or when `skip_dark && max(A, B) < dark_thresh`, else `1`.
+/// - `combined_lum`: `max(A, B)` clamped to `[0, 1]`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_two_image_flip_field(
+    img_a: &[f32],
+    img_b: &[f32],
+    w: usize,
+    h: usize,
+    res_mm: f64,
+    mask: &[u8],
+    flip_mode: &str,
+    cell_mm: f64,
+    az_a_deg: f64,
+    az_b_deg: f64,
+    dark_thresh: f32,
+    skip_dark: bool,
+) -> (Vec<f32>, Vec<u8>, Vec<f32>) {
+    let n = w.saturating_mul(h);
+    if n == 0 || img_a.len() < n || img_b.len() < n {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let has_mask = mask.len() >= n;
+    let dx = res_mm.max(1e-6);
+    let eff_cell = cell_mm.max(1e-4);
+    let cx = 0.5 * (w.saturating_sub(1)) as f64;
+    let cy = 0.5 * (h.saturating_sub(1)) as f64;
+
+    let az_a = az_a_deg.to_radians();
+    let az_b = az_b_deg.to_radians();
+    let theta_a = wrap_pi(az_a + 0.5 * PI);
+    let theta_b = wrap_pi(az_b + 0.5 * PI);
+    let fallback_theta = wrap_pi(az_a) as f32;
+
+    // Shortest nematic arc from theta_b to theta_a in [-PI/2, PI/2)
+    let mut delta_ba = theta_a - theta_b;
+    while delta_ba >= 0.5 * PI {
+        delta_ba -= PI;
+    }
+    while delta_ba < -0.5 * PI {
+        delta_ba += PI;
+    }
+
+    let is_smooth = flip_mode == "smooth_blend";
+    let mut theta = vec![fallback_theta; n];
+    let mut out_mask = vec![0_u8; n];
+    let mut combined_lum = vec![0.0_f32; n];
+
+    for iy in 0..h {
+        let y_mm = (iy as f64 - cy) * dx;
+        let cy_i = (y_mm / eff_cell).floor() as i64;
+        let row_off = iy * w;
+        for ix in 0..w {
+            let idx = row_off + ix;
+            if has_mask && mask[idx] == 0 {
+                continue;
+            }
+            let a = if img_a[idx].is_finite() {
+                (img_a[idx] as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let b = if img_b[idx].is_finite() {
+                (img_b[idx] as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let max_ab = a.max(b);
+            combined_lum[idx] = max_ab as f32;
+
+            if skip_dark && (max_ab as f32) < dark_thresh {
+                out_mask[idx] = 0;
+                theta[idx] = fallback_theta;
+                continue;
+            }
+
+            out_mask[idx] = 1;
+            if is_smooth {
+                let w_a = if a + b < 1e-4 {
+                    0.5
+                } else {
+                    a.atan2(b) / (0.5 * PI)
+                };
+                theta[idx] = wrap_pi(theta_b + w_a * delta_ba) as f32;
+            } else if a - b > 0.15 {
+                theta[idx] = wrap_pi(az_a + a.sqrt().asin()) as f32;
+            } else if b - a > 0.15 {
+                theta[idx] = wrap_pi(az_b + b.sqrt().asin()) as f32;
+            } else {
+                let x_mm = (ix as f64 - cx) * dx;
+                let cx_i = (x_mm / eff_cell).floor() as i64;
+                if ((cx_i + cy_i) & 1) == 0 {
+                    theta[idx] = wrap_pi(az_a + a.sqrt().asin()) as f32;
+                } else {
+                    theta[idx] = wrap_pi(az_b + b.sqrt().asin()) as f32;
+                }
+            }
+        }
+    }
+
+    (theta, out_mask, combined_lum)
+}
+
 // ============================================================================
 // 4. Region Masking with Exact Euclidean Clearance Erosion
 // ============================================================================
 
 /// Build a binary `u8` (`0` or `1`) region mask from `cut_mask` and normalized `base_relief_norm`.
 ///
-/// - `"all"`: returns `cut_mask` (normalized to `0`/`1`).
+/// - `"all"` / `"rim_only"`: returns `cut_mask` (normalized to `0`/`1`); radial rim/clearance
+///   clipping is already applied when constructing `cut_mask`.
 /// - `"field_only"`: pixels inside `cut_mask` where `base_relief_norm <= threshold`, eroded by
 ///   `clearance_mm` (exact Euclidean distance) from raised relief and outside `cut_mask`.
 /// - `"model_only"`: pixels inside `cut_mask` where `base_relief_norm > threshold`, eroded by
@@ -638,7 +785,7 @@ pub fn build_region_mask(
         return Vec::new();
     }
 
-    if region_mask == "all" || base_relief_norm.len() < n {
+    if region_mask == "all" || region_mask == "rim_only" || base_relief_norm.len() < n {
         return cut_mask[..n]
             .iter()
             .map(|&m| if m != 0 { 1 } else { 0 })
@@ -1346,7 +1493,7 @@ pub fn generate_stripe_phasor_paths(
     }
 
     let stitched = if stitch_tol_mm > 1e-6 {
-        stitch_polylines(cleaned, stitch_tol_mm, mask, w, h, dx_in)
+        stitch_polylines(cleaned, stitch_tol_mm, stepover_mm, mask, w, h, dx_in)
     } else {
         cleaned
     };
@@ -1722,7 +1869,7 @@ pub fn generate_streamline_paths(
     }
 
     let stitched = if stitch_tol_mm > 1e-6 {
-        stitch_polylines(polylines, stitch_tol_mm, mask, w, h, dx_in)
+        stitch_polylines(polylines, stitch_tol_mm, d_sep, mask, w, h, dx_in)
     } else {
         polylines
     };
@@ -1791,9 +1938,53 @@ fn rdp_simplify(pts: &[(f64, f64)], eps: f64) -> Vec<(f64, f64)> {
         .collect()
 }
 
+/// Sample the entire bridge segment `a -> b` at spacing `<= 0.5 * res_mm` (minimum 4 interior
+/// samples) and return `true` only if EVERY sample lies inside `mask` (`mask != 0`).
+fn segment_inside_mask(
+    a: (f64, f64),
+    b: (f64, f64),
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    res_mm: f64,
+) -> bool {
+    if mask.len() < w.saturating_mul(h) {
+        return true;
+    }
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let dist = dx.hypot(dy);
+    let step = (0.5 * res_mm.max(1e-6)).max(1e-6);
+    let n_samples = ((dist / step).ceil() as usize).max(4);
+    let denom = (n_samples + 1) as f64;
+    for k in 1..=n_samples {
+        let t = (k as f64) / denom;
+        let sx = a.0 + t * dx;
+        let sy = a.1 + t * dy;
+        if !sample_mask_world(mask, w, h, res_mm, sx, sy) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn unit_dir(a: (f64, f64), b: (f64, f64)) -> Option<(f64, f64)> {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len = dx.hypot(dy);
+    if len <= 1e-9 {
+        None
+    } else {
+        Some((dx / len, dy / len))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn stitch_polylines(
     mut polys: Vec<Vec<(f64, f64)>>,
     tol_mm: f64,
+    stepover_mm: f64,
     mask: &[u8],
     w: usize,
     h: usize,
@@ -1803,8 +1994,54 @@ fn stitch_polylines(
         return polys;
     }
     let tol_sq = tol_mm * tol_mm;
+    let cross_groove_dist_thresh = 0.6 * stepover_mm.max(1e-6);
     let mut alive = vec![true; polys.len()];
     let mut out: Vec<Vec<(f64, f64)>> = Vec::with_capacity(polys.len());
+
+    let eval_candidate = |cur_end: (f64, f64),
+                          dir_a: Option<(f64, f64)>,
+                          cand_start: (f64, f64),
+                          dir_b: Option<(f64, f64)>|
+     -> Option<f64> {
+        let dx = cand_start.0 - cur_end.0;
+        let dy = cand_start.1 - cur_end.1;
+        let d2 = dx * dx + dy * dy;
+        if d2 > tol_sq {
+            return None;
+        }
+        let dist = d2.sqrt();
+
+        // Directional / collinearity check & preference
+        let mut penalty = 1.0_f64;
+        if let (Some(da), Some(db)) = (dir_a, dir_b) {
+            let dot_ab = da.0 * db.0 + da.1 * db.1;
+            let (dot_a_br, dot_b_br) = if dist > 1e-6 {
+                let bx = dx / dist;
+                let by = dy / dist;
+                (da.0 * bx + da.1 * by, db.0 * bx + db.1 * by)
+            } else {
+                (dot_ab, dot_ab)
+            };
+
+            // Reject perpendicular / non-collinear cross-groove jumps beyond 0.6 * stepover
+            if dist > cross_groove_dist_thresh
+                && (dot_ab <= 0.5 || dot_a_br <= 0.5 || dot_b_br <= 0.5)
+            {
+                return None;
+            }
+
+            // Strongly prefer collinear low-angle stitches aligned with bridge tangent
+            let align = 0.5 * (dot_ab + 0.5 * (dot_a_br + dot_b_br));
+            penalty = 1.0 + 2.0 * (1.0 - align.clamp(-1.0, 1.0));
+        }
+
+        // Dense bridge mask check guaranteeing zero off-mask crossings
+        if !segment_inside_mask(cur_end, cand_start, mask, w, h, res_mm) {
+            return None;
+        }
+
+        Some(dist * penalty)
+    };
 
     for i in 0..polys.len() {
         if !alive[i] {
@@ -1813,35 +2050,48 @@ fn stitch_polylines(
         alive[i] = false;
         let mut cur = std::mem::take(&mut polys[i]);
 
-        // Greedily append nearest polyline whose start or end is within tol_mm
+        // Greedily append best collinear in-mask polyline whose start or end is within tol_mm
         loop {
+            if cur.is_empty() {
+                break;
+            }
             let end_pt = *cur.last().unwrap();
+            let dir_a = if cur.len() >= 2 {
+                unit_dir(cur[cur.len() - 2], end_pt)
+            } else {
+                None
+            };
             let mut best_j = None;
             let mut best_rev = false;
-            let mut best_d2 = tol_sq;
+            let mut best_score = f64::INFINITY;
 
             for j in (i + 1)..polys.len() {
                 if !alive[j] || polys[j].is_empty() {
                     continue;
                 }
-                let s = polys[j][0];
-                let e = *polys[j].last().unwrap();
-                let ds = (end_pt.0 - s.0).powi(2) + (end_pt.1 - s.1).powi(2);
-                if ds <= best_d2 {
-                    let mx = 0.5 * (end_pt.0 + s.0);
-                    let my = 0.5 * (end_pt.1 + s.1);
-                    if sample_mask_world(mask, w, h, res_mm, mx, my) {
-                        best_d2 = ds;
+                let pj = &polys[j];
+                let s = pj[0];
+                let e = *pj.last().unwrap();
+                let dir_s = if pj.len() >= 2 {
+                    unit_dir(pj[0], pj[1])
+                } else {
+                    None
+                };
+                if let Some(score) = eval_candidate(end_pt, dir_a, s, dir_s) {
+                    if score < best_score {
+                        best_score = score;
                         best_j = Some(j);
                         best_rev = false;
                     }
                 }
-                let de = (end_pt.0 - e.0).powi(2) + (end_pt.1 - e.1).powi(2);
-                if de < best_d2 {
-                    let mx = 0.5 * (end_pt.0 + e.0);
-                    let my = 0.5 * (end_pt.1 + e.1);
-                    if sample_mask_world(mask, w, h, res_mm, mx, my) {
-                        best_d2 = de;
+                let dir_e = if pj.len() >= 2 {
+                    unit_dir(e, pj[pj.len() - 2])
+                } else {
+                    None
+                };
+                if let Some(score) = eval_candidate(end_pt, dir_a, e, dir_e) {
+                    if score < best_score {
+                        best_score = score;
                         best_j = Some(j);
                         best_rev = true;
                     }
@@ -2088,5 +2338,150 @@ mod tests {
         );
         let total_len: f64 = paths.iter().map(|p| polyline_length(p)).sum();
         assert!(total_len > 30.0, "expected substantial streamline length, got {total_len}");
+    }
+
+    #[test]
+    fn test_stitch_rejects_off_mask_crossing_even_when_midpoint_inside() {
+        // Grid: 41x11, res = 0.1 mm -> x in [-2.0, 2.0], y in [-0.5, 0.5]
+        let w = 41usize;
+        let h = 11usize;
+        let res = 0.1_f64;
+        let mut mask = vec![1_u8; w * h];
+        // Place a narrow vertical mask=0 barrier at x = -0.3 mm (ix = 17)
+        // Bridge is from x = -0.5 to x = +0.5 -> midpoint x = 0.0 (ix = 20) IS inside mask,
+        // but x = -0.3 is outside mask!
+        for iy in 0..h {
+            mask[iy * w + 17] = 0;
+        }
+        let polys = vec![
+            vec![(-1.5, 0.0), (-0.5, 0.0)],
+            vec![(0.5, 0.0), (1.5, 0.0)],
+        ];
+        let stitched = stitch_polylines(polys, 1.5, 0.25, &mask, w, h, res);
+        assert_eq!(
+            stitched.len(),
+            2,
+            "stitch must be rejected when any sample along bridge hits mask == 0"
+        );
+    }
+
+    #[test]
+    fn test_stitch_prefers_collinear_and_rejects_cross_groove_jump() {
+        let w = 41usize;
+        let h = 41usize;
+        let res = 0.1_f64;
+        let mask = vec![1_u8; w * h];
+        let stepover = 0.25;
+
+        // Groove A ends at (0.0, 0.0) heading +X.
+        // Groove B is parallel at y = 0.25 (dist = 0.25 > 0.6 * 0.25 = 0.15) -> perpendicular jump!
+        let cross_only = vec![
+            vec![(-1.0, 0.0), (0.0, 0.0)],
+            vec![(0.0, 0.25), (1.0, 0.25)],
+        ];
+        let res_cross = stitch_polylines(cross_only, 0.5, stepover, &mask, w, h, res);
+        assert_eq!(
+            res_cross.len(),
+            2,
+            "perpendicular cross-groove jump > 0.6*stepover must be rejected"
+        );
+
+        // Collinear continuation at (0.30, 0.0) heading +X -> must stitch cleanly!
+        let with_collinear = vec![
+            vec![(-1.0, 0.0), (0.0, 0.0)],
+            vec![(0.0, 0.25), (1.0, 0.25)],
+            vec![(0.30, 0.0), (1.0, 0.0)],
+        ];
+        let res_col = stitch_polylines(with_collinear, 0.5, stepover, &mask, w, h, res);
+        assert_eq!(
+            res_col.len(),
+            2,
+            "collinear continuation should stitch while parallel groove stays separate"
+        );
+        assert_eq!(res_col[0].len(), 4);
+    }
+
+    #[test]
+    fn test_two_image_flip_field_modes_and_skip_dark() {
+        let w = 16usize;
+        let h = 16usize;
+        let res = 0.25_f64;
+        let mask = vec![1_u8; w * h];
+        // Four quadrants:
+        // Q0 (top-left): A=1, B=0
+        // Q1 (top-right): A=0, B=1
+        // Q2 (bot-left): A=1, B=1 (overlap)
+        // Q3 (bot-right): A=0.02, B=0.02 (dark)
+        let mut img_a = vec![0.0_f32; w * h];
+        let mut img_b = vec![0.0_f32; w * h];
+        for iy in 0..h {
+            for ix in 0..w {
+                let idx = iy * w + ix;
+                match (ix >= 8, iy >= 8) {
+                    (false, false) => {
+                        img_a[idx] = 1.0;
+                        img_b[idx] = 0.0;
+                    }
+                    (true, false) => {
+                        img_a[idx] = 0.0;
+                        img_b[idx] = 1.0;
+                    }
+                    (false, true) => {
+                        img_a[idx] = 1.0;
+                        img_b[idx] = 1.0;
+                    }
+                    (true, true) => {
+                        img_a[idx] = 0.02;
+                        img_b[idx] = 0.02;
+                    }
+                }
+            }
+        }
+
+        // Smooth blend with az_a = 0 deg (theta_a = PI/2), az_b = 90 deg (theta_b = 0)
+        let (th_s, m_s, lum_s) = compute_two_image_flip_field(
+            &img_a, &img_b, w, h, res, &mask, "smooth_blend", 0.5, 0.0, 90.0, 0.08, true,
+        );
+        assert!((th_s[2 * w + 2] as f64 - 0.5 * PI).abs() < 1e-4);
+        assert!(th_s[2 * w + 12].abs() < 1e-4 || (th_s[2 * w + 12] as f64 - PI).abs() < 1e-4);
+        assert_eq!(m_s[2 * w + 2], 1);
+        assert_eq!(m_s[12 * w + 12], 0, "dark region must be masked out when skip_dark=true");
+        assert!((lum_s[2 * w + 2] - 1.0).abs() < 1e-5);
+
+        // Adaptive interleaved
+        let (th_i, m_i, _) = compute_two_image_flip_field(
+            &img_a,
+            &img_b,
+            w,
+            h,
+            res,
+            &mask,
+            "adaptive_interleaved",
+            0.5,
+            0.0,
+            90.0,
+            0.08,
+            true,
+        );
+        // Q0: A wins -> PI/2
+        assert!((th_i[2 * w + 2] as f64 - 0.5 * PI).abs() < 1e-4);
+        // Q1: B wins -> 0
+        assert!(th_i[2 * w + 12].abs() < 1e-4 || (th_i[2 * w + 12] as f64 - PI).abs() < 1e-4);
+        // Q2: overlap -> must contain BOTH theta_a (~PI/2) and theta_b (~0) cells
+        let mut has_a_cell = false;
+        let mut has_b_cell = false;
+        for iy in 8..16 {
+            for ix in 0..8 {
+                let t = th_i[iy * w + ix] as f64;
+                if (t - 0.5 * PI).abs() < 1e-3 {
+                    has_a_cell = true;
+                }
+                if t.abs() < 1e-3 || (t - PI).abs() < 1e-3 {
+                    has_b_cell = true;
+                }
+            }
+        }
+        assert!(has_a_cell && has_b_cell, "overlap region must interleave A and B angles");
+        assert_eq!(m_i[12 * w + 12], 0);
     }
 }

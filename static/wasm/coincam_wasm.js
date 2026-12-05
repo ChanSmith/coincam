@@ -38,6 +38,15 @@ export function build_anisotropic_region_mask_wasm(cut_mask, base_relief_norm, w
     return takeFromExternrefTable0(ret[0]);
 }
 
+/**
+ * @param {string} side
+ */
+export function clear_aniso_image_b(side) {
+    const ptr0 = passStringToWasm0(side, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    wasm.clear_aniso_image_b(ptr0, len0);
+}
+
 export function clear_func_raster() {
     wasm.clear_func_raster();
 }
@@ -743,6 +752,23 @@ export function set_aniso_image(side, op_id, width, height, data) {
         throw e;
     }
     const ret = wasm.set_aniso_image(ptr0, len0, ptr1, len1, val3, val4, data);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {string} side
+ * @param {number} width
+ * @param {number} height
+ * @param {Float32Array} data
+ */
+export function set_aniso_image_b(side, width, height, data) {
+    const val2 = +width;
+    const val3 = +height;
+    const ptr0 = passStringToWasm0(side, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.set_aniso_image_b(ptr0, len0, val2, val3, data);
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }
@@ -1501,12 +1527,12 @@ function __wbg_get_imports() {
             arg0.writeBuffer(arg1, arg2, arg3, arg4, arg5);
         }, arguments); },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 798, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 797, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_a62a1870ace3ce20___convert__closures_____invoke___wasm_bindgen_a62a1870ace3ce20___JsValue______true_);
             return ret;
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 841, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 840, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_a62a1870ace3ce20___convert__closures_____invoke___wasm_bindgen_a62a1870ace3ce20___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_a62a1870ace3ce20___JsError___true_);
             return ret;
         },

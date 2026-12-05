@@ -27,6 +27,9 @@ const overlayImageStore = new Map();
 // In-memory cache of separate anisotropic op images keyed by `${side}:${opId}`
 const anisoImageStore = new Map();
 
+// In-memory cache of Two-Image Flip Image B per side (`obverse` | `reverse`)
+const anisoImageBStore = new Map();
+
 // Active cancellation flags keyed by request id
 const cancelledRequests = new Set();
 
@@ -116,6 +119,18 @@ async function ensureWasmLoaded() {
             mod.set_aniso_image(side, opId, img.width, img.height, img.data);
           } catch (_) {
             // Ignore aniso image sync errors during startup
+          }
+        }
+      }
+
+      // Sync any already-hydrated Two-Image Flip Image B into WASM if supported
+      if (typeof mod.set_aniso_image_b === "function") {
+        for (const [side, img] of anisoImageBStore.entries()) {
+          if (!img || !img.data || !(img.width > 0) || !(img.height > 0)) continue;
+          try {
+            mod.set_aniso_image_b(side, img.width, img.height, img.data);
+          } catch (_) {
+            // Ignore Image B sync errors during startup
           }
         }
       }
@@ -343,7 +358,7 @@ function funcDesignRadius(project, setup) {
   const cutR = Math.max(0.5, 0.5 * Number(b.diameter || 40) - Number(b.rim_margin || 0));
   const inset = setup?.add_coin_rim ? Number(setup.rim_width || 0) : 0;
   const innerD = 2 * Math.max(1, cutR - inset);
-  return (innerD / 2) * Math.max(Number(setup?.scale_pct ?? 90) / 100, 1e-4);
+  return (innerD / 2) * Math.max(Number(setup?.scale_pct ?? 100) / 100, 1e-4);
 }
 
 // Coin mm (X, Y) → normalized design (x, y): (lx, ly) = rot(-deg)(X - ox, Y - oy); x = lx/(R*asp), y = ly/R
@@ -1079,6 +1094,31 @@ async function handleRequest(id, type, payload) {
         // Non-fatal if WASM is not yet loaded or doesn't expose set_aniso_image
       }
       return { ok: true, side, op_id: opId, width, height, filename };
+    }
+
+    case "set-aniso-image-b": {
+      const side = payload?.side === "reverse" ? "reverse" : "obverse";
+      const width = Math.max(1, Math.round(Number(payload?.width) || 0));
+      const height = Math.max(1, Math.round(Number(payload?.height) || 0));
+      const filename = String(payload?.filename || `${side}_aniso_b.png`);
+      const data =
+        payload?.data instanceof Float32Array ? payload.data : new Float32Array(payload?.data || 0);
+      const bytes =
+        payload?.bytes instanceof Uint8Array
+          ? payload.bytes
+          : payload?.bytes
+          ? new Uint8Array(payload.bytes)
+          : null;
+      anisoImageBStore.set(side, { filename, width, height, data, bytes });
+      try {
+        const mod = await ensureWasmLoaded();
+        if (typeof mod.set_aniso_image_b === "function") {
+          mod.set_aniso_image_b(side, width, height, data);
+        }
+      } catch (_) {
+        // Non-fatal if WASM is not yet loaded or doesn't expose set_aniso_image_b
+      }
+      return { ok: true, side, width, height, filename };
     }
 
     case "compute-anisotropic-field": {

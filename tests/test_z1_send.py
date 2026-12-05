@@ -983,3 +983,257 @@ def test_server_async_send_poll_md5_skip_and_cancel(mock_z1: MockZ1Monitor):
     assert conflict_body["status_code"] == 409
     assert conflict_body["status"] == "failed"
     assert "already in progress" in (conflict_body["error"] or "")
+
+
+def test_gcode_safety_g54_initial_retract_m370_and_suppress_probing():
+    from coincam.gcode import export_side_gcode
+    from coincam.models import AutoLevelMode
+
+    project = _seed_cached_obverse_op()
+    op_results = server_mod.SESSION.cached_results["obverse"]
+
+    # 1. AutoLevelMode.NONE -> G90 G21 G54, M370 clear mesh, and M6 -> G53 G0 Z-1.0000 -> G0 X Y -> G0 Z{safe_z}
+    project.autolevel.mode = AutoLevelMode.NONE
+    project.autolevel.z_probe_enabled = False
+    files = export_side_gcode(project, "obverse", op_results)
+    assert len(files) == 1
+    nc = files[0].content
+    lines = [ln.strip() for ln in nc.splitlines() if ln.strip()]
+    assert "G90 G21 G54" in lines
+    assert any(ln.startswith("M370") for ln in lines)
+
+    idx_m6 = next(i for i, ln in enumerate(lines) if ln.endswith(" M6"))
+    idx_g53 = lines.index("G53 G0 Z-1.0000")
+    idx_xy = next(i for i, ln in enumerate(lines) if ln.startswith("G0 X") and "Y" in ln)
+    safe_z_cmd = f"G0 Z{float(project.blank.safe_z):.4f}"
+    idx_safe_z = lines.index(safe_z_cmd)
+    assert idx_m6 < idx_g53 < idx_xy < idx_safe_z, (
+        f"Expected T<n> M6 -> G53 G0 Z-1.0000 -> G0 X Y -> {safe_z_cmd}, "
+        f"got indices m6={idx_m6}, g53={idx_g53}, xy={idx_xy}, safe_z={idx_safe_z}"
+    )
+
+    # 2. suppress_probing=True suppresses G38.2 and G32 even when autolevel/z_probe are enabled;
+    #    when suppress_probing=False, pre-probe T<n> M6 also emits G53 G0 Z-1.0000 before probe G0 X Y.
+    project.autolevel.mode = AutoLevelMode.INSCRIBED_G32
+    project.autolevel.z_probe_enabled = True
+    files_with_probe = export_side_gcode(project, "obverse", op_results, suppress_probing=False)
+    probe_lines = [ln.strip() for ln in files_with_probe[0].content.splitlines() if ln.strip()]
+    assert "G38.2" in files_with_probe[0].content
+    assert "G32" in files_with_probe[0].content
+    idx_pre_m6 = next(i for i, ln in enumerate(probe_lines) if ln.endswith(" M6"))
+    idx_pre_g53 = probe_lines.index("G53 G0 Z-1.0000")
+    idx_pre_xy = next(i for i, ln in enumerate(probe_lines) if ln.startswith("G0 X") and "Y" in ln)
+    assert idx_pre_m6 < idx_pre_g53 < idx_pre_xy, (
+        "Expected pre-probe T<n> M6 -> G53 G0 Z-1.0000 -> G0 X Y before G38.2 probing"
+    )
+
+    files_suppressed = export_side_gcode(project, "obverse", op_results, suppress_probing=True)
+    nc_sup = files_suppressed[0].content
+    exec_sup = [ln.strip() for ln in nc_sup.splitlines() if ln.strip() and not ln.strip().startswith(";")]
+    assert not any("G38.2" in ln for ln in exec_sup)
+    assert not any(ln.startswith("G32") for ln in exec_sup)
+    assert "G90 G21 G54" in exec_sup
+
+
+def test_gcode_m6_safe_retract_initial_same_tool_and_cross_tool():
+    from coincam.gcode import export_side_gcode
+    from coincam.models import AutoLevelMode, OperationParams, StrategyType
+
+    project = build_default_project()
+    project.autolevel.mode = AutoLevelMode.NONE
+    project.autolevel.z_probe_enabled = False
+    project.blank.safe_z = 5.0
+    project.post.tool_change_mode = "m6_combined"
+    project.post.use_air_assist = False
+
+    t1 = project.tools[0]
+    t2 = next(t for t in project.tools if t.tool_number != t1.tool_number)
+
+    op1 = OperationParams(
+        id="op_init_t1",
+        name="Op1 Initial T1",
+        enabled=True,
+        tool_id=t1.id,
+        strategy=StrategyType.FACE_TOP,
+        rpm=12000,
+    )
+    op2 = OperationParams(
+        id="op_same_t1",
+        name="Op2 Same Tool T1",
+        enabled=True,
+        tool_id=t1.id,
+        strategy=StrategyType.WATERLINE_ROUGH,
+        rpm=12000,
+    )
+    op3 = OperationParams(
+        id="op_swap_t2",
+        name="Op3 Cross Tool T2",
+        enabled=True,
+        tool_id=t2.id,
+        strategy=StrategyType.SPIRAL_FINISH,
+        rpm=14000,
+    )
+    project.operations_obverse = [op1, op2, op3]
+
+    def _make_res(op_id: str, x: float, y: float) -> OperationResult:
+        return OperationResult(
+            op_id=op_id,
+            moves=[
+                ToolpathMove("rapid", x, y, 5.0),
+                ToolpathMove("plunge", x, y, -0.2),
+                ToolpathMove("cut", x + 2.0, y, -0.2),
+                ToolpathMove("rapid", x + 2.0, y, 5.0),
+            ],
+            stats=OperationStats(
+                operation_id=op_id,
+                operation_name=op_id,
+                tool_name="t",
+                strategy="face_top",
+                cut_distance_mm=2.0,
+                rapid_distance_mm=1.0,
+                plunge_distance_mm=0.2,
+                estimated_time_sec=1.0,
+                pre_relief_passes=0,
+                pre_relief_cut_mm=0.0,
+                main_cut_mm=2.0,
+                air_cut_saved_pct=0.0,
+                volume_removed_mm3=0.1,
+                remaining_uncut_area_pct=0.0,
+            ),
+            chains=[],
+            stock_after=np.zeros((8, 8), dtype=np.float32),
+            rest_thickness=np.zeros((8, 8), dtype=np.float32),
+        )
+
+    results = [
+        _make_res(op1.id, 10.0, 2.0),
+        _make_res(op2.id, -8.0, 3.0),
+        _make_res(op3.id, 4.0, -6.0),
+    ]
+    files = export_side_gcode(project, "obverse", results)
+    assert len(files) == 1
+    raw = files[0].content.splitlines()
+
+    idx_op1 = next(i for i, ln in enumerate(raw) if ln.strip() == "; Operation: Op1 Initial T1")
+    idx_op2 = next(i for i, ln in enumerate(raw) if ln.strip() == "; Operation: Op2 Same Tool T1")
+    idx_op3 = next(i for i, ln in enumerate(raw) if ln.strip() == "; Operation: Op3 Cross Tool T2")
+
+    def _exec(chunk: List[str]) -> List[str]:
+        return [ln.strip() for ln in chunk if ln.strip() and not ln.strip().startswith(";")]
+
+    op1_exec = _exec(raw[idx_op1:idx_op2])
+    op2_exec = _exec(raw[idx_op2:idx_op3])
+    op3_exec = _exec(raw[idx_op3:])
+
+    # Op1 (initial entry): T<t1> M6 -> G53 G0 Z-1.0000 -> G0 X10 Y2 -> S12000 M3 -> G0 Z15.0000 -> G0 Z5.0000
+    assert op1_exec[:6] == [
+        f"T{t1.tool_number} M6",
+        "G53 G0 Z-1.0000",
+        "G0 X10.0000 Y2.0000",
+        "S12000 M3",
+        "G0 Z15.0000",
+        "G0 Z5.0000",
+    ]
+
+    # Op2 (same tool already over workpiece): NO M6, NO G53 G0 Z-1.0000
+    assert not any(ln.endswith(" M6") for ln in op2_exec)
+    assert "G53 G0 Z-1.0000" not in op2_exec
+    assert op2_exec[0] == "G0 X-8.0000 Y3.0000"
+
+    # Op3 (cross-tool swap): T<t2> M6 -> G53 G0 Z-1.0000 -> G0 X4 Y-6 -> S14000 M3 -> G0 Z15.0000 -> G0 Z5.0000
+    assert op3_exec[:6] == [
+        f"T{t2.tool_number} M6",
+        "G53 G0 Z-1.0000",
+        "G0 X4.0000 Y-6.0000",
+        "S14000 M3",
+        "G0 Z15.0000",
+        "G0 Z5.0000",
+    ]
+
+
+def test_compute_gcode_xyz_bbox_and_z1_send_forwards_bbox_and_subset_disabled_op(mock_z1: MockZ1Monitor):
+    from coincam.models import AutoLevelMode
+    from coincam.z1_client import compute_gcode_xyz_bbox
+
+    sample_nc = """
+    G90 G21 G54
+    G0 Z5.0
+    G0 X-10.5 Y-4.25
+    G1 Z-0.75 F100
+    X12.75 Y8.5
+    G0 Z15.0
+    """
+    bb = compute_gcode_xyz_bbox(sample_nc)
+    assert bb == {"xmin": -10.5, "xmax": 12.75, "ymin": -4.25, "ymax": 8.5, "zmin": -0.75, "zmax": 15.0}
+
+    client = TestClient(app)
+    project = _seed_cached_obverse_op()
+    project.autolevel.mode = AutoLevelMode.INSCRIBED_G32
+    project.autolevel.z_probe_enabled = True
+
+    # Disable the cached op in the project config, then explicitly request it by op_ids / selected_op_ids!
+    cached_op_id = server_mod.SESSION.cached_results["obverse"][0].op_id
+    for o in project.operations_obverse:
+        o.enabled = False
+    proj_dict = project.model_dump()
+
+    # /api/export-gcode honors explicit selected_op_ids even for disabled ops
+    r_exp = client.post(
+        "/api/export-gcode",
+        json={
+            "project": proj_dict,
+            "side": "obverse",
+            "only_cached": True,
+            "selected_op_ids": [cached_op_id],
+        },
+    )
+    assert r_exp.status_code == 200
+    assert r_exp.json()["file_count"] == 1
+
+    # /api/download-gcode honors explicit selected_op_ids even for disabled ops
+    r_dl = client.post(
+        "/api/download-gcode",
+        json={
+            "project": proj_dict,
+            "side": "obverse",
+            "only_cached": True,
+            "selected_op_ids": [cached_op_id],
+        },
+    )
+    assert r_dl.status_code == 200
+    assert "G90 G21 G54" in r_dl.text
+
+    # /api/z1/send-job honors explicit op_ids, suppresses probing when auto_z_probe=False, and forwards 3D bbox
+    r_send = client.post(
+        "/api/z1/send-job",
+        json={
+            "project": proj_dict,
+            "side": "obverse",
+            "only_cached": True,
+            "op_ids": [cached_op_id],
+            "z1_monitor_url": mock_z1.base_url,
+            "auto_z_probe": False,
+            "start": False,
+        },
+    )
+    assert r_send.status_code == 200
+    body = r_send.json()
+    assert body["ok"] is True
+    assert isinstance(body.get("bbox"), dict)
+    assert body["bbox"]["xmin"] == -12.5
+    assert body["bbox"]["xmax"] == 14.0
+    assert body["bbox"]["ymin"] == -8.25
+    assert body["bbox"]["ymax"] == 9.75
+    assert body["bbox"]["zmin"] == -0.2
+    assert body["bbox"]["zmax"] >= 5.0
+
+    assert len(mock_z1.received_jobs) == 1
+    sent = mock_z1.received_jobs[0]
+    assert "bbox" in sent["fields"]
+    parsed_bbox = json.loads(sent["fields"]["bbox"])
+    assert parsed_bbox == body["bbox"]
+    nc_sent = (sent["file_bytes"] or b"").decode("utf-8")
+    exec_sent = [ln.strip() for ln in nc_sent.splitlines() if ln.strip() and not ln.strip().startswith(";")]
+    assert not any("G38.2" in ln for ln in exec_sent)
+    assert not any(ln.startswith("G32") for ln in exec_sent)
+    assert "G90 G21 G54" in exec_sent

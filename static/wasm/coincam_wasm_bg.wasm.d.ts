@@ -2,6 +2,7 @@
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
 export const build_anisotropic_region_mask_wasm: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number];
+export const clear_aniso_image_b: (a: number, b: number) => void;
 export const clear_func_raster: () => void;
 export const clear_overlay_image: (a: number, b: number) => void;
 export const clear_overlay_image_for_layer: (a: number, b: number, c: number, d: number) => void;
@@ -29,6 +30,7 @@ export const preview_relief_json: (a: number, b: number, c: number, d: number, e
 export const probe_gcode_json: (a: number, b: number) => [number, number, number, number];
 export const reset_procedural_json: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const set_aniso_image: (a: number, b: number, c: number, d: number, e: number, f: number, g: any) => [number, number];
+export const set_aniso_image_b: (a: number, b: number, c: number, d: number, e: any) => [number, number];
 export const set_func_raster: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
 export const set_overlay_image: (a: number, b: number, c: number, d: number, e: any) => [number, number];
 export const set_overlay_image_for_layer: (a: number, b: number, c: number, d: number, e: number, f: number, g: any) => [number, number];

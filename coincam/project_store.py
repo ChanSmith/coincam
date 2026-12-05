@@ -95,6 +95,7 @@ class ProjectStore:
         manifest_path = assets_dir / "manifest.json"
         relief: Dict[str, Dict[str, Any]] = {}
         overlay_images: Dict[str, Dict[str, Any]] = {}
+        aniso_images: Dict[str, Dict[str, Any]] = {}
 
         if manifest_path.exists():
             try:
@@ -129,6 +130,20 @@ class ProjectStore:
                                 "sha256": info.get("sha256", ""),
                                 "path": str(fpath),
                             }
+                    for a_key, info in (raw.get("aniso_images") or {}).items():
+                        if not isinstance(info, dict):
+                            continue
+                        stored = info.get("stored_filename")
+                        if not stored:
+                            continue
+                        fpath = assets_dir / Path(stored).name
+                        if fpath.exists() and fpath.is_file():
+                            aniso_images[a_key] = {
+                                "filename": info.get("filename") or fpath.name,
+                                "stored_filename": fpath.name,
+                                "sha256": info.get("sha256", ""),
+                                "path": str(fpath),
+                            }
             except Exception:
                 pass
 
@@ -136,15 +151,12 @@ class ProjectStore:
             "assets_dir": str(assets_dir),
             "relief": relief,
             "overlay_images": overlay_images,
+            "aniso_images": aniso_images,
         }
 
     def _write_assets(self, proj_dir: Path, active_assets: Dict[str, Any]) -> Dict[str, Any]:
-        assets_dir = proj_dir / "assets"
-        if assets_dir.exists():
-            shutil.rmtree(assets_dir)
-        assets_dir.mkdir(parents=True, exist_ok=True)
-
-        # Support both structured {"relief": {...}, "overlay_images": {...}} and shorthand {"obverse": ..., "reverse": ...}
+        # Support both structured {"relief": {...}, "overlay_images": {...}, "aniso_images": {...}}
+        # and shorthand {"obverse": ..., "reverse": ...}
         relief_src = active_assets.get("relief")
         if relief_src is None:
             relief_src = {
@@ -153,8 +165,11 @@ class ProjectStore:
                 if side in active_assets and active_assets[side] is not None
             }
         overlay_src = active_assets.get("overlay_images") or {}
+        aniso_src = active_assets.get("aniso_images") or {}
 
-        manifest_relief: Dict[str, Dict[str, Any]] = {}
+        # Read all raw bytes BEFORE clearing assets_dir so path-backed entries inside assets_dir
+        # are never deleted before being read.
+        staged_relief: List[Tuple[str, bytes, Dict[str, Any]]] = []
         for side in ("obverse", "reverse"):
             entry = relief_src.get(side) if isinstance(relief_src, dict) else None
             if entry is None:
@@ -167,15 +182,20 @@ class ProjectStore:
             shared_two_sided = bool(_get_attr_or_key(entry, "shared_two_sided", False))
             ext = _safe_ext(filename, "stl" if kind == "mesh" else "png")
             stored_filename = f"relief_{side}.{ext}"
-            (assets_dir / stored_filename).write_bytes(raw_bytes)
-            manifest_relief[side] = {
-                "kind": kind,
-                "filename": filename,
-                "shared_two_sided": shared_two_sided,
-                "stored_filename": stored_filename,
-            }
+            staged_relief.append(
+                (
+                    side,
+                    raw_bytes,
+                    {
+                        "kind": kind,
+                        "filename": filename,
+                        "shared_two_sided": shared_two_sided,
+                        "stored_filename": stored_filename,
+                    },
+                )
+            )
 
-        manifest_overlays: Dict[str, Dict[str, Any]] = {}
+        staged_overlays: List[Tuple[str, bytes, Dict[str, Any]]] = []
         if isinstance(overlay_src, dict):
             for ov_key, entry in overlay_src.items():
                 if entry is None:
@@ -191,17 +211,71 @@ class ProjectStore:
                 ext = _safe_ext(filename, "png")
                 safe_key = re.sub(r"[^A-Za-z0-9_-]", "_", str(ov_key))
                 stored_filename = f"overlay_{safe_key}.{ext}"
-                (assets_dir / stored_filename).write_bytes(raw_bytes)
-                manifest_overlays[str(ov_key)] = {
-                    "filename": filename,
-                    "stored_filename": stored_filename,
-                    "sha256": sha,
-                }
+                staged_overlays.append(
+                    (
+                        str(ov_key),
+                        raw_bytes,
+                        {
+                            "filename": filename,
+                            "stored_filename": stored_filename,
+                            "sha256": sha,
+                        },
+                    )
+                )
+
+        staged_aniso: List[Tuple[str, bytes, Dict[str, Any]]] = []
+        if isinstance(aniso_src, dict):
+            for a_key, entry in aniso_src.items():
+                if entry is None:
+                    continue
+                raw_bytes = _extract_raw_bytes(entry)
+                if raw_bytes is None:
+                    continue
+                filename = str(_get_attr_or_key(entry, "filename", "aniso.png"))
+                sha = str(
+                    _get_attr_or_key(entry, "sha256", "")
+                    or hashlib.sha256(raw_bytes).hexdigest()
+                )
+                ext = _safe_ext(filename, "png")
+                safe_key = re.sub(r"[^A-Za-z0-9_-]", "_", str(a_key))
+                stored_filename = f"aniso_{safe_key}.{ext}"
+                staged_aniso.append(
+                    (
+                        str(a_key),
+                        raw_bytes,
+                        {
+                            "filename": filename,
+                            "stored_filename": stored_filename,
+                            "sha256": sha,
+                        },
+                    )
+                )
+
+        assets_dir = proj_dir / "assets"
+        if assets_dir.exists():
+            shutil.rmtree(assets_dir)
+        assets_dir.mkdir(parents=True, exist_ok=True)
+
+        manifest_relief: Dict[str, Dict[str, Any]] = {}
+        for side, raw_bytes, info in staged_relief:
+            (assets_dir / info["stored_filename"]).write_bytes(raw_bytes)
+            manifest_relief[side] = info
+
+        manifest_overlays: Dict[str, Dict[str, Any]] = {}
+        for ov_key, raw_bytes, info in staged_overlays:
+            (assets_dir / info["stored_filename"]).write_bytes(raw_bytes)
+            manifest_overlays[ov_key] = info
+
+        manifest_aniso: Dict[str, Dict[str, Any]] = {}
+        for a_key, raw_bytes, info in staged_aniso:
+            (assets_dir / info["stored_filename"]).write_bytes(raw_bytes)
+            manifest_aniso[a_key] = info
 
         manifest_disk = {
             "version": 1,
             "relief": manifest_relief,
             "overlay_images": manifest_overlays,
+            "aniso_images": manifest_aniso,
         }
         (assets_dir / "manifest.json").write_text(
             json.dumps(manifest_disk, indent=2), encoding="utf-8"
@@ -369,7 +443,7 @@ class ProjectStore:
             meta = self.save_project(
                 project,
                 project_id=None,
-                active_assets={"relief": {}, "overlay_images": {}},
+                active_assets={"relief": {}, "overlay_images": {}, "aniso_images": {}},
                 is_template=False,
                 template_description="",
             )
@@ -387,6 +461,7 @@ class ProjectStore:
             active_assets: Dict[str, Any] = {
                 "relief": tmpl_assets.get("relief") or {},
                 "overlay_images": tmpl_assets.get("overlay_images") or {},
+                "aniso_images": tmpl_assets.get("aniso_images") or {},
             }
         else:
             for side_setup in (new_proj.obverse, new_proj.reverse):
@@ -396,9 +471,12 @@ class ProjectStore:
                     side_setup.mesh_info = None
                     side_setup.shared_two_sided = False
                 side_setup.func_overlay_image_filename = None
+                side_setup.aniso_image_b_filename = None
                 for layer in side_setup.func_overlays:
                     layer.image_filename = None
-            active_assets = {"relief": {}, "overlay_images": {}}
+            for op in (*new_proj.operations_obverse, *new_proj.operations_reverse):
+                op.aniso_image_filename = None
+            active_assets = {"relief": {}, "overlay_images": {}, "aniso_images": {}}
 
         meta = self.save_project(
             new_proj,
@@ -453,6 +531,7 @@ class ProjectStore:
         active_assets = {
             "relief": src_assets.get("relief") or {},
             "overlay_images": src_assets.get("overlay_images") or {},
+            "aniso_images": src_assets.get("aniso_images") or {},
         }
         return self.save_project(
             dup_proj,
@@ -635,9 +714,34 @@ class ProjectStore:
             except Exception:
                 pass
 
+        aniso_assets: Dict[str, Dict[str, Any]] = {}
+        aniso_meta_path = cache_path / "aniso_images_meta.json"
+        if aniso_meta_path.exists():
+            try:
+                aniso_meta = json.loads(aniso_meta_path.read_text(encoding="utf-8-sig"))
+                if isinstance(aniso_meta, dict):
+                    for a_key, info in aniso_meta.items():
+                        if not isinstance(info, dict):
+                            continue
+                        bin_name = info.get("bin_name")
+                        if not bin_name:
+                            continue
+                        bin_file = cache_path / Path(bin_name).name
+                        if not bin_file.exists() or not bin_file.is_file():
+                            continue
+                        raw_bytes = bin_file.read_bytes()
+                        aniso_assets[str(a_key)] = {
+                            "filename": info.get("filename") or "aniso.png",
+                            "raw_bytes": raw_bytes,
+                            "sha256": info.get("sha256") or hashlib.sha256(raw_bytes).hexdigest(),
+                        }
+            except Exception:
+                pass
+
         active_assets = {
             "relief": relief_assets,
             "overlay_images": overlay_assets,
+            "aniso_images": aniso_assets,
         }
         return self.save_project(
             project,

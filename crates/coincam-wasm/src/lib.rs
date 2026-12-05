@@ -5,8 +5,10 @@ use std::rc::Rc;
 use coincam_core::anisotropic::{
     build_region_mask as core_build_region_mask,
     compute_anisotropic_field as core_compute_anisotropic_field,
+    compute_two_image_flip_field as core_compute_two_image_flip_field,
     generate_streamline_paths as core_generate_streamline_paths,
-    generate_stripe_phasor_paths as core_generate_stripe_phasor_paths, AnisoFieldConfig,
+    generate_stripe_phasor_paths as core_generate_stripe_phasor_paths,
+    relight_scalar_field as core_relight_scalar_field, AnisoFieldConfig,
 };
 use coincam_core::autolevel::{
     compute_inscribed_g32, compute_z_probe_xy, generate_circular_probe_gcode,
@@ -15,19 +17,21 @@ use coincam_core::autolevel::{
 use coincam_core::funcexpr::{self, CancelToken, FuncMode, GridSpec};
 use coincam_core::gcode::export_side_gcode;
 use coincam_core::geometry::{
-    build_target_surface_z, compute_effective_grid_resolution, create_coin_grid,
-    encode_grid_f32_b64, generate_procedural_coin_relief, mesh_to_normalized_relief,
-    parse_mesh_bytes, summarize_mesh_bounds, CoinGrid, Triangle3,
+    apply_rim_only_overlay_to_z, build_target_surface_z, compute_effective_grid_resolution,
+    create_coin_grid, encode_grid_f32_b64, evaluate_anisotropic_overlay_field,
+    generate_procedural_coin_relief, mesh_to_normalized_relief, parse_mesh_bytes,
+    summarize_mesh_bounds, CoinGrid, Triangle3,
 };
 use coincam_core::kernels::{
     AsyncComputeAccelerator, BoxFuture, CpuAccelerator, ToolKernel, ToolProfileParams,
 };
 use coincam_core::models::{
     default_coin_project, default_makera_tools, AutoLevelConfig, BlankSetup, CoinProject,
-    OperationResult, ProbePointMeasurement, SideReliefSetup,
+    OperationResult, OverlayLayer, ProbePointMeasurement, SideReliefSetup,
 };
 use coincam_core::toolpath::{
-    generate_side_toolpaths_stream, generate_side_toolpaths_stream_async,
+    generate_side_toolpaths_stream_async_with_extras, generate_side_toolpaths_stream_with_extras,
+    SideToolpathExtras,
 };
 use coincam_gpu::func as gpu_func;
 use coincam_gpu::GpuContext;
@@ -69,6 +73,7 @@ struct WasmSessionState {
     func_rasters: HashMap<String, CachedFuncRaster>,
     overlay_images: HashMap<String, CachedOverlayImage>,
     aniso_images: HashMap<String, CachedOverlayImage>,
+    aniso_images_b: HashMap<String, CachedOverlayImage>,
 }
 
 thread_local! {
@@ -572,6 +577,149 @@ fn sample_overlay_image(
     out
 }
 
+fn eval_overlay_layer_values(
+    layer: &OverlayLayer,
+    setup: &SideReliefSetup,
+    side: &str,
+    grid: &CoinGrid,
+    orig_base: &[f32],
+    base_r: f64,
+) -> Option<(Vec<f32>, bool)> {
+    let r_ov = base_r * (layer.scale_pct / 100.0).max(1e-4);
+
+    if layer.source_type == "image" || layer.source_type == "text" {
+        let layer_key = if layer.id.is_empty() {
+            side.to_string()
+        } else {
+            format!("{side}:{}", layer.id)
+        };
+        let sampled = SESSION.with(|cell| {
+            let state = cell.borrow();
+            let img = state
+                .overlay_images
+                .get(&layer_key)
+                .or_else(|| state.overlay_images.get(side))?;
+            Some(sample_overlay_image(
+                img,
+                grid,
+                r_ov,
+                layer.offset_x,
+                layer.offset_y,
+                layer.rotate_deg,
+                layer.tile_input,
+                layer.tile_mirror,
+                layer.image_invert,
+            ))
+        });
+        return sampled.map(|v| (v, false));
+    }
+
+    let inv_r = 1.0 / r_ov;
+    let ang = (-layer.rotate_deg).to_radians();
+    let ca = ang.cos();
+    let sa = ang.sin();
+    let ox = layer.offset_x;
+    let oy = layer.offset_y;
+    let affine = [
+        ca * inv_r,
+        -sa * inv_r,
+        (-ca * ox + sa * oy) * inv_r,
+        sa * inv_r,
+        ca * inv_r,
+        (-sa * ox - ca * oy) * inv_r,
+    ];
+
+    let spec = GridSpec {
+        nx: grid.nx,
+        ny: grid.ny,
+        x0: grid.xs[0] as f64,
+        y0: grid.ys[0] as f64,
+        dx: grid.dx,
+        dy: grid.dx,
+        affine,
+        r_mm: r_ov,
+        tile_input: layer.tile_input,
+        tile_mirror: layer.tile_mirror,
+        supersample: layer.supersample.max(1),
+    };
+
+    let param_names: Vec<String> = layer.params.iter().map(|p| p.name.clone()).collect();
+    let param_values: Vec<f64> = layer.params.iter().map(|p| p.value).collect();
+    let mode = FuncMode::parse(&layer.mode).unwrap_or(FuncMode::Simple);
+
+    let raw: Vec<f32> = match mode {
+        FuncMode::Simple => {
+            let token = CancelToken::new(None);
+            funcexpr::eval_simple_grid(
+                &layer.code,
+                &param_names,
+                &param_values,
+                &spec,
+                &token,
+                Some(orig_base),
+                setup.relief_depth as f32,
+            )
+            .ok()?
+        }
+        FuncMode::Wgsl | FuncMode::Glsl => {
+            let key = funcexpr::raster_key(
+                mode.as_str(),
+                &layer.code,
+                &param_names,
+                &param_values,
+            );
+            let layer_fallback_key = format!("{side}_overlay_{}", layer.id);
+            let fallback_key = format!("{side}_overlay");
+            SESSION.with(|cell| {
+                let state = cell.borrow();
+                let raster = state
+                    .func_rasters
+                    .get(&key)
+                    .or_else(|| state.func_rasters.get(&layer_fallback_key))
+                    .or_else(|| state.func_rasters.get(&fallback_key))?;
+                Some(sample_func_raster(raster, &spec))
+            })?
+        }
+    };
+
+    if raw.len() != orig_base.len() {
+        return None;
+    }
+
+    let stats = funcexpr::grid_stats(&spec, &raw);
+    let (rmin, rmax, signed) = match layer.range_mode.as_str() {
+        "unit" => (0.0, 1.0, false),
+        "signed" => (-1.0, 1.0, true),
+        "custom" => (layer.range_min, layer.range_max, false),
+        "fit" => (stats.min.unwrap_or(0.0), stats.max.unwrap_or(1.0), false),
+        _ => {
+            if let (Some(mn), Some(mx)) = (stats.min, stats.max) {
+                if mn >= -1e-6 && mx <= 1.0 + 1e-6 {
+                    (0.0, 1.0, false)
+                } else if mn >= -1.0 - 1e-6 && mx <= 1.0 + 1e-6 {
+                    (-1.0, 1.0, true)
+                } else {
+                    (mn, mx, false)
+                }
+            } else {
+                (0.0, 1.0, false)
+            }
+        }
+    };
+    let span = rmax - rmin;
+    let norm: Vec<f32> = raw
+        .iter()
+        .map(|&rv| {
+            if !rv.is_finite() || span.abs() <= 1e-12 {
+                0.0_f32
+            } else {
+                ((rv as f64 - rmin) / span).clamp(0.0, 1.0) as f32
+            }
+        })
+        .collect();
+    Some((norm, signed))
+}
+
 fn apply_function_overlay(
     base_norm: Vec<f32>,
     setup: &SideReliefSetup,
@@ -589,6 +737,7 @@ fn apply_function_overlay(
         0.0
     };
     let inner_r = (grid.cut_radius() - rim_inset).max(1.0);
+    let cut_r = grid.cut_radius().max(1.0);
     let invert_z = setup.invert_z;
 
     // Snapshot original base relief in post-invert orientation so masks (`field_only`/`model_only`)
@@ -601,147 +750,20 @@ fn apply_function_overlay(
     let mut cur = orig_base.clone();
 
     for layer in &layers {
-        let r_ov = inner_r * (layer.scale_pct / 100.0).max(1e-4);
-
-        let (ov_vals, is_signed): (Vec<f32>, bool) = if layer.source_type == "image" {
-            let layer_key = if layer.id.is_empty() {
-                side.to_string()
-            } else {
-                format!("{side}:{}", layer.id)
-            };
-            let sampled = SESSION.with(|cell| {
-                let state = cell.borrow();
-                let img = state
-                    .overlay_images
-                    .get(&layer_key)
-                    .or_else(|| state.overlay_images.get(side))?;
-                Some(sample_overlay_image(
-                    img,
-                    grid,
-                    r_ov,
-                    layer.offset_x,
-                    layer.offset_y,
-                    layer.rotate_deg,
-                    layer.tile_input,
-                    layer.tile_mirror,
-                    layer.image_invert,
-                ))
-            });
-            match sampled {
-                Some(v) => (v, false),
-                None => continue,
-            }
+        // `rim_only` layers are composited AFTER the raised coin rim in build_target_surface_z_for_side;
+        // `anisotropic` blend layers leave target_z flat and drive groove orientation instead.
+        if layer.mask_mode == "rim_only" || layer.blend == "anisotropic" {
+            continue;
+        }
+        let base_r = if layer.source_type == "text" {
+            cut_r
         } else {
-            let inv_r = 1.0 / r_ov;
-            let ang = (-layer.rotate_deg).to_radians();
-            let ca = ang.cos();
-            let sa = ang.sin();
-            let ox = layer.offset_x;
-            let oy = layer.offset_y;
-            let affine = [
-                ca * inv_r,
-                -sa * inv_r,
-                (-ca * ox + sa * oy) * inv_r,
-                sa * inv_r,
-                ca * inv_r,
-                (-sa * ox - ca * oy) * inv_r,
-            ];
-
-            let spec = GridSpec {
-                nx: grid.nx,
-                ny: grid.ny,
-                x0: grid.xs[0] as f64,
-                y0: grid.ys[0] as f64,
-                dx: grid.dx,
-                dy: grid.dx,
-                affine,
-                r_mm: r_ov,
-                tile_input: layer.tile_input,
-                tile_mirror: layer.tile_mirror,
-                supersample: layer.supersample.max(1),
-            };
-
-            let param_names: Vec<String> = layer.params.iter().map(|p| p.name.clone()).collect();
-            let param_values: Vec<f64> = layer.params.iter().map(|p| p.value).collect();
-            let mode = FuncMode::parse(&layer.mode).unwrap_or(FuncMode::Simple);
-
-            let raw: Vec<f32> = match mode {
-                FuncMode::Simple => {
-                    let token = CancelToken::new(None);
-                    match funcexpr::eval_simple_grid(
-                        &layer.code,
-                        &param_names,
-                        &param_values,
-                        &spec,
-                        &token,
-                        Some(&orig_base),
-                        setup.relief_depth as f32,
-                    ) {
-                        Ok(v) => v,
-                        Err(_) => continue,
-                    }
-                }
-                FuncMode::Wgsl | FuncMode::Glsl => {
-                    let key = funcexpr::raster_key(
-                        mode.as_str(),
-                        &layer.code,
-                        &param_names,
-                        &param_values,
-                    );
-                    let layer_fallback_key = format!("{side}_overlay_{}", layer.id);
-                    let fallback_key = format!("{side}_overlay");
-                    let sampled = SESSION.with(|cell| {
-                        let state = cell.borrow();
-                        let raster = state
-                            .func_rasters
-                            .get(&key)
-                            .or_else(|| state.func_rasters.get(&layer_fallback_key))
-                            .or_else(|| state.func_rasters.get(&fallback_key))?;
-                        Some(sample_func_raster(raster, &spec))
-                    });
-                    match sampled {
-                        Some(v) => v,
-                        None => continue,
-                    }
-                }
-            };
-
-            if raw.len() != orig_base.len() {
-                continue;
-            }
-
-            let stats = funcexpr::grid_stats(&spec, &raw);
-            let (rmin, rmax, signed) = match layer.range_mode.as_str() {
-                "unit" => (0.0, 1.0, false),
-                "signed" => (-1.0, 1.0, true),
-                "custom" => (layer.range_min, layer.range_max, false),
-                "fit" => (stats.min.unwrap_or(0.0), stats.max.unwrap_or(1.0), false),
-                _ => {
-                    if let (Some(mn), Some(mx)) = (stats.min, stats.max) {
-                        if mn >= -1e-6 && mx <= 1.0 + 1e-6 {
-                            (0.0, 1.0, false)
-                        } else if mn >= -1.0 - 1e-6 && mx <= 1.0 + 1e-6 {
-                            (-1.0, 1.0, true)
-                        } else {
-                            (mn, mx, false)
-                        }
-                    } else {
-                        (0.0, 1.0, false)
-                    }
-                }
-            };
-            let span = rmax - rmin;
-            let norm: Vec<f32> = raw
-                .iter()
-                .map(|&rv| {
-                    if !rv.is_finite() || span.abs() <= 1e-12 {
-                        0.0_f32
-                    } else {
-                        ((rv as f64 - rmin) / span).clamp(0.0, 1.0) as f32
-                    }
-                })
-                .collect();
-            (norm, signed)
+            inner_r
+        };
+        let Some((ov_vals, is_signed)) =
+            eval_overlay_layer_values(layer, setup, side, grid, &orig_base, base_r)
+        else {
+            continue;
         };
 
         if ov_vals.len() != cur.len() {
@@ -895,6 +917,136 @@ fn build_norm_relief_for_side(project: &CoinProject, side: &str, grid: &CoinGrid
     } else {
         base_norm
     }
+}
+
+fn build_target_surface_z_for_side(
+    norm_relief: &[f32],
+    setup: &SideReliefSetup,
+    side: &str,
+    grid: &CoinGrid,
+) -> Vec<f32> {
+    let mut target_z = build_target_surface_z(norm_relief, grid, setup);
+    if !setup.add_coin_rim || setup.rim_width <= 0.0 {
+        return target_z;
+    }
+    let layers = setup.effective_overlay_layers();
+    if layers.iter().any(|l| l.mask_mode == "rim_only" && l.blend != "anisotropic") {
+        let cut_r = grid.cut_radius().max(1.0);
+        for layer in &layers {
+            if layer.mask_mode != "rim_only" || layer.blend == "anisotropic" {
+                continue;
+            }
+            let Some((ov_vals, is_signed)) =
+                eval_overlay_layer_values(layer, setup, side, grid, norm_relief, cut_r)
+            else {
+                continue;
+            };
+            apply_rim_only_overlay_to_z(
+                &mut target_z,
+                &ov_vals,
+                grid,
+                setup,
+                &layer.blend,
+                layer.depth_mm,
+                is_signed,
+            );
+        }
+    }
+    target_z
+}
+
+fn evaluate_anisotropic_overlay_field_for_side(
+    base_norm: &[f32],
+    setup: &SideReliefSetup,
+    side: &str,
+    grid: &CoinGrid,
+    region_filter: Option<&str>,
+    clearance_mm: f64,
+) -> Option<(Vec<f32>, Vec<u8>)> {
+    if !setup.has_active_anisotropic_overlays() {
+        return None;
+    }
+    evaluate_anisotropic_overlay_field(
+        base_norm,
+        grid,
+        setup,
+        region_filter,
+        clearance_mm,
+        |layer, base_r| {
+            eval_overlay_layer_values(layer, setup, side, grid, base_norm, base_r)
+                .map(|(vals, _is_signed)| vals)
+        },
+    )
+}
+
+fn build_aniso_overlay_by_op_for_side(
+    project: &CoinProject,
+    side_key: &str,
+    base_norm: &[f32],
+    grid: &CoinGrid,
+) -> Vec<(String, Vec<f32>, Vec<u8>)> {
+    let side_setup = if side_key == "reverse" {
+        &project.reverse
+    } else {
+        &project.obverse
+    };
+    if !side_setup.has_active_anisotropic_overlays() {
+        return Vec::new();
+    }
+    let ops = if side_key == "reverse" {
+        &project.operations_reverse
+    } else {
+        &project.operations_obverse
+    };
+    let mut out = Vec::new();
+    for op in ops {
+        if !op.enabled
+            || op.strategy != coincam_core::models::StrategyType::AnisotropicEngrave
+            || op.aniso_source != "side_input"
+        {
+            continue;
+        }
+        if let Some((scalar, mask)) = evaluate_anisotropic_overlay_field_for_side(
+            base_norm,
+            side_setup,
+            side_key,
+            grid,
+            Some(op.aniso_region_mask.as_str()),
+            op.aniso_clearance_mm.max(0.0),
+        ) {
+            out.push((op.id.clone(), scalar, mask));
+        }
+    }
+    out
+}
+
+fn sample_aniso_image_b_for_side(
+    side_key: &str,
+    setup: &SideReliefSetup,
+    grid: &CoinGrid,
+) -> Option<Vec<f32>> {
+    let rim_inset = if setup.add_coin_rim {
+        setup.rim_width
+    } else {
+        0.0
+    };
+    let inner_r = (grid.cut_radius() - rim_inset).max(1.0);
+    let r_b = inner_r * (setup.aniso_image_b_scale_pct / 100.0).max(1e-4);
+    SESSION.with(|cell| {
+        let st = cell.borrow();
+        let img = st.aniso_images_b.get(side_key)?;
+        Some(sample_overlay_image(
+            img,
+            grid,
+            r_b,
+            setup.aniso_image_b_offset_x,
+            setup.aniso_image_b_offset_y,
+            setup.aniso_image_b_rotate_deg,
+            false,
+            false,
+            setup.aniso_image_b_invert,
+        ))
+    })
 }
 
 // ============================================================================
@@ -1093,7 +1245,7 @@ pub fn preview_relief_json(
     let grid = create_coin_grid(&preview_blank, WASM_MAX_GRID_SIDE);
 
     let norm = build_norm_relief_for_side(&project, side_key, &grid);
-    let target_z = build_target_surface_z(&norm, &grid, side_setup);
+    let target_z = build_target_surface_z_for_side(&norm, side_setup, side_key, &grid);
     let (z_b64, w, h) = encode_grid_f32_b64(&target_z, grid.ny, grid.nx, DISPLAY_GRID_MAX_DIM);
 
     let mut cut_count = 0usize;
@@ -1271,7 +1423,7 @@ pub fn reset_procedural_json(project_json: &str, side: &str) -> Result<String, J
         setup.shared_two_sided = false;
         setup.offset_x = 0.0;
         setup.offset_y = 0.0;
-        setup.scale_pct = 90.0;
+        setup.scale_pct = 100.0;
         setup.aspect_ratio_x = 1.0;
         setup.rotate_deg = 0.0;
 
@@ -1384,15 +1536,33 @@ pub async fn generate_toolpaths_stream(
     }
 
     let grid = create_coin_grid(&run_project.blank, WASM_MAX_GRID_SIDE);
+    let side_setup = if side_key == "reverse" {
+        &run_project.reverse
+    } else {
+        &run_project.obverse
+    };
     let norm_relief = build_norm_relief_for_side(&run_project, side_key, &grid);
+    let target_z = build_target_surface_z_for_side(&norm_relief, side_setup, side_key, &grid);
+    let aniso_b_opt = sample_aniso_image_b_for_side(side_key, side_setup, &grid);
+    let aniso_ov_by_op = build_aniso_overlay_by_op_for_side(&run_project, side_key, &norm_relief, &grid);
+    let extras = SideToolpathExtras {
+        target_z_override: Some(&target_z),
+        aniso_image_b: aniso_b_opt.as_deref(),
+        aniso_overlay_by_op: if aniso_ov_by_op.is_empty() {
+            None
+        } else {
+            Some(aniso_ov_by_op.as_slice())
+        },
+    };
 
     let accel = WasmWebGpuAccelerator::from_thread_local();
     let mut callback_err: Option<JsValue> = None;
 
-    let results = generate_side_toolpaths_stream_async(
+    let results = generate_side_toolpaths_stream_async_with_extras(
         &run_project,
         side_key,
         &norm_relief,
+        extras,
         Some(&accel),
         WASM_MAX_GRID_SIDE,
         |evt| {
@@ -1470,12 +1640,31 @@ pub fn export_gcode_json(req_json: &str) -> Result<String, JsValue> {
         }
         // Compute on the fly if not cached yet
         let grid = create_coin_grid(&req.project.blank, WASM_MAX_GRID_SIDE);
+        let side_setup = if side_key == "reverse" {
+            &req.project.reverse
+        } else {
+            &req.project.obverse
+        };
         let norm_relief = build_norm_relief_for_side(&req.project, side_key, &grid);
+        let target_z = build_target_surface_z_for_side(&norm_relief, side_setup, side_key, &grid);
+        let aniso_b_opt = sample_aniso_image_b_for_side(side_key, side_setup, &grid);
+        let aniso_ov_by_op =
+            build_aniso_overlay_by_op_for_side(&req.project, side_key, &norm_relief, &grid);
+        let extras = SideToolpathExtras {
+            target_z_override: Some(&target_z),
+            aniso_image_b: aniso_b_opt.as_deref(),
+            aniso_overlay_by_op: if aniso_ov_by_op.is_empty() {
+                None
+            } else {
+                Some(aniso_ov_by_op.as_slice())
+            },
+        };
         let accel = CpuAccelerator;
-        op_results = generate_side_toolpaths_stream(
+        op_results = generate_side_toolpaths_stream_with_extras(
             &req.project,
             side_key,
             &norm_relief,
+            extras,
             Some(&accel),
             WASM_MAX_GRID_SIDE,
             |_| {},
@@ -2161,6 +2350,49 @@ pub fn set_aniso_image(
 }
 
 #[wasm_bindgen]
+pub fn set_aniso_image_b(
+    side: &str,
+    width: usize,
+    height: usize,
+    data: js_sys::Float32Array,
+) -> Result<(), JsValue> {
+    if width == 0 || height == 0 {
+        return Err(js_err("aniso image B width and height must be > 0"));
+    }
+    let vec = data.to_vec();
+    if vec.len() < width * height {
+        return Err(js_err("aniso image B data length < width*height"));
+    }
+    let side_key = if side == "reverse" { "reverse" } else { "obverse" };
+    SESSION.with(|cell| {
+        cell.borrow_mut().aniso_images_b.insert(
+            side_key.to_string(),
+            CachedOverlayImage {
+                width,
+                height,
+                data: vec,
+            },
+        );
+    });
+    Ok(())
+}
+
+#[wasm_bindgen]
+pub fn clear_aniso_image_b(side: &str) {
+    SESSION.with(|cell| {
+        let mut st = cell.borrow_mut();
+        match side {
+            "reverse" | "obverse" => {
+                st.aniso_images_b.remove(side);
+            }
+            _ => {
+                st.aniso_images_b.clear();
+            }
+        }
+    });
+}
+
+#[wasm_bindgen]
 pub fn compute_anisotropic_field_json(
     project_json: &str,
     side: &str,
@@ -2194,13 +2426,10 @@ pub fn compute_anisotropic_field_json(
         );
     }
 
-    let target_op = op_id
+    let requested_op = op_id
         .as_deref()
-        .and_then(|id| ops.iter().find(|o| o.id == id))
-        .or_else(|| {
-            ops.iter()
-                .find(|o| o.enabled && o.strategy == StrategyType::AnisotropicEngrave)
-        });
+        .filter(|s| !s.is_empty())
+        .and_then(|id| ops.iter().find(|o| o.id == id));
 
     let min_dx_for_256 = (project.blank.diameter + 2.0) / 250.0;
     let preview_res = project.blank.grid_resolution.max(min_dx_for_256).max(0.08);
@@ -2212,114 +2441,390 @@ pub fn compute_anisotropic_field_json(
     let w = grid.nx;
     let h = grid.ny;
     let n = w * h;
-    let r_inner = if side_setup.add_coin_rim && side_setup.rim_width > 0.0 {
-        let rim_clear = target_op
-            .filter(|o| o.aniso_region_mask == "all")
+    let has_rim = side_setup.add_coin_rim && side_setup.rim_width > 0.0;
+    let r_outer = grid.cut_radius();
+    let r_inner_raw = (r_outer - side_setup.rim_width).max(0.0);
+    let is_flat_aniso = side_setup.surface_mode == "anisotropic";
+    let has_aniso_overlays = side_setup.has_active_anisotropic_overlays();
+    let img_b_cached: Option<Vec<f32>> = {
+        let needs_flip = side_setup.aniso_mapping_mode == "two_image_flip"
+            || ops.iter().any(|o| {
+                o.enabled
+                    && o.strategy == StrategyType::AnisotropicEngrave
+                    && o.aniso_mapping_mode.as_deref() == Some("two_image_flip")
+            });
+        if needs_flip {
+            sample_aniso_image_b_for_side(side_key, side_setup, &grid)
+        } else {
+            None
+        }
+    };
+
+    let eval_single_layer = |target_op: Option<&coincam_core::models::OperationParams>,
+                             norm_ref: &[f32],
+                             aniso_ov_res: Option<(Vec<f32>, Vec<u8>)>,
+                             use_ov_mask_directly: bool|
+     -> (Vec<f32>, Vec<u8>, Vec<f32>) {
+        let is_rim_only = target_op.is_some_and(|o| o.aniso_region_mask == "rim_only");
+        let clearance = target_op
             .map(|o| o.aniso_clearance_mm.max(0.0))
             .unwrap_or(0.0);
-        (grid.cut_radius() - side_setup.rim_width - rim_clear).max(0.0)
-    } else {
-        grid.cut_radius()
-    };
-    let cut_mask_u8: Vec<u8> = (0..n)
-        .map(|idx| {
-            if grid.cut_mask[idx]
-                && (!side_setup.add_coin_rim
-                    || side_setup.rim_width <= 0.0
-                    || (grid.radius_map[idx] as f64) < r_inner)
-            {
-                1
+        let r_rim_lo = r_inner_raw + clearance;
+        let r_rim_hi = r_outer - clearance;
+
+        let r_inner = if has_rim {
+            let rim_clear = target_op
+                .filter(|o| o.aniso_region_mask == "all")
+                .map(|o| o.aniso_clearance_mm.max(0.0))
+                .unwrap_or(0.0);
+            (r_outer - side_setup.rim_width - rim_clear).max(0.0)
+        } else {
+            r_outer
+        };
+        let cut_mask_u8: Vec<u8> = (0..n)
+            .map(|idx| {
+                if !grid.cut_mask[idx] {
+                    return 0;
+                }
+                let r = grid.radius_map[idx] as f64;
+                if is_rim_only {
+                    if has_rim && r_rim_lo < r_rim_hi && r >= r_rim_lo && r <= r_rim_hi {
+                        1
+                    } else {
+                        0
+                    }
+                } else if !has_rim || r < r_inner {
+                    1
+                } else {
+                    0
+                }
+            })
+            .collect();
+
+        let source = target_op
+            .map(|o| o.aniso_source.as_str())
+            .unwrap_or("side_input");
+
+        let region_mask_u8 = if let Some((_, ref ov_mask)) = aniso_ov_res {
+            if use_ov_mask_directly || target_op.is_none() {
+                ov_mask.clone()
+            } else if let Some(op) = target_op {
+                let mut rm = core_build_region_mask(
+                    &cut_mask_u8,
+                    norm_ref,
+                    w,
+                    h,
+                    grid.dx,
+                    &op.aniso_region_mask,
+                    op.aniso_field_threshold as f32,
+                    op.aniso_clearance_mm as f32,
+                );
+                for i in 0..n {
+                    if ov_mask[i] == 0 {
+                        rm[i] = 0;
+                    }
+                }
+                rm
             } else {
-                0
+                ov_mask.clone()
             }
-        })
-        .collect();
+        } else if let Some(op) = target_op {
+            core_build_region_mask(
+                &cut_mask_u8,
+                norm_ref,
+                w,
+                h,
+                grid.dx,
+                &op.aniso_region_mask,
+                op.aniso_field_threshold as f32,
+                op.aniso_clearance_mm as f32,
+            )
+        } else {
+            cut_mask_u8
+        };
 
-    let is_flat_aniso = side_setup.surface_mode == "anisotropic";
-    let region_mask_u8 = if let Some(op) = target_op {
-        core_build_region_mask(
-            &cut_mask_u8,
-            &norm,
-            w,
-            h,
-            grid.dx,
-            &op.aniso_region_mask,
-            op.aniso_field_threshold as f32,
-            op.aniso_clearance_mm as f32,
-        )
-    } else {
-        cut_mask_u8.clone()
+        let eff_mapping_mode = target_op
+            .and_then(|o| o.aniso_mapping_mode.as_deref())
+            .unwrap_or(side_setup.aniso_mapping_mode.as_str());
+        let eff_light_az = target_op
+            .and_then(|o| o.aniso_light_azimuth_deg)
+            .unwrap_or(side_setup.aniso_light_azimuth_deg);
+
+        let has_aniso_ov = aniso_ov_res.is_some();
+        let scalar_input: Vec<f32> = if let Some((ov_scalar, _)) = aniso_ov_res {
+            ov_scalar
+        } else if source == "image" {
+            if let Some(op) = target_op {
+                let key = format!("{side_key}:{}", op.id);
+                let r_cut = grid.cut_radius();
+                let sampled = SESSION.with(|cell| {
+                    let st = cell.borrow();
+                    st.aniso_images.get(&key).map(|img| {
+                        sample_overlay_image(img, &grid, r_cut, 0.0, 0.0, 0.0, false, false, false)
+                    })
+                });
+                sampled.unwrap_or_else(|| norm_ref.to_vec())
+            } else {
+                norm_ref.to_vec()
+            }
+        } else {
+            norm_ref.to_vec()
+        };
+
+        let cfg = AnisoFieldConfig {
+            source: source.to_string(),
+            preset: target_op
+                .map(|o| o.aniso_preset.clone())
+                .unwrap_or_else(|| "sunburst".to_string()),
+            preset_freq: target_op.map(|o| o.aniso_preset_freq).unwrap_or(6.0),
+            mapping_mode: eff_mapping_mode.to_string(),
+            light_azimuth_deg: eff_light_az,
+            angle_min_deg: side_setup.aniso_angle_min_deg,
+            angle_max_deg: side_setup.aniso_angle_max_deg,
+            contour_perpendicular: side_setup.aniso_contour_perpendicular,
+            relight_enabled: !has_aniso_ov
+                && side_setup.aniso_relight_enabled
+                && source != "image"
+                && (side_setup.source_type == "mesh" || !is_flat_aniso),
+            relight: RelightParams {
+                azimuth_deg: side_setup.aniso_relight_azimuth_deg,
+                elevation_deg: side_setup.aniso_relight_elevation_deg,
+                ambient: side_setup.aniso_relight_ambient,
+                diffuse: side_setup.aniso_relight_diffuse,
+                specular: side_setup.aniso_relight_specular,
+                shininess: side_setup.aniso_relight_shininess,
+                contrast: side_setup.aniso_relight_contrast,
+            },
+            radius_mm: Some(grid.cut_radius()),
+            ..AnisoFieldConfig::default()
+        };
+
+        let relief_depth = if is_flat_aniso && side_setup.source_type != "mesh" {
+            0.0
+        } else {
+            side_setup.relief_depth
+        };
+
+        if eff_mapping_mode == "two_image_flip" && source != "preset" {
+            let img_a: Vec<f32> = if cfg.relight_enabled && relief_depth > 1e-6 {
+                core_relight_scalar_field(&scalar_input, w, h, grid.dx, relief_depth, &cfg.relight)
+            } else {
+                scalar_input
+                    .iter()
+                    .take(n)
+                    .map(|&v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
+                    .collect()
+            };
+            let img_b: Vec<f32> = img_b_cached
+                .clone()
+                .unwrap_or_else(|| vec![0.0_f32; n]);
+            core_compute_two_image_flip_field(
+                &img_a,
+                &img_b,
+                w,
+                h,
+                grid.dx,
+                &region_mask_u8,
+                &side_setup.aniso_flip_mode,
+                side_setup.aniso_flip_cell_mm,
+                side_setup.aniso_flip_angle_a_deg,
+                side_setup.aniso_flip_angle_b_deg,
+                side_setup.aniso_flip_dark_thresh as f32,
+                side_setup.aniso_flip_skip_dark,
+            )
+        } else {
+            let (th, lm) = core_compute_anisotropic_field(
+                &scalar_input,
+                &region_mask_u8,
+                w,
+                h,
+                grid.dx,
+                relief_depth,
+                &cfg,
+            );
+            (th, region_mask_u8, lm)
+        }
     };
 
-    let source = target_op
-        .map(|o| o.aniso_source.as_str())
-        .unwrap_or("side_input");
-    let eff_mapping_mode = target_op
+    let eval_op_field = |op: &coincam_core::models::OperationParams| -> (Vec<f32>, Vec<u8>, Vec<f32>) {
+        let clearance = op.aniso_clearance_mm.max(0.0);
+        let source = op.aniso_source.as_str();
+        let is_rim_only = op.aniso_region_mask == "rim_only";
+        let op_ov_res = if source == "side_input" && has_aniso_overlays {
+            evaluate_anisotropic_overlay_field_for_side(
+                &norm,
+                side_setup,
+                side_key,
+                &grid,
+                Some(op.aniso_region_mask.as_str()),
+                clearance,
+            )
+        } else {
+            None
+        };
+
+        if op_ov_res.is_none() && is_rim_only && source == "side_input" && has_rim {
+            let layers = side_setup.effective_overlay_layers();
+            if layers
+                .iter()
+                .any(|l| l.mask_mode == "rim_only" && l.blend != "anisotropic")
+            {
+                let mut op_norm = norm.clone();
+                let mut z_rim = vec![0.0_f32; n];
+                let cut_r = r_outer.max(1.0);
+                for layer in &layers {
+                    if layer.mask_mode != "rim_only" || layer.blend == "anisotropic" {
+                        continue;
+                    }
+                    if let Some((ov_vals, is_signed)) =
+                        eval_overlay_layer_values(layer, side_setup, side_key, &grid, &op_norm, cut_r)
+                    {
+                        apply_rim_only_overlay_to_z(
+                            &mut z_rim,
+                            &ov_vals,
+                            &grid,
+                            side_setup,
+                            &layer.blend,
+                            layer.depth_mm,
+                            is_signed,
+                        );
+                    }
+                }
+                let mut rz_min = f32::INFINITY;
+                let mut rz_max = f32::NEG_INFINITY;
+                for i in 0..n {
+                    if grid.cut_mask[i] {
+                        let r = grid.radius_map[i] as f64;
+                        if r >= r_inner_raw && r <= r_outer {
+                            let zv = z_rim[i];
+                            if zv < rz_min {
+                                rz_min = zv;
+                            }
+                            if zv > rz_max {
+                                rz_max = zv;
+                            }
+                        }
+                    }
+                }
+                if rz_max.is_finite() && rz_min.is_finite() && (rz_max - rz_min) > 1e-4 {
+                    let inv_span = 1.0 / (rz_max - rz_min);
+                    for i in 0..n {
+                        if grid.cut_mask[i] {
+                            let r = grid.radius_map[i] as f64;
+                            if r >= r_inner_raw && r <= r_outer {
+                                op_norm[i] = ((z_rim[i] - rz_min) * inv_span).clamp(0.0, 1.0);
+                            }
+                        }
+                    }
+                }
+                return eval_single_layer(Some(op), &op_norm, None, false);
+            }
+        }
+        eval_single_layer(Some(op), &norm, op_ov_res, false)
+    };
+
+    let (theta, eff_mask_u8, lum, meta_op): (
+        Vec<f32>,
+        Vec<u8>,
+        Vec<f32>,
+        Option<&coincam_core::models::OperationParams>,
+    ) = if let Some(op) = requested_op {
+        let (th, mk, lm) = eval_op_field(op);
+        (th, mk, lm, Some(op))
+    } else {
+        let enabled_aniso_ops: Vec<&coincam_core::models::OperationParams> = ops
+            .iter()
+            .filter(|o| o.enabled && o.strategy == StrategyType::AnisotropicEngrave)
+            .collect();
+        let non_rim_ops: Vec<&coincam_core::models::OperationParams> = enabled_aniso_ops
+            .iter()
+            .copied()
+            .filter(|o| o.aniso_region_mask != "rim_only")
+            .collect();
+        let rim_ops: Vec<&coincam_core::models::OperationParams> = enabled_aniso_ops
+            .iter()
+            .copied()
+            .filter(|o| o.aniso_region_mask == "rim_only")
+            .collect();
+
+        let mut acc_theta = vec![0.0_f32; n];
+        let mut acc_mask = vec![0_u8; n];
+        let mut acc_lum = vec![0.0_f32; n];
+        let mut has_any_layer = false;
+
+        let mut composite_layer = |l_theta: Vec<f32>, l_mask: Vec<u8>, l_lum: Vec<f32>| {
+            if !has_any_layer {
+                acc_theta = l_theta;
+                acc_mask = l_mask.into_iter().map(|m| if m != 0 { 1 } else { 0 }).collect();
+                acc_lum = l_lum;
+                has_any_layer = true;
+            } else {
+                for i in 0..n {
+                    if l_mask[i] != 0 {
+                        acc_theta[i] = l_theta[i];
+                        acc_lum[i] = l_lum[i];
+                        acc_mask[i] = 1;
+                    }
+                }
+            }
+        };
+
+        // 1. Base / inner-field anisotropic texture
+        if !non_rim_ops.is_empty() {
+            for op in &non_rim_ops {
+                let (th, mk, lm) = eval_op_field(op);
+                composite_layer(th, mk, lm);
+            }
+        } else if is_flat_aniso {
+            let (th, mk, lm) = eval_single_layer(None, &norm, None, false);
+            composite_layer(th, mk, lm);
+        }
+
+        // 2. Enabled blend=="anisotropic" overlay layers (rim_only, field_only, model_only, all)
+        if has_aniso_overlays {
+            if let Some((ov_scalar, ov_mask)) = evaluate_anisotropic_overlay_field_for_side(
+                &norm,
+                side_setup,
+                side_key,
+                &grid,
+                None,
+                0.0,
+            ) {
+                let (th, mk, lm) = eval_single_layer(None, &norm, Some((ov_scalar, ov_mask)), true);
+                composite_layer(th, mk, lm);
+            }
+        }
+
+        // 3. Enabled rim_only anisotropic_engrave ops
+        for op in &rim_ops {
+            let (th, mk, lm) = eval_op_field(op);
+            composite_layer(th, mk, lm);
+        }
+
+        // 4. Fallback when side has no anisotropic mode, ops, or overlays
+        if !has_any_layer {
+            let (th, mk, lm) = eval_single_layer(None, &norm, None, false);
+            acc_theta = th;
+            acc_mask = mk;
+            acc_lum = lm;
+        }
+
+        let m_op = if !non_rim_ops.is_empty() {
+            Some(non_rim_ops[0])
+        } else if !rim_ops.is_empty() && !is_flat_aniso {
+            Some(rim_ops[0])
+        } else {
+            None
+        };
+        (acc_theta, acc_mask, acc_lum, m_op)
+    };
+
+    let eff_mapping_mode = meta_op
         .and_then(|o| o.aniso_mapping_mode.as_deref())
         .unwrap_or(side_setup.aniso_mapping_mode.as_str());
-    let eff_light_az = target_op
+    let eff_light_az = meta_op
         .and_then(|o| o.aniso_light_azimuth_deg)
         .unwrap_or(side_setup.aniso_light_azimuth_deg);
-
-    let scalar_input: Vec<f32> = if source == "image" {
-        if let Some(op) = target_op {
-            let key = format!("{side_key}:{}", op.id);
-            let r_cut = grid.cut_radius();
-            let sampled = SESSION.with(|cell| {
-                let st = cell.borrow();
-                st.aniso_images.get(&key).map(|img| {
-                    sample_overlay_image(img, &grid, r_cut, 0.0, 0.0, 0.0, false, false, false)
-                })
-            });
-            sampled.unwrap_or_else(|| norm.clone())
-        } else {
-            norm.clone()
-        }
-    } else {
-        norm.clone()
-    };
-
-    let cfg = AnisoFieldConfig {
-        source: source.to_string(),
-        preset: target_op
-            .map(|o| o.aniso_preset.clone())
-            .unwrap_or_else(|| "sunburst".to_string()),
-        preset_freq: target_op.map(|o| o.aniso_preset_freq).unwrap_or(6.0),
-        mapping_mode: eff_mapping_mode.to_string(),
-        light_azimuth_deg: eff_light_az,
-        angle_min_deg: side_setup.aniso_angle_min_deg,
-        angle_max_deg: side_setup.aniso_angle_max_deg,
-        contour_perpendicular: side_setup.aniso_contour_perpendicular,
-        relight_enabled: side_setup.aniso_relight_enabled
-            && source != "image"
-            && (side_setup.source_type == "mesh" || !is_flat_aniso),
-        relight: RelightParams {
-            azimuth_deg: side_setup.aniso_relight_azimuth_deg,
-            elevation_deg: side_setup.aniso_relight_elevation_deg,
-            ambient: side_setup.aniso_relight_ambient,
-            diffuse: side_setup.aniso_relight_diffuse,
-            specular: side_setup.aniso_relight_specular,
-            shininess: side_setup.aniso_relight_shininess,
-            contrast: side_setup.aniso_relight_contrast,
-        },
-        radius_mm: Some(grid.cut_radius()),
-        ..AnisoFieldConfig::default()
-    };
-
-    let relief_depth = if is_flat_aniso && side_setup.source_type != "mesh" {
-        0.0
-    } else {
-        side_setup.relief_depth
-    };
-    let (theta, lum) = core_compute_anisotropic_field(
-        &scalar_input,
-        &region_mask_u8,
-        w,
-        h,
-        grid.dx,
-        relief_depth,
-        &cfg,
-    );
 
     let inv_pi = 1.0 / std::f64::consts::PI;
     let mut theta_u8 = vec![0_u8; n];
@@ -2328,7 +2833,7 @@ pub fn compute_anisotropic_field_json(
     for i in 0..n {
         let t = (theta[i] as f64).rem_euclid(std::f64::consts::PI);
         theta_u8[i] = (t * inv_pi * 255.0).round().clamp(0.0, 255.0) as u8;
-        mask_u8_255[i] = if region_mask_u8[i] != 0 { 255 } else { 0 };
+        mask_u8_255[i] = if eff_mask_u8[i] != 0 { 255 } else { 0 };
         lum_u8[i] = (lum[i].clamp(0.0, 1.0) * 255.0).round().clamp(0.0, 255.0) as u8;
     }
 
@@ -2346,7 +2851,7 @@ pub fn compute_anisotropic_field_json(
         "surface_mode": side_setup.surface_mode,
         "light_azimuth_deg": eff_light_az,
         "mapping_mode": eff_mapping_mode,
-        "op_id": target_op.map(|o| o.id.as_str()),
+        "op_id": meta_op.map(|o| o.id.as_str()),
     });
 
     serde_json::to_string(&resp).map_err(|e| js_err(format!("Serialization error: {e}")))

@@ -12568,3 +12568,62 @@ def test_path_opt_background_swap_and_status(monkeypatch):
     assert r2.status_code == 200
     assert r2.json()["reused_op_ids"] == [op0.id]
     assert r2.json()["computed_op_ids"] == []
+
+
+def test_image_upload_and_reset_default_scale_100():
+    """All image uploads (heightmap, overlay, aniso Image B) and procedural reset default to 100% scale."""
+    from coincam.models import OverlayLayer
+
+    setup_def = SideReliefSetup()
+    assert setup_def.scale_pct == pytest.approx(100.0)
+    assert setup_def.func_overlay_scale_pct == pytest.approx(100.0)
+    assert setup_def.aniso_image_b_scale_pct == pytest.approx(100.0)
+    assert OverlayLayer().scale_pct == pytest.approx(100.0)
+
+    client = TestClient(app)
+
+    # Pre-set a non-default scale to verify fresh image upload resets it to 100.0 (not 90.0)
+    proj = client.get("/api/project").json()
+    proj["obverse"]["scale_pct"] = 75.0
+    assert client.post("/api/project", json=proj).status_code == 200
+
+    img_arr = np.linspace(0, 255, 32 * 32, dtype=np.uint8).reshape(32, 32)
+    buf = io.BytesIO()
+    Image.fromarray(img_arr, mode="L").save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    # 1. Side heightmap image upload -> scale_pct == 100.0
+    r_hm = client.post(
+        "/api/upload-relief?side=obverse",
+        files={"file": ("heightmap.png", png_bytes, "image/png")},
+    )
+    assert r_hm.status_code == 200
+    assert r_hm.json()["kind"] == "heightmap"
+    assert r_hm.json()["project"]["obverse"]["scale_pct"] == pytest.approx(100.0)
+
+    # 2. Overlay image upload -> func_overlay_scale_pct == 100.0
+    r_ov = client.post(
+        "/api/upload-overlay-image?side=obverse",
+        files={"file": ("overlay.png", png_bytes, "image/png")},
+    )
+    assert r_ov.status_code == 200
+    proj_after_ov = client.get("/api/project").json()
+    assert proj_after_ov["obverse"]["func_overlay_scale_pct"] == pytest.approx(100.0)
+
+    # 3. Anisotropic Image B upload -> aniso_image_b_scale_pct == 100.0
+    r_b = client.post(
+        "/api/upload/aniso-image-b/obverse",
+        files={"file": ("flip_b.png", png_bytes, "image/png")},
+    )
+    assert r_b.status_code == 200
+    proj_after_b = client.get("/api/project").json()
+    assert proj_after_b["obverse"]["aniso_image_b_scale_pct"] == pytest.approx(100.0)
+
+    # 4. Reset procedural -> scale_pct == 100.0 on both sides
+    proj_after_b["obverse"]["scale_pct"] = 60.0
+    proj_after_b["reverse"]["scale_pct"] = 60.0
+    assert client.post("/api/project", json=proj_after_b).status_code == 200
+    r_rst = client.post("/api/reset-procedural?side=both")
+    assert r_rst.status_code == 200
+    assert r_rst.json()["project"]["obverse"]["scale_pct"] == pytest.approx(100.0)
+    assert r_rst.json()["project"]["reverse"]["scale_pct"] == pytest.approx(100.0)

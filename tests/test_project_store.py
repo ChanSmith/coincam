@@ -454,3 +454,212 @@ def test_fastapi_project_library_endpoints_and_static_root(isolated_api):
     assert r_del.status_code == 200
     assert r_del.json() == {"deleted": imp_id, "active_project_id": None}
     assert session.active_project_id is None
+
+
+def test_autosave_persists_settings_and_assets_across_project_switches(isolated_api):
+    """Regression test: editing Project A + auto-saving via POST /api/project -> switching to
+    Project B -> switching back to Project A must preserve 100% of Project A's settings,
+    operations, overlays, relief, overlay images, and anisotropic images (image_b + per-op),
+    and must NOT leak Project A's assets into Project B.
+    """
+    client, session, store = isolated_api
+
+    # 1. Create Project A (regular project)
+    r_a = client.post("/api/projects/new", json={"name": "Copper Anisotropy Test"})
+    assert r_a.status_code == 200
+    id_a = r_a.json()["meta"]["id"]
+    proj_a = r_a.json()["project"]
+
+    # 2. Upload relief, overlay image, per-op aniso image, and aniso image_b into Project A
+    relief_bytes = _make_png_bytes(fill=140)
+    ov_bytes = _make_png_bytes(fill=95)
+    aniso_op_bytes = _make_png_bytes(fill=210)
+    aniso_b_bytes = _make_png_bytes(fill=65)
+
+    assert (
+        client.post(
+            "/api/upload-relief?side=obverse",
+            files={"file": ("copper_relief.png", relief_bytes, "image/png")},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/upload-overlay-image?side=obverse&layer_id=ov_1",
+            files={"file": ("rim_text.png", ov_bytes, "image/png")},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/upload/aniso-image/obverse/op_aniso_1",
+            files={"file": ("pattern_a.png", aniso_op_bytes, "image/png")},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/upload/aniso-image-b/obverse",
+            files={"file": ("pattern_b.png", aniso_b_bytes, "image/png")},
+        ).status_code
+        == 200
+    )
+
+    # 3. Edit Project A settings/operations/overlays and auto-save via POST /api/project ONLY
+    proj_a = client.get("/api/project").json()
+    proj_a["blank"]["diameter"] = 36.5
+    proj_a["obverse"]["surface_mode"] = "anisotropic"
+    proj_a["obverse"]["aniso_image_b_filename"] = "pattern_b.png"
+    proj_a["obverse"]["func_overlays"] = [
+        OverlayLayer(
+            id="ov_1",
+            name="Rim Text",
+            enabled=True,
+            source_type="image",
+            image_filename="rim_text.png",
+        ).model_dump()
+    ]
+    proj_a["operations_obverse"].append(
+        {
+            "id": "op_aniso_1",
+            "name": "Anisotropic Hatch",
+            "strategy": "anisotropic_engrave",
+            "tool_id": proj_a["tools"][0]["id"],
+            "enabled": True,
+            "aniso_source": "image",
+            "aniso_image_filename": "pattern_a.png",
+        }
+    )
+
+    r_sync = client.post("/api/project", json=proj_a)
+    assert r_sync.status_code == 200
+
+    # 4. Create & switch to Project B (default blank project)
+    r_b = client.post("/api/projects/new", json={"name": "Default Blank Check"})
+    assert r_b.status_code == 200
+    id_b = r_b.json()["meta"]["id"]
+    assert id_b != id_a
+    assert session.active_project_id == id_b
+    # Project A's assets must NOT bleed into Project B
+    assert session.assets == {}
+    assert session.overlay_images == {}
+    assert session.aniso_images == {}
+
+    # 5. Switch back to Project A and verify ZERO reversion & 100% asset restoration
+    r_back = client.post(f"/api/projects/{id_a}/open")
+    assert r_back.status_code == 200
+    back = r_back.json()
+    assert back["active_project_id"] == id_a
+    assert back["project"]["blank"]["diameter"] == 36.5
+    assert back["project"]["obverse"]["surface_mode"] == "anisotropic"
+    assert back["project"]["obverse"]["source_type"] == "heightmap"
+    assert back["project"]["obverse"]["source_filename"] == "copper_relief.png"
+    assert back["project"]["obverse"]["aniso_image_b_filename"] == "pattern_b.png"
+    assert len(back["project"]["obverse"]["func_overlays"]) == 1
+    assert any(op["id"] == "op_aniso_1" for op in back["project"]["operations_obverse"])
+
+    assert "obverse" in session.assets
+    assert session.assets["obverse"].raw_bytes == relief_bytes
+    assert "obverse:ov_1" in session.overlay_images
+    assert session.overlay_images["obverse:ov_1"].raw_bytes == ov_bytes
+    assert "obverse:op_aniso_1" in session.aniso_images
+    assert session.aniso_images["obverse:op_aniso_1"].raw_bytes == aniso_op_bytes
+    assert "obverse:image_b" in session.aniso_images
+    assert session.aniso_images["obverse:image_b"].raw_bytes == aniso_b_bytes
+
+
+def test_stale_cross_project_sync_rejected_and_templates_not_auto_overwritten(isolated_api):
+    """Regression test: stale POST /api/project, POST /api/projects, or POST /api/preview-relief
+    from Project A after switching to Project B must NEVER clobber Project B or Project A,
+    and templates must NEVER be auto-overwritten by POST /api/project.
+    """
+    client, session, store = isolated_api
+
+    # Create Project A and Project B
+    r_a = client.post("/api/projects/new", json={"name": "Project A"})
+    assert r_a.status_code == 200
+    id_a = r_a.json()["meta"]["id"]
+    proj_a = r_a.json()["project"]
+    proj_a["blank"]["diameter"] = 33.0
+    assert client.post("/api/project", json=proj_a).status_code == 200
+
+    r_b = client.post("/api/projects/new", json={"name": "Project B"})
+    assert r_b.status_code == 200
+    id_b = r_b.json()["meta"]["id"]
+    proj_b = r_b.json()["project"]
+    proj_b["blank"]["diameter"] = 45.0
+    assert client.post("/api/project", json=proj_b).status_code == 200
+
+    # Stale POST /api/project carrying Project A's ID while Project B is active -> 409 Conflict
+    stale_a = dict(proj_a)
+    stale_a["blank"] = dict(proj_a["blank"], diameter=99.0)
+    r_stale = client.post("/api/project", json=stale_a)
+    assert r_stale.status_code == 409
+    assert session.active_project_id == id_b
+    assert session.project.blank.diameter == 45.0
+
+    # Stale POST /api/projects (save_as=False) targeting Project A while Project B is active -> 409
+    r_stale_lib = client.post(
+        "/api/projects",
+        json={"project": stale_a, "project_id": id_a, "save_as": False, "set_active": True},
+    )
+    assert r_stale_lib.status_code == 409
+    assert session.active_project_id == id_b
+    disk_a, _, _ = store.load_project(id_a)
+    assert disk_a.blank.diameter == 33.0
+
+    # Stale POST /api/preview-relief carrying Project A's ID while Project B is active must not clobber SESSION
+    r_prev = client.post("/api/preview-relief", json={"project": stale_a, "side": "obverse"})
+    assert r_prev.status_code == 200
+    assert session.active_project_id == id_b
+    assert session.project.project_id == id_b
+    assert session.project.blank.diameter == 45.0
+
+    # Template must NOT be auto-overwritten by POST /api/project
+    r_tpl = client.post(
+        "/api/projects",
+        json={"name": "Protected Template", "save_as": True, "is_template": True, "set_active": True},
+    )
+    assert r_tpl.status_code == 200
+    tpl_id = r_tpl.json()["meta"]["id"]
+    tpl_proj = r_tpl.json()["project"]
+    orig_diam = tpl_proj["blank"]["diameter"]
+    tpl_proj["blank"]["diameter"] = 25.0
+    assert client.post("/api/project", json=tpl_proj).status_code == 200
+    disk_tpl, _, _ = store.load_project(tpl_id)
+    assert disk_tpl.blank.diameter == orig_diam
+
+
+def test_store_aniso_images_roundtrip_duplicate_and_template_clone(tmp_path: Path):
+    store = ProjectStore(tmp_path / "projects")
+    aniso_bytes = _make_png_bytes(fill=111)
+    proj = CoinProject(name="Aniso Master")
+    proj.obverse.aniso_image_b_filename = "flip_b.png"
+    meta = store.save_project(
+        proj,
+        is_template=True,
+        active_assets={
+            "relief": {},
+            "overlay_images": {},
+            "aniso_images": {
+                "obverse:image_b": {"filename": "flip_b.png", "raw_bytes": aniso_bytes},
+            },
+        },
+    )
+
+    loaded, manifest, _ = store.load_project(meta["id"])
+    assert "obverse:image_b" in manifest["aniso_images"]
+    assert Path(manifest["aniso_images"]["obverse:image_b"]["path"]).read_bytes() == aniso_bytes
+
+    # Duplicate preserves aniso_images
+    dup_meta = store.duplicate_project(meta["id"], new_name="Aniso Copy")
+    _, dup_manifest, _ = store.load_project(dup_meta["id"])
+    assert Path(dup_manifest["aniso_images"]["obverse:image_b"]["path"]).read_bytes() == aniso_bytes
+
+    # Template clone WITH assets preserves aniso_images; WITHOUT assets clears them
+    _, m_with, _ = store.create_from_template(meta["id"], name="With Assets", include_assets=True)
+    assert Path(m_with["aniso_images"]["obverse:image_b"]["path"]).read_bytes() == aniso_bytes
+
+    p_without, m_without, _ = store.create_from_template(meta["id"], name="No Assets", include_assets=False)
+    assert m_without["aniso_images"] == {}
+    assert p_without.obverse.aniso_image_b_filename is None

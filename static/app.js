@@ -74,12 +74,18 @@ const STRATEGY_LABELS = {
   raster_finish: "Raster",
   rest_detail: "Detail",
   chamfer_rim: "Rim Chamfer",
+  rim_engrave: "Rim Engrave",
   parametric_curve: "Parametric",
   anisotropic_engrave: "Anisotropic",
 };
 
 function isRadialStrategy(strategy) {
-  return strategy === "spiral_finish" || strategy === "chamfer_rim" || strategy === "face_top";
+  return (
+    strategy === "spiral_finish" ||
+    strategy === "chamfer_rim" ||
+    strategy === "rim_engrave" ||
+    strategy === "face_top"
+  );
 }
 
 function getOpRadialMode(op) {
@@ -179,6 +185,11 @@ const state = {
   anisoViewLightAz: 90.0,
   anisoViewLightEl: 42.0,
   anisoViewContrast: 1.15,
+  anisoLightGizmoVisible: true,
+  anisoSweepRunning: false,
+  anisoSweepMode: "orbit_light", // "orbit_light" | "rotate_coin"
+  anisoSweepCoinAngleRad: 0.0,
+  anisoSweepLastTs: 0,
   anisoField: null,
   anisoFieldTimer: null,
   anisoFieldInFlight: false,
@@ -215,7 +226,7 @@ function defaultAnisoDepthForTool(tool) {
 function normalizeSideAnisoFields(s) {
   if (!s) return;
   if (s.surface_mode !== "anisotropic") s.surface_mode = "relief";
-  if (!["brightness", "direct_angle", "contour_flow"].includes(s.aniso_mapping_mode)) {
+  if (!["brightness", "direct_angle", "contour_flow", "two_image_flip"].includes(s.aniso_mapping_mode)) {
     s.aniso_mapping_mode = "direct_angle";
   }
   s.aniso_light_azimuth_deg = parseNum(s.aniso_light_azimuth_deg, 90.0);
@@ -230,6 +241,23 @@ function normalizeSideAnisoFields(s) {
   s.aniso_relight_specular = parseNum(s.aniso_relight_specular, 0.35);
   s.aniso_relight_shininess = parseNum(s.aniso_relight_shininess, 24.0);
   s.aniso_relight_contrast = parseNum(s.aniso_relight_contrast, 1.0);
+  if (!["adaptive_interleaved", "smooth_blend"].includes(s.aniso_flip_mode)) {
+    s.aniso_flip_mode = "adaptive_interleaved";
+  }
+  s.aniso_flip_cell_mm = parseNum(s.aniso_flip_cell_mm, 0.50);
+  s.aniso_flip_angle_a_deg = parseNum(s.aniso_flip_angle_a_deg, 0.0);
+  s.aniso_flip_angle_b_deg = parseNum(s.aniso_flip_angle_b_deg, 90.0);
+  s.aniso_flip_dark_thresh = parseNum(s.aniso_flip_dark_thresh, 0.08);
+  s.aniso_flip_skip_dark = Boolean(s.aniso_flip_skip_dark);
+  s.aniso_image_b_filename =
+    typeof s.aniso_image_b_filename === "string" && s.aniso_image_b_filename.trim()
+      ? s.aniso_image_b_filename
+      : null;
+  s.aniso_image_b_scale_pct = parseNum(s.aniso_image_b_scale_pct, 100.0);
+  s.aniso_image_b_offset_x = parseNum(s.aniso_image_b_offset_x, 0.0);
+  s.aniso_image_b_offset_y = parseNum(s.aniso_image_b_offset_y, 0.0);
+  s.aniso_image_b_rotate_deg = parseNum(s.aniso_image_b_rotate_deg, 0.0);
+  s.aniso_image_b_invert = Boolean(s.aniso_image_b_invert);
 }
 
 function normalizeOpAnisoFields(op) {
@@ -239,7 +267,7 @@ function normalizeOpAnisoFields(op) {
   }
   op.aniso_engrave_depth_mm = parseNum(op.aniso_engrave_depth_mm, 0.03);
   op.aniso_depth_mod_mm = parseNum(op.aniso_depth_mod_mm, 0.0);
-  if (!["all", "field_only", "model_only"].includes(op.aniso_region_mask)) {
+  if (!["all", "field_only", "model_only", "rim_only"].includes(op.aniso_region_mask)) {
     op.aniso_region_mask = "all";
   }
   op.aniso_field_threshold = parseNum(op.aniso_field_threshold, 0.08);
@@ -498,12 +526,260 @@ const toolMarkerGroup = new THREE.Group();
 const probeGroup = new THREE.Group();
 const areaMaskOverlayGroup = new THREE.Group();
 const parametricPreviewGroup = new THREE.Group();
+const anisoLightGizmoGroup = new THREE.Group();
+anisoLightGizmoGroup.visible = false;
 scene.add(coinGroup);
 scene.add(toolpathGroup);
 scene.add(toolMarkerGroup);
 scene.add(probeGroup);
 scene.add(areaMaskOverlayGroup);
 scene.add(parametricPreviewGroup);
+scene.add(anisoLightGizmoGroup);
+
+const anisoLightGizmoParts = {
+  orbGroup: null,
+  rayLine: null,
+  rayPositions: null,
+  arrowCone: null,
+  azRing: null,
+  dropLine: null,
+  dropPositions: null,
+  radialLine: null,
+  radialPositions: null,
+  groundDot: null,
+  upVec: new THREE.Vector3(0, 1, 0),
+  tmpDir: new THREE.Vector3(),
+};
+
+(function initAnisoLightGizmo() {
+  // Glowing warm-gold Light Orb (bright core + amber mid-glow + translucent outer halo)
+  const orbGroup = new THREE.Group();
+  const coreMesh = new THREE.Mesh(
+    new THREE.SphereGeometry(1.4, 24, 18),
+    new THREE.MeshBasicMaterial({ color: 0xfffbeb })
+  );
+  const midGlowMesh = new THREE.Mesh(
+    new THREE.SphereGeometry(1.9, 24, 18),
+    new THREE.MeshBasicMaterial({
+      color: 0xfde047,
+      transparent: true,
+      opacity: 0.52,
+      depthWrite: false,
+    })
+  );
+  const outerHaloMesh = new THREE.Mesh(
+    new THREE.SphereGeometry(2.8, 24, 18),
+    new THREE.MeshBasicMaterial({
+      color: 0xf59e0b,
+      transparent: true,
+      opacity: 0.24,
+      depthWrite: false,
+    })
+  );
+  orbGroup.add(coreMesh, midGlowMesh, outerHaloMesh);
+  anisoLightGizmoGroup.add(orbGroup);
+
+  // Crisp light-ray line from orb toward coin center (0, 0, 0)
+  const rayPositions = new Float32Array(6);
+  const rayGeom = new THREE.BufferGeometry();
+  rayGeom.setAttribute("position", new THREE.BufferAttribute(rayPositions, 3));
+  const rayMat = new THREE.LineBasicMaterial({
+    color: 0xfbbf24,
+    transparent: true,
+    opacity: 0.88,
+  });
+  const rayLine = new THREE.Line(rayGeom, rayMat);
+  rayLine.frustumCulled = false;
+  anisoLightGizmoGroup.add(rayLine);
+
+  // Small arrowhead cone pointing toward coin center (0, 0, 0)
+  const arrowGeom = new THREE.ConeGeometry(0.75, 2.2, 18);
+  const arrowMat = new THREE.MeshBasicMaterial({
+    color: 0xfde047,
+    transparent: true,
+    opacity: 0.92,
+  });
+  const arrowCone = new THREE.Mesh(arrowGeom, arrowMat);
+  anisoLightGizmoGroup.add(arrowCone);
+
+  // Horizontal azimuth reference ring at z = 0 (unit circle scaled by orbitR)
+  const ringSegs = 96;
+  const ringPts = [];
+  for (let i = 0; i <= ringSegs; i++) {
+    const a = (i / ringSegs) * Math.PI * 2;
+    ringPts.push(new THREE.Vector3(Math.cos(a), Math.sin(a), 0));
+  }
+  const azRingGeom = new THREE.BufferGeometry().setFromPoints(ringPts);
+  const azRingMat = new THREE.LineBasicMaterial({
+    color: 0xf59e0b,
+    transparent: true,
+    opacity: 0.28,
+  });
+  const azRing = new THREE.Line(azRingGeom, azRingMat);
+  anisoLightGizmoGroup.add(azRing);
+
+  // Vertical drop-line from orb (lx, ly, lz) straight down to XY plane (lx, ly, 0)
+  const dropPositions = new Float32Array(6);
+  const dropGeom = new THREE.BufferGeometry();
+  dropGeom.setAttribute("position", new THREE.BufferAttribute(dropPositions, 3));
+  const dropMat = new THREE.LineBasicMaterial({
+    color: 0xfbbf24,
+    transparent: true,
+    opacity: 0.42,
+  });
+  const dropLine = new THREE.Line(dropGeom, dropMat);
+  dropLine.frustumCulled = false;
+  anisoLightGizmoGroup.add(dropLine);
+
+  // Subtle horizontal azimuth radial line on z = 0 from origin to ground projection (lx, ly, 0)
+  const radialPositions = new Float32Array(6);
+  const radialGeom = new THREE.BufferGeometry();
+  radialGeom.setAttribute("position", new THREE.BufferAttribute(radialPositions, 3));
+  const radialMat = new THREE.LineBasicMaterial({
+    color: 0xf59e0b,
+    transparent: true,
+    opacity: 0.3,
+  });
+  const radialLine = new THREE.Line(radialGeom, radialMat);
+  radialLine.frustumCulled = false;
+  anisoLightGizmoGroup.add(radialLine);
+
+  // Small ground-plane anchor dot at (lx, ly, 0)
+  const groundDot = new THREE.Mesh(
+    new THREE.SphereGeometry(0.45, 12, 10),
+    new THREE.MeshBasicMaterial({
+      color: 0xfbbf24,
+      transparent: true,
+      opacity: 0.75,
+    })
+  );
+  anisoLightGizmoGroup.add(groundDot);
+
+  anisoLightGizmoParts.orbGroup = orbGroup;
+  anisoLightGizmoParts.rayLine = rayLine;
+  anisoLightGizmoParts.rayPositions = rayPositions;
+  anisoLightGizmoParts.arrowCone = arrowCone;
+  anisoLightGizmoParts.azRing = azRing;
+  anisoLightGizmoParts.dropLine = dropLine;
+  anisoLightGizmoParts.dropPositions = dropPositions;
+  anisoLightGizmoParts.radialLine = radialLine;
+  anisoLightGizmoParts.radialPositions = radialPositions;
+  anisoLightGizmoParts.groundDot = groundDot;
+})();
+
+function updateAnisoLightGizmo() {
+  if (!anisoLightGizmoParts.orbGroup) return;
+  const visible =
+    typeof shouldShowAnisoViewport === "function" &&
+    shouldShowAnisoViewport() &&
+    state.anisoPreviewMode === "brdf" &&
+    Boolean(state.anisoLightGizmoVisible);
+  anisoLightGizmoGroup.visible = visible;
+  if (!visible) return;
+
+  const coinRadius = Math.max(5.0, (Number(state.project?.blank?.diameter) || 40.0) * 0.5);
+  const orbitR = Math.max(18.0, coinRadius * 1.38);
+
+  const azRad = (Number(state.anisoViewLightAz || 0) * Math.PI) / 180.0;
+  const elRad = (Number(state.anisoViewLightEl || 42) * Math.PI) / 180.0;
+
+  // Exact match with shader L = (cos(el)*cos(az), cos(el)*sin(az), sin(el)) in Z-up world space
+  const dirX = Math.cos(elRad) * Math.cos(azRad);
+  const dirY = Math.cos(elRad) * Math.sin(azRad);
+  const dirZ = Math.sin(elRad);
+
+  const lx = dirX * orbitR;
+  const ly = dirY * orbitR;
+  const lz = dirZ * orbitR;
+
+  anisoLightGizmoParts.orbGroup.position.set(lx, ly, lz);
+
+  // Ray line from orb toward coin center, stopping cleanly at arrowhead base
+  const arrowTipDist = Math.max(2.2, coinRadius * 0.14);
+  const arrowHalfH = 1.1;
+  const arrowCenterDist = arrowTipDist + arrowHalfH;
+  const rayStartDist = Math.max(arrowCenterDist + 1.2, orbitR - 1.5);
+  const rp = anisoLightGizmoParts.rayPositions;
+  rp[0] = dirX * rayStartDist;
+  rp[1] = dirY * rayStartDist;
+  rp[2] = dirZ * rayStartDist;
+  rp[3] = dirX * arrowCenterDist;
+  rp[4] = dirY * arrowCenterDist;
+  rp[5] = dirZ * arrowCenterDist;
+  anisoLightGizmoParts.rayLine.geometry.attributes.position.needsUpdate = true;
+
+  // Arrowhead cone positioned near coin center, pointing inward (-dir) toward (0, 0, 0)
+  anisoLightGizmoParts.arrowCone.position.set(
+    dirX * arrowCenterDist,
+    dirY * arrowCenterDist,
+    dirZ * arrowCenterDist
+  );
+  anisoLightGizmoParts.tmpDir.set(-dirX, -dirY, -dirZ).normalize();
+  anisoLightGizmoParts.arrowCone.quaternion.setFromUnitVectors(
+    anisoLightGizmoParts.upVec,
+    anisoLightGizmoParts.tmpDir
+  );
+
+  // Horizontal azimuth ring at z = 0 scaled to orbitR
+  anisoLightGizmoParts.azRing.scale.set(orbitR, orbitR, 1);
+  anisoLightGizmoParts.azRing.position.set(0, 0, 0.06);
+
+  // Vertical drop-line from orb down to XY plane (z = 0.06)
+  const dp = anisoLightGizmoParts.dropPositions;
+  dp[0] = lx;
+  dp[1] = ly;
+  dp[2] = lz;
+  dp[3] = lx;
+  dp[4] = ly;
+  dp[5] = 0.06;
+  anisoLightGizmoParts.dropLine.geometry.attributes.position.needsUpdate = true;
+
+  // Radial ground line on XY plane from origin to ground projection (lx, ly, 0.06)
+  const radP = anisoLightGizmoParts.radialPositions;
+  radP[0] = 0;
+  radP[1] = 0;
+  radP[2] = 0.06;
+  radP[3] = lx;
+  radP[4] = ly;
+  radP[5] = 0.06;
+  anisoLightGizmoParts.radialLine.geometry.attributes.position.needsUpdate = true;
+
+  anisoLightGizmoParts.groundDot.position.set(lx, ly, 0.06);
+}
+
+function resetAnisoCoinRotation() {
+  state.anisoSweepCoinAngleRad = 0.0;
+  if (coinGroup) coinGroup.rotation.z = 0.0;
+  if (toolpathGroup) toolpathGroup.rotation.z = 0.0;
+}
+
+function updateAnisoSweepUI() {
+  const gizmoBtn = document.getElementById("anisoGizmoToggle");
+  if (gizmoBtn) {
+    const on = Boolean(state.anisoLightGizmoVisible);
+    gizmoBtn.classList.toggle("active", on);
+    gizmoBtn.setAttribute("aria-pressed", on ? "true" : "false");
+  }
+  const sweepBtn = document.getElementById("anisoSweepToggle");
+  if (sweepBtn) {
+    const running = Boolean(state.anisoSweepRunning);
+    sweepBtn.textContent = running ? "⏸ Stop" : "▶ Sweep";
+    sweepBtn.classList.toggle("active", running);
+    sweepBtn.classList.toggle("sweep-running", running);
+    sweepBtn.setAttribute("aria-pressed", running ? "true" : "false");
+  }
+  const modeSel = document.getElementById("anisoSweepMode");
+  if (modeSel && modeSel.value !== state.anisoSweepMode) {
+    modeSel.value = state.anisoSweepMode;
+  }
+}
+
+function stopAnisoSweep() {
+  state.anisoSweepRunning = false;
+  state.anisoSweepLastTs = 0;
+  resetAnisoCoinRotation();
+  updateAnisoSweepUI();
+}
 
 (function initToolMarker() {
   toolMarkerGroup.visible = false;
@@ -558,8 +834,38 @@ function resizeViewport() {
 }
 window.addEventListener("resize", resizeViewport);
 
-function animate() {
+function animate(ts) {
   requestAnimationFrame(animate);
+  if (state.anisoSweepRunning) {
+    const canSweep =
+      typeof shouldShowAnisoViewport === "function" &&
+      shouldShowAnisoViewport() &&
+      state.anisoPreviewMode === "brdf";
+    if (!canSweep) {
+      stopAnisoSweep();
+    } else {
+      const now = typeof ts === "number" ? ts : performance.now();
+      const dt = state.anisoSweepLastTs > 0 ? Math.min(0.1, Math.max(0, (now - state.anisoSweepLastTs) / 1000.0)) : 0;
+      state.anisoSweepLastTs = now;
+      if (dt > 0) {
+        const degDelta = dt * 45.0;
+        if (state.anisoSweepMode === "rotate_coin") {
+          state.anisoSweepCoinAngleRad = (state.anisoSweepCoinAngleRad + (degDelta * Math.PI) / 180.0) % (Math.PI * 2);
+          coinGroup.rotation.z = state.anisoSweepCoinAngleRad;
+          toolpathGroup.rotation.z = state.anisoSweepCoinAngleRad;
+        } else {
+          if (state.anisoSweepCoinAngleRad !== 0) resetAnisoCoinRotation();
+          state.anisoViewLightAz = (Number(state.anisoViewLightAz || 0) + degDelta) % 360.0;
+          const azEl = document.getElementById("anisoViewLightAz");
+          const azVal = document.getElementById("anisoViewLightAzVal");
+          const roundedAz = Math.round(state.anisoViewLightAz) % 360;
+          if (azEl) azEl.value = String(roundedAz);
+          if (azVal) azVal.textContent = `${roundedAz}°`;
+          updateAnisoShaderUniforms();
+        }
+      }
+    }
+  }
   controls.update();
   renderer.render(scene, camera);
 }
@@ -1176,6 +1482,7 @@ function shouldShowAnisoViewport() {
   if (!state.project) return false;
   const s = getSideSetup();
   if (s && s.surface_mode === "anisotropic") return true;
+  if (sideHasEnabledAnisotropicOverlay(state.activeSide)) return true;
   const ops = getSideOps();
   return ops.some((o) => o && o.enabled && o.strategy === "anisotropic_engrave");
 }
@@ -1183,11 +1490,18 @@ function shouldShowAnisoViewport() {
 function getActiveAnisoPreviewOpId() {
   const ops = getSideOps();
   if (state.activeStage && state.activeStage !== "target" && state.activeStage !== "blank") {
-    const stageOp = ops.find((o) => o && o.id === state.activeStage && o.strategy === "anisotropic_engrave");
-    if (stageOp) return stageOp.id;
+    const stageIdx = ops.findIndex((o) => o && o.id === state.activeStage);
+    if (stageIdx >= 0) {
+      const anisoSoFar = ops
+        .slice(0, stageIdx + 1)
+        .filter((o) => o && o.enabled && o.strategy === "anisotropic_engrave");
+      if (anisoSoFar.length === 1) return anisoSoFar[0].id;
+      return null;
+    }
   }
-  const enabledAniso = ops.find((o) => o && o.enabled && o.strategy === "anisotropic_engrave");
-  return enabledAniso ? enabledAniso.id : null;
+  // On Target Relief / All Ops, pass null so backend composites ALL active anisotropic regions
+  // (main surface_mode="anisotropic" field + enabled anisotropic_engrave ops + blend="anisotropic" overlays).
+  return null;
 }
 
 function updateAnisoViewportBarUI() {
@@ -1195,7 +1509,15 @@ function updateAnisoViewportBarUI() {
   if (!bar) return;
   const visible = shouldShowAnisoViewport();
   bar.style.display = visible ? "flex" : "none";
-  if (!visible) return;
+  if (!visible || state.anisoPreviewMode !== "brdf") {
+    if (state.anisoSweepRunning || state.anisoSweepCoinAngleRad !== 0) {
+      stopAnisoSweep();
+    }
+  }
+  if (!visible) {
+    updateAnisoLightGizmo();
+    return;
+  }
 
   const modeWrap = document.getElementById("anisoPreviewModeToggle");
   if (modeWrap) {
@@ -1221,9 +1543,36 @@ function updateAnisoViewportBarUI() {
   const cVal = document.getElementById("anisoViewContrastVal");
   if (cEl) cEl.value = String(state.anisoViewContrast);
   if (cVal) cVal.textContent = Number(state.anisoViewContrast).toFixed(2);
+
+  const flipBtnsWrap = document.getElementById("anisoFlipViewBtns");
+  if (flipBtnsWrap) {
+    const s = state.project ? getSideSetup() : null;
+    const isFlip = s?.aniso_mapping_mode === "two_image_flip";
+    flipBtnsWrap.style.display = isFlip ? "inline-flex" : "none";
+    if (isFlip) {
+      const angA = ((Number(s.aniso_flip_angle_a_deg ?? 0) % 360) + 360) % 360;
+      const angB = ((Number(s.aniso_flip_angle_b_deg ?? 90) % 360) + 360) % 360;
+      const curAz = ((Number(state.anisoViewLightAz ?? 90) % 360) + 360) % 360;
+      const diffDeg = (a, b) => Math.min(Math.abs(a - b), 360 - Math.abs(a - b));
+      const btnA = document.getElementById("anisoViewABtn");
+      const btnB = document.getElementById("anisoViewBBtn");
+      if (btnA) {
+        btnA.classList.toggle("active", diffDeg(curAz, angA) < 3);
+        btnA.title = `Snap Light Azimuth to Image A angle (${Math.round(angA)}°)`;
+      }
+      if (btnB) {
+        btnB.classList.toggle("active", diffDeg(curAz, angB) < 3);
+        btnB.title = `Snap Light Azimuth to Image B angle (${Math.round(angB)}°)`;
+      }
+    }
+  }
+
+  updateAnisoSweepUI();
+  updateAnisoLightGizmo();
 }
 
 function updateAnisoShaderUniforms() {
+  updateAnisoLightGizmo();
   const mat = state.anisoShaderMat;
   if (!mat || !mat.uniforms) return;
   mat.uniforms.uMode.value = state.anisoPreviewMode === "colorwheel" ? 1 : 0;
@@ -1291,13 +1640,20 @@ function buildAnisotropicCoinShaderMaterial(field, matCfg, coinRadius) {
     vertexShader: `
       attribute vec3 color;
       varying vec3 vColor;
+      varying vec3 vLocalPos;
       varying vec3 vWorldPos;
       varying vec3 vWorldNormal;
+      varying vec3 vLocalX;
+      varying vec3 vLocalY;
       void main() {
         vColor = color;
+        vLocalPos = position;
         vec4 wp = modelMatrix * vec4(position, 1.0);
         vWorldPos = wp.xyz;
-        vWorldNormal = normalize(mat3(modelMatrix) * normal);
+        mat3 nm = mat3(modelMatrix);
+        vWorldNormal = normalize(nm * normal);
+        vLocalX = normalize(nm * vec3(1.0, 0.0, 0.0));
+        vLocalY = normalize(nm * vec3(0.0, 1.0, 0.0));
         gl_Position = projectionMatrix * viewMatrix * wp;
       }
     `,
@@ -1314,8 +1670,11 @@ function buildAnisotropicCoinShaderMaterial(field, matCfg, coinRadius) {
       uniform int uMode;
 
       varying vec3 vColor;
+      varying vec3 vLocalPos;
       varying vec3 vWorldPos;
       varying vec3 vWorldNormal;
+      varying vec3 vLocalX;
+      varying vec3 vLocalY;
 
       vec3 hsv2rgb(vec3 c) {
         vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
@@ -1351,9 +1710,9 @@ function buildAnisotropicCoinShaderMaterial(field, matCfg, coinRadius) {
                       + pow(ndh2, isoExp * 0.5) * 0.18;
         vec3 isoColor = vColor * (0.24 + 0.68 * ndl + 0.20 * ndl2) + metalTint * isoSpec * 0.72;
 
-        // Sample orientation field at exact coin world XY using grid bounds (x_min, x_max, y_min, y_max)
-        // with half-texel center alignment so the BRDF texture aligns sub-pixel with the coin geometry & rim.
-        vec2 uvNorm = (vWorldPos.xy - uAnisoBounds.xz) / max(uAnisoBounds.yw - uAnisoBounds.xz, vec2(1e-5));
+        // Sample orientation field at exact coin local XY using grid bounds (x_min, x_max, y_min, y_max)
+        // with half-texel center alignment so the BRDF texture rotates with the coin geometry & rim.
+        vec2 uvNorm = (vLocalPos.xy - uAnisoBounds.xz) / max(uAnisoBounds.yw - uAnisoBounds.xz, vec2(1e-5));
         float inBounds = step(0.0, uvNorm.x) * step(uvNorm.x, 1.0) * step(0.0, uvNorm.y) * step(uvNorm.y, 1.0);
         vec2 uv = (0.5 + clamp(uvNorm, 0.0, 1.0) * (uAnisoSize - 1.0)) / uAnisoSize;
         vec4 f = texture2D(uAnisoTex, uv);
@@ -1371,8 +1730,8 @@ function buildAnisotropicCoinShaderMaterial(field, matCfg, coinRadius) {
         }
 
         // Kajiya-Kay / anisotropic GGX brushed-metal reflection
-        // Project groove tangent T0 = (cos(theta), sin(theta), 0) onto surface normal N
-        vec3 T0 = vec3(cos(theta), sin(theta), 0.0);
+        // Transform local groove tangent T0 = (cos(theta), sin(theta), 0) into world space & project onto N
+        vec3 T0 = cos(theta) * vLocalX + sin(theta) * vLocalY;
         vec3 T = T0 - N * dot(T0, N);
         float tLen = length(T);
         T = tLen > 1e-4 ? T / tLen : vec3(1.0, 0.0, 0.0);
@@ -1479,6 +1838,7 @@ function rebuildCoinMesh() {
 
   const diam = state.project.blank.diameter;
   const radius = diam * 0.5;
+  updateAnisoLightGizmo();
   const thickness = state.project.blank.thickness;
   const zExag = parseFloat(document.getElementById("visualZExag")?.value || "1") || 1.0;
   const matCfg = MATERIAL_COLORS[state.project.blank.material_preset] || MATERIAL_COLORS.brass;
@@ -1594,15 +1954,30 @@ function rebuildCoinMesh() {
   for (let j = 0; j < gw; j++) xs[j] = xMin + (j / Math.max(1, gw - 1)) * (xMax - xMin);
   for (let i = 0; i < gh; i++) ys[i] = yMin + (i / Math.max(1, gh - 1)) * (yMax - yMin);
 
+  const sideHasRimOnlyOverlay = Boolean(
+    hasRim &&
+      ((Array.isArray(sideSetup.func_overlays) &&
+        sideSetup.func_overlays.length > 0 &&
+        sideSetup.func_overlays.some((l) => l && l.enabled !== false && l.mask_mode === "rim_only")) ||
+        ((!Array.isArray(sideSetup.func_overlays) || sideSetup.func_overlays.length === 0) &&
+          sideSetup.func_overlay_enabled &&
+          sideSetup.func_overlay_mask_mode === "rim_only"))
+  );
+
   const vertexR = new Float32Array(gw * gh);
   let zLow = 0.0;
   let zHigh = -1e9;
+  let rimZMin = 1e9;
+  let rimZMax = -1e9;
+  let rimZCount = 0;
   let edgeSum = 0.0;
   let edgeCount = 0;
   let perimSum = 0.0;
   let perimCount = 0;
   const rEdgeLow = 0.93 * radius;
   const rPerimLow = Math.max(0.0, radius - Math.max(1.25 * cellSize, 0.08));
+  const rimCheckIn = rInner + Math.min(0.5 * cellSize, 0.25 * Math.max(0, cutR - rInner));
+  const rimCheckOut = cutR - Math.min(0.5 * cellSize, 0.25 * Math.max(0, cutR - rInner));
 
   const validGrid = zArr.length === gw * gh;
   for (let i = 0; i < gh; i++) {
@@ -1621,6 +1996,11 @@ function rebuildCoinMesh() {
           if (zv < zLow) zLow = zv;
           if (zv > zHigh) zHigh = zv;
         }
+        if (hasRim && r >= rimCheckIn && r <= rimCheckOut) {
+          if (zv < rimZMin) rimZMin = zv;
+          if (zv > rimZMax) rimZMax = zv;
+          rimZCount += 1;
+        }
         if (r >= rEdgeLow && r <= radius) {
           edgeSum += zv;
           edgeCount += 1;
@@ -1632,13 +2012,33 @@ function rebuildCoinMesh() {
       }
     }
   }
+  const opsForSide = getSideOps();
+  const hasRimOnlyAnisoOp = Boolean(
+    hasRim &&
+      useAnisoShader &&
+      Array.isArray(opsForSide) &&
+      opsForSide.some(
+        (o) =>
+          o &&
+          o.enabled !== false &&
+          o.strategy === "anisotropic_engrave" &&
+          o.aniso_region_mask === "rim_only"
+      )
+  );
+  const rimHasRelief = Boolean(
+    hasRim &&
+      !isBlankStage &&
+      (sideHasRimOnlyOverlay ||
+        hasRimOnlyAnisoOp ||
+        (rimZCount >= 8 && rimZMax - rimZMin > 0.008))
+  );
   if (isTargetStage && hasRim) {
     if (rimTopRaw > zHigh) zHigh = rimTopRaw;
     if (zBottomNominal < zLow) zLow = zBottomNominal;
   }
 
   const simPolarProfile =
-    !isTargetStage && !isBlankStage && validGrid && hasRim
+    !isTargetStage && !isBlankStage && validGrid && hasRim && !rimHasRelief
       ? analyzeSimulatedPolarRimProfile(zArr, vertexR, gw, gh, rInner, cutR, radius, cellSize)
       : null;
   const hasSimPolarRim = Boolean(simPolarProfile);
@@ -1662,17 +2062,20 @@ function rebuildCoinMesh() {
   const effThickness = Math.max(thickness, Math.abs(zLow) * zExag + 0.4);
   refGrid.position.z = -effThickness - 0.05;
 
-  // On "target" stage AND simulated-stock stages with a raised rim step, bound the Cartesian
-  // relief grid inside rField (rInner / rRimToe) and render clean polar geometry outside rField!
+  // On "target" stage AND simulated-stock stages with a flat raised rim step, bound the Cartesian
+  // relief grid inside rField (rInner / rRimToe) and render clean polar geometry outside rField.
+  // When the rim carries engraved/embossed relief (`rimHasRelief`), keep the Cartesian grid across
+  // the full rim (`rField = cutR`) so `rim_only` overlays and Rim Engrave cuts render directly on the rim!
+  const usePolarTargetRim = isTargetStage && hasRim && !rimHasRelief;
   const rField = isTargetStage
-    ? hasRim
+    ? usePolarTargetRim
       ? rInner
       : cutR
     : hasSimPolarRim
     ? simPolarProfile.rRimToe
     : radius;
   const hasPolarOuterRing = (isTargetStage || hasSimPolarRim) && rField < radius - 1e-4;
-  const wallTopRaw = hasRim ? rimTopRaw : 0.0;
+  const wallTopRaw = usePolarTargetRim ? rimTopRaw : 0.0;
 
   let sampleSimToeZAtAngle = null;
   if (hasSimPolarRim) {
@@ -1840,7 +2243,7 @@ function rebuildCoinMesh() {
       if (!isBlankStage && (r <= cutR || ((isTargetStage || hasSimPolarRim) && insideVertex[idx]))) {
         const hNorm = Math.max(0.0, Math.min(1.0, (rawZ - zLow) / zSpan));
         let lap = 0.0;
-        const onFlatRimTop = hasRim && r >= rInner - 1e-3 && Math.abs(rawZ - rimTopRaw) < 0.02;
+        const onFlatRimTop = !rimHasRelief && hasRim && r >= rInner - 1e-3 && Math.abs(rawZ - rimTopRaw) < 0.02;
         if (!onFlatRimTop && i > 0 && i < gh - 1 && j > 0 && j < gw - 1) {
           const nIdxs = [idx - gw, idx + gw, idx - 1, idx + 1];
           let nbrSum = 0.0;
@@ -1921,10 +2324,10 @@ function rebuildCoinMesh() {
   }
   coinGroup.add(new THREE.Mesh(topGeom, topMat));
 
-  // Polar rim cap and inner rim wall on "target" stage and simulated-stock stages
+  // Polar rim cap and inner rim wall on "target" stage (when rim is flat) and simulated-stock stages
   if (isTargetStage) {
     const zFloorWallBot = Math.max(-effThickness + 0.02, Math.min(zLow, zBottomNominal) * zExag - 0.015);
-    if (hasRim) {
+    if (usePolarTargetRim) {
       const hNormRim = Math.max(0.0, Math.min(1.0, (rimTopRaw - zLow) / zSpan));
       const shadeRim = 0.72 + 0.34 * hNormRim;
       const zRimExag = rimTopRaw * zExag;
@@ -1949,7 +2352,7 @@ function rebuildCoinMesh() {
       const marginCap = buildAnnularCapMesh(cutR, radius, 0.0, 1.0, matCfg, 192);
       if (marginCap) coinGroup.add(marginCap);
 
-      const zOuterStepBot = hasRim ? rimTopRaw * zExag : zFloorWallBot;
+      const zOuterStepBot = usePolarTargetRim ? rimTopRaw * zExag : zFloorWallBot;
       const marginWall = buildVerticalStepWallMesh(
         cutR,
         zOuterStepBot,
@@ -2504,8 +2907,50 @@ function rebuildToolpathLines() {
               xSpan > 1e-6 &&
               ySpan > 1e-6;
             const isAnisoSurface = state.project?.[state.activeSide]?.surface_mode === "anisotropic";
+            const isRimOnlyAniso = opCfg?.aniso_region_mask === "rim_only";
 
-            if (hasValidSurfGrid && isAnisoSurface) {
+            if (hasValidSurfGrid && isRimOnlyAniso) {
+              // Scan the rim annulus for the highest rendered rim crest (and nominal -face_depth)
+              // so anisotropic rim grooves sit cleanly above the proud rim top mesh.
+              const radius = (state.project?.blank?.diameter || 40) * 0.5;
+              const cutR = Math.min(
+                radius,
+                Math.max(0.5, camSide.cut_radius ?? radius - (state.project?.blank?.rim_margin || 0))
+              );
+              const sideSetup = getSideSetup();
+              const hasRim = Boolean(
+                sideSetup?.add_coin_rim &&
+                  (sideSetup.rim_width || 0) > 1e-4 &&
+                  cutR - sideSetup.rim_width > 0.35
+              );
+              const rInner = hasRim ? cutR - sideSetup.rim_width : 0.0;
+              const rInner2 = rInner * rInner;
+              const cutR2 = cutR * cutR;
+              let rimSurfMax = -(Number(sideSetup?.face_depth) || 0);
+              for (let i = 0; i < surfGh; i++) {
+                const y = yMin + (i / (surfGh - 1)) * ySpan;
+                const y2 = y * y;
+                if (y2 > cutR2) continue;
+                const rowOff = i * surfGw;
+                for (let j = 0; j < surfGw; j++) {
+                  const x = xMin + (j / (surfGw - 1)) * xSpan;
+                  const r2 = x * x + y2;
+                  if (r2 >= rInner2 && r2 <= cutR2) {
+                    const zv = surfArr[rowOff + j];
+                    if (zv > rimSurfMax) rimSurfMax = zv;
+                  }
+                }
+              }
+              let cutMin = Infinity;
+              for (let k = 2; k < cutArr.length; k += 3) {
+                if (cutArr[k] < cutMin) cutMin = cutArr[k];
+              }
+              if (Number.isFinite(rimSurfMax) && Number.isFinite(cutMin)) {
+                const surfDispZ = rimSurfMax < 0 ? rimSurfMax * zExag : rimSurfMax;
+                const cutDispZ = cutMin < 0 ? cutMin * zExag : cutMin;
+                anisoZLift = Math.max(anisoZLift, surfDispZ - cutDispZ + 0.06);
+              }
+            } else if (hasValidSurfGrid && isAnisoSurface) {
               // Scan the machined interior face (excluding outer margin / raised rim) for the highest
               // stock crest so ball-nose / tapered-ball Face Top scallop cusps never bury toolpath lines.
               const radius = (state.project?.blank?.diameter || 40) * 0.5;
@@ -3168,7 +3613,7 @@ renderer.domElement.addEventListener(
       ev.stopPropagation();
       const s = getSideSetup();
       const factor = ev.deltaY < 0 ? 1.05 : 0.95;
-      s.scale_pct = Math.max(5, Math.min(400, Math.round((s.scale_pct || 90) * factor)));
+      s.scale_pct = Math.max(5, Math.min(400, Math.round((s.scale_pct || 100) * factor)));
       document.getElementById("scalePctNum").value = s.scale_pct;
       document.getElementById("scalePctRange").value = s.scale_pct;
       scheduleLiveReliefRefresh();
@@ -3242,11 +3687,19 @@ function normalizeOpEnabledFlag(op) {
 
 function cloneOpsForSide(sourceOps, targetSide) {
   const prefix = targetSide === "obverse" ? "obv" : "rev";
-  const clonedSource = JSON.parse(JSON.stringify(sourceOps || []));
+  // Exclude per-side `rim_engrave` and `rim_only` anisotropic operations from cross-side syncing
+  // so Obverse & Reverse independently manage their own rim passes based on each side's overlays.
+  const filteredSource = (sourceOps || []).filter(
+    (o) =>
+      o &&
+      o.strategy !== "rim_engrave" &&
+      !(o.strategy === "anisotropic_engrave" && o.aniso_region_mask === "rim_only")
+  );
+  const clonedSource = JSON.parse(JSON.stringify(filteredSource));
   const usedIds = new Set();
 
-  return clonedSource.map((clonedOp, idx) => {
-    const srcId = (sourceOps && sourceOps[idx]?.id) || clonedOp.id;
+  const cloned = clonedSource.map((clonedOp, idx) => {
+    const srcId = (filteredSource[idx]?.id) || clonedOp.id;
     const base = stripOpSidePrefix(srcId) || `op${idx + 1}`;
     let nextId = `${prefix}_${base}`;
     let dupIdx = 2;
@@ -3287,6 +3740,19 @@ function cloneOpsForSide(sourceOps, targetSide) {
 
     return clonedOp;
   });
+
+  // Preserve target side's own independent `rim_engrave` operations (re-inserted before `chamfer_rim` or at end)
+  const existingTargetOps = state.project?.[`operations_${targetSide}`];
+  if (Array.isArray(existingTargetOps)) {
+    const targetRimOps = existingTargetOps.filter((o) => o && o.strategy === "rim_engrave");
+    if (targetRimOps.length > 0) {
+      const chIdx = cloned.findIndex((o) => o.strategy === "chamfer_rim");
+      const insertAt = chIdx >= 0 ? chIdx : cloned.length;
+      cloned.splice(insertAt, 0, ...JSON.parse(JSON.stringify(targetRimOps)));
+    }
+  }
+
+  return cloned;
 }
 
 function updateOpsLinkUI() {
@@ -3449,6 +3915,277 @@ function findPreferredChamferTool() {
 function findChamferOpForSide(sideName) {
   const ops = getOpsForSide(sideName);
   return ops ? ops.find((o) => o.strategy === "chamfer_rim") || null : null;
+}
+
+function findPreferredRimEngraveTool() {
+  const tools = state.project?.tools || [];
+  return (
+    tools.find((t) => t.id === "t14_vbit_010_60deg") ||
+    tools.find((t) => t.tool_type === "v_engrave") ||
+    tools[0] ||
+    null
+  );
+}
+
+function getEnabledOverlayLayersForSide(sideName) {
+  const setup = state.project?.[sideName];
+  if (!setup) return [];
+  if (Array.isArray(setup.func_overlays) && setup.func_overlays.length > 0) {
+    return setup.func_overlays.filter((l) => l && l.enabled !== false);
+  }
+  if (setup.func_overlay_enabled) {
+    const effMask =
+      setup.func_overlay_mask_mode === "all" && setup.func_overlay_field_only
+        ? "field_only"
+        : setup.func_overlay_mask_mode || "all";
+    return [
+      {
+        enabled: true,
+        blend: setup.func_overlay_blend || "add",
+        mask_mode: effMask,
+      },
+    ];
+  }
+  return [];
+}
+
+function sideHasEnabledAnisotropicOverlay(sideName, maskMode = null) {
+  const setup = state.project?.[sideName];
+  if (!setup) return false;
+  const hasRim = Boolean(setup.add_coin_rim && (Number(setup.rim_width) || 0) > 1e-4);
+  const layers = getEnabledOverlayLayersForSide(sideName).filter((l) => l.blend === "anisotropic");
+  if (!layers.length) return false;
+  if (maskMode === "rim_only") {
+    return hasRim && layers.some((l) => l.mask_mode === "rim_only");
+  }
+  if (maskMode === "non_rim") {
+    return layers.some((l) => l.mask_mode !== "rim_only");
+  }
+  if (maskMode) {
+    return layers.some((l) => l.mask_mode === maskMode);
+  }
+  return layers.some((l) => (l.mask_mode === "rim_only" ? hasRim : true));
+}
+
+function sideHasEnabledRimOnlyOverlay(sideName) {
+  const setup = state.project?.[sideName];
+  if (!setup) return false;
+  if (!setup.add_coin_rim || (Number(setup.rim_width) || 0) <= 1e-4) return false;
+  // Only Z-blend rim_only overlays (add/subtract/max/multiply) need Rim Engrave;
+  // blend === "anisotropic" uses Anisotropic Engrave instead.
+  return getEnabledOverlayLayersForSide(sideName).some(
+    (l) => l.mask_mode === "rim_only" && l.blend !== "anisotropic"
+  );
+}
+
+function syncRimEngraveOpForSide(sideName) {
+  if (!state.project) return false;
+  const opsKey = `operations_${sideName}`;
+  const ops = state.project[opsKey];
+  if (!Array.isArray(ops)) return false;
+
+  const prefix = sideName === "obverse" ? "obv" : "rev";
+  const autoId = `${prefix}_op_rim_engrave`;
+  const hasRimOverlay = sideHasEnabledRimOnlyOverlay(sideName);
+
+  if (hasRimOverlay) {
+    const existing = ops.find((o) => o && o.strategy === "rim_engrave");
+    if (existing) {
+      if (existing.id === autoId && !existing.enabled) {
+        existing.enabled = true;
+        return true;
+      }
+      return false;
+    }
+    const rimTool = findPreferredRimEngraveTool();
+    const newOp = {
+      id: autoId,
+      name: "Rim Engrave (0.1mm 60°)",
+      enabled: true,
+      tool_id: rimTool ? rimTool.id : "t14_vbit_010_60deg",
+      strategy: "rim_engrave",
+      stepover: 0.05,
+      max_stepdown: 0.025,
+      stock_to_leave_xy: 0.0,
+      stock_to_leave_z: 0.0,
+      rest_machining: true,
+      smart_multi_depth: true,
+      skip_finished_areas: true,
+      rest_threshold: 0.01,
+      raster_angle_deg: 0.0,
+      spiral_outside_in: false,
+      cut_direction: "default",
+      radial_direction: "default",
+      rpm: 9000,
+      feed_xy: 300.0,
+      feed_z: 50.0,
+      chamfer_inner: true,
+      chamfer_outer: false,
+      chamfer_width: 0.15,
+      chamfer_tip_offset: 0.08,
+      finish_unreachable_regions: true,
+      chamfer_rim_to_edge: false,
+      face_rim_mode: "single_ring",
+      face_rim_stepover: null,
+    };
+    normalizeOpAreaMaskFields(newOp);
+    const chIdx = ops.findIndex((o) => o && o.strategy === "chamfer_rim");
+    if (chIdx >= 0) {
+      ops.splice(chIdx, 0, newOp);
+    } else {
+      ops.push(newOp);
+    }
+    return true;
+  } else {
+    const autoOp = ops.find((o) => o && o.id === autoId && o.strategy === "rim_engrave");
+    if (autoOp && autoOp.enabled) {
+      autoOp.enabled = false;
+      return true;
+    }
+    return false;
+  }
+}
+
+function syncAnisoOverlayOpsForSide(sideName) {
+  if (!state.project) return false;
+  const opsKey = `operations_${sideName}`;
+  const ops = state.project[opsKey];
+  if (!Array.isArray(ops)) return false;
+
+  const prefix = sideName === "obverse" ? "obv" : "rev";
+  const autoRimId = `${prefix}_op_aniso_rim`;
+  const autoOverlayId = `${prefix}_op_aniso_overlay`;
+  let changed = false;
+
+  const pickDragToolId = () => {
+    ensureDiamondDragTools(state.project);
+    const tools = Array.isArray(state.project.tools) ? state.project.tools : [];
+    const rigid = tools.find((t) => t && t.id === "diamond_drag_rigid");
+    if (rigid) return rigid.id;
+    const anyDrag = tools.find((t) => t && t.tool_type === "diamond_drag");
+    return anyDrag ? anyDrag.id : "diamond_drag_rigid";
+  };
+
+  const makeAnisoOp = (id, name, regionMask, clearanceMm) => {
+    const newOp = {
+      id,
+      name,
+      enabled: true,
+      tool_id: pickDragToolId(),
+      strategy: "anisotropic_engrave",
+      stepover: 0.08,
+      max_stepdown: 0.05,
+      stock_to_leave_xy: 0.0,
+      stock_to_leave_z: 0.0,
+      rest_machining: false,
+      smart_multi_depth: false,
+      skip_finished_areas: false,
+      rest_threshold: 0.01,
+      raster_angle_deg: 0.0,
+      spiral_outside_in: false,
+      cut_direction: "default",
+      radial_direction: "default",
+      rpm: 0,
+      feed_xy: 350.0,
+      feed_z: 120.0,
+      chamfer_inner: true,
+      chamfer_outer: false,
+      chamfer_width: 0.15,
+      chamfer_tip_offset: 0.08,
+      finish_unreachable_regions: false,
+      chamfer_rim_to_edge: false,
+      face_rim_mode: "single_ring",
+      face_rim_stepover: null,
+      aniso_algorithm: "stripe_phasor",
+      aniso_engrave_depth_mm: 0.03,
+      aniso_depth_mod_mm: 0.0,
+      aniso_region_mask: regionMask,
+      aniso_field_threshold: 0.08,
+      aniso_clearance_mm: clearanceMm,
+      aniso_source: "side_input",
+      aniso_preset: "sunburst",
+      aniso_preset_freq: 6.0,
+      aniso_image_filename: null,
+      aniso_mapping_mode: null,
+      aniso_light_azimuth_deg: null,
+      aniso_stitch_tol_mm: 0.15,
+      aniso_drape_on_relief: regionMask !== "rim_only",
+    };
+    normalizeOpAreaMaskFields(newOp);
+    normalizeOpAnisoFields(newOp);
+    return newOp;
+  };
+
+  // 1. Rim-only anisotropic overlay -> auto-manage `${prefix}_op_aniso_rim`
+  const hasRimAniso = sideHasEnabledAnisotropicOverlay(sideName, "rim_only");
+  if (hasRimAniso) {
+    const existing = ops.find(
+      (o) => o && o.strategy === "anisotropic_engrave" && o.aniso_region_mask === "rim_only"
+    );
+    if (existing) {
+      if (existing.id === autoRimId && !existing.enabled) {
+        existing.enabled = true;
+        changed = true;
+      }
+    } else {
+      const newOp = makeAnisoOp(autoRimId, "Anisotropic Rim (Diamond Drag)", "rim_only", 0.10);
+      const chIdx = ops.findIndex((o) => o && o.strategy === "chamfer_rim");
+      if (chIdx >= 0) ops.splice(chIdx, 0, newOp);
+      else ops.push(newOp);
+      changed = true;
+    }
+  } else {
+    const autoRimOp = ops.find((o) => o && o.id === autoRimId && o.strategy === "anisotropic_engrave");
+    if (autoRimOp && autoRimOp.enabled) {
+      autoRimOp.enabled = false;
+      changed = true;
+    }
+  }
+
+  // 2. Non-rim anisotropic overlays (`field_only` / `model_only` / `all`) -> auto-manage `${prefix}_op_aniso_overlay`
+  const nonRimLayers = getEnabledOverlayLayersForSide(sideName).filter(
+    (l) => l.blend === "anisotropic" && l.mask_mode !== "rim_only"
+  );
+  if (nonRimLayers.length > 0) {
+    const distinctMasks = [...new Set(nonRimLayers.map((l) => l.mask_mode || "all"))];
+    const targetMask = distinctMasks.length === 1 ? distinctMasks[0] : "all";
+    const existing = ops.find(
+      (o) => o && o.strategy === "anisotropic_engrave" && o.aniso_region_mask !== "rim_only"
+    );
+    if (existing) {
+      if (existing.id === autoOverlayId) {
+        if (!existing.enabled) {
+          existing.enabled = true;
+          changed = true;
+        }
+        if (existing.aniso_region_mask !== targetMask) {
+          existing.aniso_region_mask = targetMask;
+          changed = true;
+        }
+      }
+    } else {
+      const newOp = makeAnisoOp(
+        autoOverlayId,
+        "Anisotropic Overlay (Diamond Drag)",
+        targetMask,
+        0.25
+      );
+      const chIdx = ops.findIndex((o) => o && o.strategy === "chamfer_rim");
+      if (chIdx >= 0) ops.splice(chIdx, 0, newOp);
+      else ops.push(newOp);
+      changed = true;
+    }
+  } else {
+    const autoOvOp = ops.find(
+      (o) => o && o.id === autoOverlayId && o.strategy === "anisotropic_engrave"
+    );
+    if (autoOvOp && autoOvOp.enabled) {
+      autoOvOp.enabled = false;
+      changed = true;
+    }
+  }
+
+  return changed;
 }
 
 function ensureChamferOpForSide(sideName) {
@@ -3887,7 +4624,7 @@ function syncFormFromProject({ force = false } = {}) {
   document.getElementById("offsetYRange").max = halfSpan;
 
   // Transform controls
-  const defaultScalePct = s.source_type === "function" ? 100 : 90;
+  const defaultScalePct = 100;
   setInputValueUnlessFocused("scalePctNum", s.scale_pct ?? defaultScalePct, { force });
   setInputValueUnlessFocused("scalePctRange", s.scale_pct ?? defaultScalePct, { force });
   setInputValueUnlessFocused("offsetXNum", s.offset_x ?? 0, { force });
@@ -4021,9 +4758,36 @@ function syncAnisoSidePanelFromSetup(s, { force = false } = {}) {
   const lightAzRow = document.getElementById("anisoLightAzRow");
   const directRow = document.getElementById("anisoDirectAngleRow");
   const contourRow = document.getElementById("anisoContourFlowRow");
+  const flipBox = document.getElementById("anisoTwoImageFlipBox");
   if (lightAzRow) lightAzRow.style.display = mapMode === "brightness" ? "block" : "none";
   if (directRow) directRow.style.display = mapMode === "direct_angle" ? "grid" : "none";
   if (contourRow) contourRow.style.display = mapMode === "contour_flow" ? "block" : "none";
+  if (flipBox) flipBox.style.display = mapMode === "two_image_flip" ? "block" : "none";
+
+  // Two-Image Flip fields
+  const imgBBadge = document.getElementById("anisoImageBFilename");
+  if (imgBBadge) {
+    const fnB = s.aniso_image_b_filename || null;
+    imgBBadge.textContent = fnB || "No Image B";
+    imgBBadge.title = fnB || "";
+    imgBBadge.classList.toggle("empty", !fnB);
+  }
+  setInputValueUnlessFocused("anisoImageBInvert", Boolean(s.aniso_image_b_invert), { force });
+  setInputValueUnlessFocused("anisoImageBScalePct", s.aniso_image_b_scale_pct ?? 100.0, { force });
+  setInputValueUnlessFocused("anisoImageBOffsetX", s.aniso_image_b_offset_x ?? 0.0, { force });
+  setInputValueUnlessFocused("anisoImageBOffsetY", s.aniso_image_b_offset_y ?? 0.0, { force });
+  setInputValueUnlessFocused("anisoImageBRotateDeg", s.aniso_image_b_rotate_deg ?? 0.0, { force });
+  const flipMode = s.aniso_flip_mode === "smooth_blend" ? "smooth_blend" : "adaptive_interleaved";
+  setInputValueUnlessFocused("anisoFlipMode", flipMode, { force });
+  setInputValueUnlessFocused("anisoFlipCellMm", s.aniso_flip_cell_mm ?? 0.50, { force });
+  setInputValueUnlessFocused("anisoFlipAngleA", s.aniso_flip_angle_a_deg ?? 0.0, { force });
+  setInputValueUnlessFocused("anisoFlipAngleB", s.aniso_flip_angle_b_deg ?? 90.0, { force });
+  setInputValueUnlessFocused("anisoFlipSkipDark", Boolean(s.aniso_flip_skip_dark), { force });
+  setInputValueUnlessFocused("anisoFlipDarkThresh", s.aniso_flip_dark_thresh ?? 0.08, { force });
+  const cellWrap = document.getElementById("anisoFlipCellWrap");
+  if (cellWrap) {
+    cellWrap.style.opacity = flipMode === "adaptive_interleaved" ? "1" : "0.45";
+  }
 
   // 3D Model Relighting Shader sub-panel: auto-shown when source is mesh, toggleable for heightmap/function
   const relightBox = document.getElementById("anisoRelightBox");
@@ -4465,6 +5229,8 @@ function updateToolPresetValue(tool, presetKey, field, newVal) {
 
 let projectSaveSeq = 0;
 let projectSaveTimer = null;
+let projectLoadEpoch = 0;
+let inFlightProjectSavePromise = null;
 
 function cancelPendingProjectSync() {
   if (projectSaveTimer) {
@@ -4472,6 +5238,21 @@ function cancelPendingProjectSync() {
     projectSaveTimer = null;
   }
   ++projectSaveSeq;
+}
+
+async function flushPendingAutoSaveBeforeSwitch() {
+  if (state.project && shouldAutoSaveProject()) {
+    if (projectSaveTimer || state.hasUnsavedChanges) {
+      await syncProjectToServer({ readForm: true, commitFocused: true, force: false });
+    }
+  }
+  if (inFlightProjectSavePromise) {
+    try {
+      await inFlightProjectSavePromise;
+    } catch (_) {
+      // ignore failed background save before switching
+    }
+  }
 }
 
 function shouldAutoSaveProject() {
@@ -4516,8 +5297,10 @@ function scheduleSyncProjectToServer(delayMs = 200) {
   if (delayMs <= 0) {
     return syncProjectToServer();
   }
+  const scheduledEpoch = projectLoadEpoch;
   projectSaveTimer = setTimeout(() => {
     projectSaveTimer = null;
+    if (scheduledEpoch !== projectLoadEpoch) return;
     syncProjectToServer();
   }, delayMs);
   return undefined;
@@ -4536,45 +5319,66 @@ async function syncProjectToServer({ readForm = true, commitFocused = false, for
     markProjectUnsaved();
     return;
   }
+  if (!state.project.project_id && state.activeProjectId) {
+    state.project.project_id = state.activeProjectId;
+  }
   const seq = ++projectSaveSeq;
-  try {
-    const activeBackend = typeof getActiveBackend === "function" ? getActiveBackend() : null;
-    if (activeBackend) {
-      await activeBackend.saveProject(state.project);
-      if (seq === projectSaveSeq) {
+  const epoch = projectLoadEpoch;
+  const runSave = async () => {
+    try {
+      const activeBackend = typeof getActiveBackend === "function" ? getActiveBackend() : null;
+      if (activeBackend) {
+        await activeBackend.saveProject(state.project);
+        if (seq === projectSaveSeq && epoch === projectLoadEpoch) {
+          state.hasUnsavedChanges = false;
+          updateProjectStatusBadges();
+        }
+        return;
+      }
+      const res = await fetch("/api/project", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(state.project),
+      });
+      if (!res.ok) {
+        let detail = `HTTP ${res.status}`;
+        try {
+          const errData = await res.json();
+          if (errData?.detail) {
+            detail =
+              typeof errData.detail === "string"
+                ? errData.detail
+                : JSON.stringify(errData.detail);
+          }
+        } catch (_) {
+          // Ignore non-JSON error body
+        }
+        if (seq === projectSaveSeq && epoch === projectLoadEpoch && res.status !== 409) {
+          toast(`⚠ Project save failed: ${detail}`, "error");
+        }
+      } else if (seq === projectSaveSeq && epoch === projectLoadEpoch) {
         state.hasUnsavedChanges = false;
         updateProjectStatusBadges();
       }
-      return;
-    }
-    const res = await fetch("/api/project", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(state.project),
-    });
-    if (!res.ok) {
-      let detail = `HTTP ${res.status}`;
-      try {
-        const errData = await res.json();
-        if (errData?.detail) {
-          detail =
-            typeof errData.detail === "string"
-              ? errData.detail
-              : JSON.stringify(errData.detail);
-        }
-      } catch (_) {
-        // Ignore non-JSON error body
+    } catch (err) {
+      if (
+        typeof getActiveBackend === "function" &&
+        getActiveBackend() &&
+        seq === projectSaveSeq &&
+        epoch === projectLoadEpoch &&
+        err?.message
+      ) {
+        toast(`⚠ Project save failed: ${err.message}`, "error");
       }
-      if (seq === projectSaveSeq) {
-        toast(`⚠ Project save failed: ${detail}`, "error");
-      }
-    } else if (seq === projectSaveSeq) {
-      state.hasUnsavedChanges = false;
-      updateProjectStatusBadges();
     }
-  } catch (err) {
-    if (typeof getActiveBackend === "function" && getActiveBackend() && seq === projectSaveSeq && err?.message) {
-      toast(`⚠ Project save failed: ${err.message}`, "error");
+  };
+  const p = runSave();
+  inFlightProjectSavePromise = p;
+  try {
+    await p;
+  } finally {
+    if (inFlightProjectSavePromise === p) {
+      inFlightProjectSavePromise = null;
     }
   }
 }
@@ -4951,7 +5755,7 @@ function readFormIntoProject({ commitFocused = false } = {}) {
 
   const s = getSideSetup();
   s.scale_pct = readBoundedNum("scalePctNum", {
-    fallback: 90.0,
+    fallback: 100.0,
     min: 5.001,
     max: 400.0,
     currentVal: s.scale_pct,
@@ -5085,6 +5889,72 @@ function readFormIntoProject({ commitFocused = false } = {}) {
   });
   const anisoContourEl = document.getElementById("anisoContourPerp");
   if (anisoContourEl) s.aniso_contour_perpendicular = Boolean(anisoContourEl.checked);
+
+  // Two-Image Flip fields
+  const anisoImgBInvEl = document.getElementById("anisoImageBInvert");
+  if (anisoImgBInvEl) s.aniso_image_b_invert = Boolean(anisoImgBInvEl.checked);
+  s.aniso_image_b_scale_pct = readBoundedNum("anisoImageBScalePct", {
+    fallback: 100.0,
+    min: 5.0,
+    max: 400.0,
+    currentVal: s.aniso_image_b_scale_pct ?? 100.0,
+    commitFocused,
+  });
+  s.aniso_image_b_offset_x = readBoundedNum("anisoImageBOffsetX", {
+    fallback: 0.0,
+    min: -150.0,
+    max: 150.0,
+    currentVal: s.aniso_image_b_offset_x ?? 0.0,
+    commitFocused,
+  });
+  s.aniso_image_b_offset_y = readBoundedNum("anisoImageBOffsetY", {
+    fallback: 0.0,
+    min: -150.0,
+    max: 150.0,
+    currentVal: s.aniso_image_b_offset_y ?? 0.0,
+    commitFocused,
+  });
+  s.aniso_image_b_rotate_deg = readBoundedNum("anisoImageBRotateDeg", {
+    fallback: 0.0,
+    min: -360.0,
+    max: 360.0,
+    currentVal: s.aniso_image_b_rotate_deg ?? 0.0,
+    commitFocused,
+  });
+  const flipModeEl = document.getElementById("anisoFlipMode");
+  if (flipModeEl && ["adaptive_interleaved", "smooth_blend"].includes(flipModeEl.value)) {
+    s.aniso_flip_mode = flipModeEl.value;
+  }
+  s.aniso_flip_cell_mm = readBoundedNum("anisoFlipCellMm", {
+    fallback: 0.50,
+    min: 0.05,
+    max: 10.0,
+    currentVal: s.aniso_flip_cell_mm ?? 0.50,
+    commitFocused,
+  });
+  s.aniso_flip_angle_a_deg = readBoundedNum("anisoFlipAngleA", {
+    fallback: 0.0,
+    min: 0.0,
+    max: 360.0,
+    currentVal: s.aniso_flip_angle_a_deg ?? 0.0,
+    commitFocused,
+  });
+  s.aniso_flip_angle_b_deg = readBoundedNum("anisoFlipAngleB", {
+    fallback: 90.0,
+    min: 0.0,
+    max: 360.0,
+    currentVal: s.aniso_flip_angle_b_deg ?? 90.0,
+    commitFocused,
+  });
+  const flipSkipDarkEl = document.getElementById("anisoFlipSkipDark");
+  if (flipSkipDarkEl) s.aniso_flip_skip_dark = Boolean(flipSkipDarkEl.checked);
+  s.aniso_flip_dark_thresh = readBoundedNum("anisoFlipDarkThresh", {
+    fallback: 0.08,
+    min: 0.0,
+    max: 1.0,
+    currentVal: s.aniso_flip_dark_thresh ?? 0.08,
+    commitFocused,
+  });
   const anisoRelightEl = document.getElementById("anisoRelightEnabled");
   if (anisoRelightEl) s.aniso_relight_enabled = Boolean(anisoRelightEl.checked);
   s.aniso_relight_azimuth_deg = readBoundedNum("anisoRelightAzimuth", {
@@ -5346,6 +6216,8 @@ function renderOperationsList() {
           ? "Field"
           : op.aniso_region_mask === "model_only"
           ? "Model"
+          : op.aniso_region_mask === "rim_only"
+          ? "Rim"
           : "Full";
       summaryBadgeText = opStat
         ? `${tSlot} · Aniso (${algoTag} · ${regTag}) · ${formatDuration(opStat.estimated_time_sec)}`
@@ -5486,15 +6358,23 @@ function renderOperationsList() {
 
           <div class="aniso-op-section-title">Hybrid / Region Mask</div>
           <label class="field">
-            <span>Region Mask <span class="help-tip" data-tip="Engrave the entire coin face, only the flat background field around a 3D relief, or only on top of the raised 3D model.">?</span></span>
+            <span>Region Mask <span class="help-tip" data-tip="Engrave the entire coin face, only the flat background field around a 3D relief, only on top of the raised 3D model, or strictly on the raised coin rim annulus.">?</span></span>
             <select class="op-aniso-region">
               <option value="all" ${anisoReg === "all" ? "selected" : ""}>All / Full Coin</option>
               <option value="field_only" ${anisoReg === "field_only" ? "selected" : ""}>Field / Background Only</option>
               <option value="model_only" ${anisoReg === "model_only" ? "selected" : ""}>Model Only</option>
+              <option value="rim_only" ${anisoReg === "rim_only" ? "selected" : ""}>Rim Only</option>
             </select>
           </label>
           ${
-            anisoReg !== "all"
+            anisoReg === "rim_only"
+              ? `
+          <label class="field">
+            <span>Rim Edge Clearance (mm) <span class="help-tip" data-tip="Inward safety margin from both the inner and outer rim edges so grooves stay cleanly on the rim top.">?</span></span>
+            <input type="number" class="op-aniso-clearance" step="0.02" min="0" max="5.0" value="${parseNum(op.aniso_clearance_mm, 0.10)}" />
+          </label>
+          `
+              : anisoReg !== "all"
               ? `
           <div class="grid-2">
             <label class="field">
@@ -5565,6 +6445,7 @@ function renderOperationsList() {
                 <option value="brightness" ${op.aniso_mapping_mode === "brightness" ? "selected" : ""}>Brightness → Shading</option>
                 <option value="direct_angle" ${op.aniso_mapping_mode === "direct_angle" ? "selected" : ""}>Direct Angle</option>
                 <option value="contour_flow" ${op.aniso_mapping_mode === "contour_flow" ? "selected" : ""}>Edge / Contour Flow</option>
+                <option value="two_image_flip" ${op.aniso_mapping_mode === "two_image_flip" ? "selected" : ""}>Two-Image Flip (A ↔ B)</option>
               </select>
             </label>
             <label class="field" style="margin-bottom:0;">
@@ -5875,6 +6756,7 @@ function renderOperationsList() {
               <option value="spiral_finish" ${op.strategy === "spiral_finish" ? "selected" : ""}>Archimedean Spiral Finish</option>
               <option value="raster_finish" ${op.strategy === "raster_finish" ? "selected" : ""}>Circular Raster Finish</option>
               <option value="rest_detail" ${op.strategy === "rest_detail" ? "selected" : ""}>Rest-Only Micro-Engraving</option>
+              <option value="rim_engrave" ${op.strategy === "rim_engrave" ? "selected" : ""}>Rim Engrave (Text / Pattern)</option>
               <option value="chamfer_rim" ${op.strategy === "chamfer_rim" ? "selected" : ""}>Rim Chamfer (Inner / Outer)</option>
               <option value="parametric_curve" ${op.strategy === "parametric_curve" ? "selected" : ""}>Parametric Curve (f(t))</option>
               <option value="anisotropic_engrave" ${op.strategy === "anisotropic_engrave" ? "selected" : ""}>✦ Anisotropic Engrave</option>
@@ -6063,6 +6945,22 @@ function renderOperationsList() {
     card.querySelector(".op-strategy").addEventListener("change", async (e) => {
       op.strategy = e.target.value;
       if (op.strategy === "rest_detail") op.skip_finished_areas = true;
+      if (op.strategy === "rim_engrave") {
+        op.skip_finished_areas = true;
+        op.smart_multi_depth = true;
+        op.stepover = 0.05;
+        op.max_stepdown = 0.025;
+        op.rest_threshold = 0.01;
+        op.stock_to_leave_xy = 0.0;
+        op.stock_to_leave_z = 0.0;
+        op.rpm = 9000;
+        op.feed_xy = 300;
+        op.feed_z = 50;
+        const rimTool = findPreferredRimEngraveTool();
+        if (rimTool) {
+          op.tool_id = rimTool.id;
+        }
+      }
       if (op.strategy === "parametric_curve") {
         if (typeof normalizeParametricOpFields === "function") {
           normalizeParametricOpFields(op);
@@ -6572,9 +7470,17 @@ function renderOperationsList() {
       };
 
       bindAnisoField(".op-aniso-region", (e) => {
-        op.aniso_region_mask = ["all", "field_only", "model_only"].includes(e.target.value)
+        const prev = op.aniso_region_mask || "all";
+        op.aniso_region_mask = ["all", "field_only", "model_only", "rim_only"].includes(e.target.value)
           ? e.target.value
           : "all";
+        if (
+          op.aniso_region_mask === "rim_only" &&
+          prev !== "rim_only" &&
+          (op.aniso_clearance_mm == null || Math.abs(Number(op.aniso_clearance_mm) - 0.25) < 1e-6)
+        ) {
+          op.aniso_clearance_mm = 0.10;
+        }
       }, { rerender: true, refreshField: true });
 
       bindAnisoLiveNumber(
@@ -7453,6 +8359,7 @@ function renderStagePills() {
       spiral_finish: "Spiral Finish",
       raster_finish: "Raster Finish",
       rest_detail: "Rest Detail",
+      rim_engrave: "Rim Engrave",
       chamfer_rim: "Rim Chamfer",
       parametric_curve: "Parametric",
       anisotropic_engrave: "Anisotropic",
@@ -7799,6 +8706,8 @@ async function exportProjectAction(includeModels) {
 
 async function applyLoadedProjectData(data) {
   if (!data || !data.project) return;
+  cancelPendingProjectSync();
+  ++projectLoadEpoch;
   state.project = data.project;
   state.activeProjectId = data.active_project_id || data.meta?.id || state.project.project_id || null;
   if (state.activeProjectId && !state.project.project_id) {
@@ -7860,12 +8769,14 @@ async function applyLoadedProjectData(data) {
 }
 
 async function importProjectAction(file, { toLibrary = true } = {}) {
+  await flushPendingAutoSaveBeforeSwitch();
   if (toolsSaveTimer) {
     clearTimeout(toolsSaveTimer);
     toolsSaveTimer = null;
   }
   ++toolsSaveSeq;
   cancelPendingProjectSync();
+  ++projectLoadEpoch;
   try {
     setBusy(true, `Importing project ${file.name}...`);
     const activeBackend = typeof getActiveBackend === "function" ? getActiveBackend() : null;
@@ -8008,6 +8919,7 @@ async function confirmSaveAsModal() {
   }
   const desc = _saveAsModeTemplate ? String(descInput?.value || "").trim() : "";
   if (modal) modal.style.display = "none";
+  cancelPendingProjectSync();
 
   try {
     setBusy(true, _saveAsModeTemplate ? "Saving template..." : "Saving project copy...");
@@ -8172,8 +9084,16 @@ async function handleProjectBrowserAction(action, projectId) {
   const item = (state.projectLibrary || []).find((p) => p.id === projectId);
 
   if (action === "open") {
+    await flushPendingAutoSaveBeforeSwitch();
     const ok = await confirmUnsavedChangesBefore("open another project");
     if (!ok) return;
+    if (toolsSaveTimer) {
+      clearTimeout(toolsSaveTimer);
+      toolsSaveTimer = null;
+    }
+    ++toolsSaveSeq;
+    cancelPendingProjectSync();
+    ++projectLoadEpoch;
     const modal = document.getElementById("projectBrowserModal");
     if (modal) modal.style.display = "none";
     try {
@@ -8303,6 +9223,7 @@ function renderNewProjectTemplatePicker() {
 }
 
 async function openNewProjectModal() {
+  await flushPendingAutoSaveBeforeSwitch();
   const ok = await confirmUnsavedChangesBefore("create a new project");
   if (!ok) return;
   const browserModal = document.getElementById("projectBrowserModal");
@@ -8340,6 +9261,13 @@ async function confirmCreateNewProject() {
   const templateId = state.selectedNewTemplateId || null;
   const includeAssets = chkInc ? Boolean(chkInc.checked) : true;
   if (modal) modal.style.display = "none";
+  if (toolsSaveTimer) {
+    clearTimeout(toolsSaveTimer);
+    toolsSaveTimer = null;
+  }
+  ++toolsSaveSeq;
+  cancelPendingProjectSync();
+  ++projectLoadEpoch;
 
   try {
     setBusy(true, `Creating "${name}"...`);
@@ -9376,9 +10304,10 @@ function bindEvents() {
     scheduleAnisotropicFieldRefresh(90);
   };
 
-  document.getElementById("anisoMappingMode")?.addEventListener("change", () =>
-    onAnisoSideParamChanged({ syncPanel: true })
-  );
+  document.getElementById("anisoMappingMode")?.addEventListener("change", () => {
+    onAnisoSideParamChanged({ syncPanel: true });
+    updateAnisoViewportBarUI();
+  });
   bindSliderPair("anisoLightAzimuthRange", "anisoLightAzimuthNum", () => {
     const az = parseNum(document.getElementById("anisoLightAzimuthNum")?.value, 90.0);
     state.anisoViewLightAz = az;
@@ -9392,6 +10321,60 @@ function bindEvents() {
   document.getElementById("anisoContourPerp")?.addEventListener("change", () =>
     onAnisoSideParamChanged()
   );
+
+  // Two-Image Flip (A ↔ B) controls & Image B upload
+  const anisoImgBFileEl = document.getElementById("anisoImageBFile");
+  document.getElementById("btnUploadAnisoImageB")?.addEventListener("click", () => {
+    anisoImgBFileEl?.click();
+  });
+  anisoImgBFileEl?.addEventListener("change", async (e) => {
+    const file = e.target?.files?.[0];
+    if (e.target) e.target.value = "";
+    if (!file) return;
+    const b = getActiveBackend();
+    if (!b || typeof b.uploadAnisoImageB !== "function") {
+      showToast("Image B upload is unavailable on this backend.", "error");
+      return;
+    }
+    try {
+      const res = await b.uploadAnisoImageB(state.activeSide, file);
+      const s = getSideSetup();
+      if (s) {
+        s.aniso_image_b_filename = res?.filename || file.name;
+        syncAnisoSidePanelFromSetup(s, { force: true });
+      }
+      clearSideCamData(state.activeSide);
+      scheduleSyncProjectToServer(80);
+      scheduleAnisotropicFieldRefresh(40);
+      showToast(`Loaded Image B: ${res?.filename || file.name}`, "success");
+    } catch (err) {
+      showToast(`Image B upload failed: ${err?.message || err}`, "error");
+    }
+  });
+  document.getElementById("anisoFlipMode")?.addEventListener("change", () =>
+    onAnisoSideParamChanged({ syncPanel: true })
+  );
+  ["anisoImageBInvert", "anisoFlipSkipDark"].forEach((id) => {
+    document.getElementById(id)?.addEventListener("change", () => onAnisoSideParamChanged());
+  });
+  [
+    "anisoImageBScalePct",
+    "anisoImageBOffsetX",
+    "anisoImageBOffsetY",
+    "anisoImageBRotateDeg",
+    "anisoFlipCellMm",
+    "anisoFlipAngleA",
+    "anisoFlipAngleB",
+    "anisoFlipDarkThresh",
+  ].forEach((id) => {
+    const el = document.getElementById(id);
+    el?.addEventListener("change", () => {
+      onAnisoSideParamChanged();
+      if (id === "anisoFlipAngleA" || id === "anisoFlipAngleB") {
+        updateAnisoViewportBarUI();
+      }
+    });
+  });
 
   document.getElementById("anisoRelightEnabled")?.addEventListener("change", () =>
     onAnisoSideParamChanged({ syncPanel: true })
@@ -9454,6 +10437,48 @@ function bindEvents() {
     updateAnisoShaderUniforms();
   });
 
+  document.getElementById("anisoGizmoToggle")?.addEventListener("click", () => {
+    state.anisoLightGizmoVisible = !state.anisoLightGizmoVisible;
+    updateAnisoSweepUI();
+    updateAnisoLightGizmo();
+  });
+
+  document.getElementById("anisoSweepToggle")?.addEventListener("click", () => {
+    if (state.anisoSweepRunning) {
+      stopAnisoSweep();
+    } else {
+      state.anisoSweepRunning = true;
+      state.anisoSweepLastTs = performance.now();
+      updateAnisoSweepUI();
+    }
+  });
+
+  const snapAnisoFlipView = (which) => {
+    if (state.anisoSweepRunning) {
+      stopAnisoSweep();
+    }
+    const s = state.project ? getSideSetup() : null;
+    const targetAz =
+      which === "B"
+        ? parseNum(s?.aniso_flip_angle_b_deg, 90.0)
+        : parseNum(s?.aniso_flip_angle_a_deg, 0.0);
+    state.anisoViewLightAz = ((targetAz % 360) + 360) % 360;
+    updateAnisoViewportBarUI();
+    updateAnisoShaderUniforms();
+  };
+  document.getElementById("anisoViewABtn")?.addEventListener("click", () => snapAnisoFlipView("A"));
+  document.getElementById("anisoViewBBtn")?.addEventListener("click", () => snapAnisoFlipView("B"));
+
+  document.getElementById("anisoSweepMode")?.addEventListener("change", (e) => {
+    const nextMode = e.target.value === "rotate_coin" ? "rotate_coin" : "orbit_light";
+    state.anisoSweepMode = nextMode;
+    if (nextMode === "orbit_light") {
+      resetAnisoCoinRotation();
+    }
+    state.anisoSweepLastTs = performance.now();
+    updateAnisoSweepUI();
+  });
+
   // Live Move / Scale / Rotate / Z-Clip Slider Pairs
   bindSliderPair("scalePctRange", "scalePctNum", scheduleLiveReliefRefresh);
   bindSliderPair("offsetXRange", "offsetXNum", scheduleLiveReliefRefresh);
@@ -9471,7 +10496,7 @@ function bindEvents() {
   });
 
   document.getElementById("btnResetTransform").addEventListener("click", () => {
-    const resetScale = getSideSetup()?.source_type === "function" ? 100 : 90;
+    const resetScale = getSideSetup()?.source_type === "mesh" ? 88 : 100;
     document.getElementById("scalePctNum").value = resetScale;
     document.getElementById("scalePctRange").value = resetScale;
     document.getElementById("offsetXNum").value = 0;
@@ -10367,6 +11392,7 @@ function bindEvents() {
       else clearSideCamData(targetSide);
       state.activeStage = "target";
       syncFormFromProject();
+      scheduleSyncProjectToServer(0);
       await refreshReliefPreview();
       rebuildToolpathLines();
     } catch (err) {
@@ -10425,6 +11451,7 @@ function bindEvents() {
       else clearSideCamData(targetSide);
       state.activeStage = "target";
       syncFormFromProject();
+      scheduleSyncProjectToServer(0);
       await refreshReliefPreview();
       rebuildToolpathLines();
     } catch (err) {
@@ -10457,6 +11484,7 @@ function bindEvents() {
       clearSideCamData(state.activeSide);
       state.activeStage = "target";
       syncFormFromProject({ force: true });
+      scheduleSyncProjectToServer(0);
       await refreshReliefPreview();
       rebuildToolpathLines();
     } catch (err) {
@@ -10964,6 +11992,7 @@ function bindEvents() {
 
   document.getElementById("modalZeroAtPostFacingRim").addEventListener("change", async (e) => {
     state.exportZeroAtPostFacingRim = Boolean(e.target.checked);
+    syncZeroAtPostFacingRimControls();
     if (state.project) {
       await refreshExportGcodeModal({ openModal: false, preserveActiveTab: true, freshCapture: false });
     }
@@ -10971,6 +12000,21 @@ function bindEvents() {
 
   document.getElementById("subsetZeroAtPostFacingRim").addEventListener("change", (e) => {
     state.exportZeroAtPostFacingRim = Boolean(e.target.checked);
+    syncZeroAtPostFacingRimControls();
+  });
+
+  document.getElementById("z1ZeroAtPostFacingRim")?.addEventListener("change", async (e) => {
+    state.exportZeroAtPostFacingRim = Boolean(e.target.checked);
+    syncZeroAtPostFacingRimControls();
+    renderZ1ExportScopeSummary();
+    const gm = document.getElementById("gcodeModal");
+    if (state.project && gm && gm.style.display !== "none") {
+      await refreshExportGcodeModal({ openModal: false, preserveActiveTab: true, freshCapture: false });
+    }
+  });
+
+  document.getElementById("z1AutoZProbe")?.addEventListener("change", () => {
+    syncZ1ProbeInputs();
   });
 
   const parseExportZOffsetInput = (el) => {
@@ -11037,12 +12081,8 @@ function bindEvents() {
   }
 
   const exportSubsetModal = document.getElementById("exportSubsetModal");
-  const closeSubsetModal = ({ resetZero = true } = {}) => {
+  const closeSubsetModal = () => {
     exportSubsetModal.style.display = "none";
-    if (resetZero) {
-      state.exportZeroAtPostFacingRim = false;
-      state.exportZOffsetMm = 0.0;
-    }
   };
   document.getElementById("btnCloseSubsetModal").addEventListener("click", () => closeSubsetModal());
   document.getElementById("btnCloseSubsetModalX").addEventListener("click", () => closeSubsetModal());
@@ -11093,8 +12133,6 @@ function bindEvents() {
     gcodeModal.style.display = "none";
     state.lastExportThumbnailB64 = null;
     state.activeExportFilter = null;
-    state.exportZeroAtPostFacingRim = false;
-    state.exportZOffsetMm = 0.0;
   };
   document.getElementById("btnCloseModal").addEventListener("click", closeModal);
   document.getElementById("btnCloseModal2").addEventListener("click", closeModal);
@@ -11680,6 +12718,7 @@ function syncZeroAtPostFacingRimControls() {
   for (const [chkId, hintId] of [
     ["subsetZeroAtPostFacingRim", "subsetZeroAtPostFacingRimHint"],
     ["modalZeroAtPostFacingRim", "modalZeroAtPostFacingRimHint"],
+    ["z1ZeroAtPostFacingRim", "z1ZeroAtPostFacingRimHint"],
   ]) {
     const chk = document.getElementById(chkId);
     if (chk) chk.checked = checked;
@@ -11967,6 +13006,17 @@ function computeZ1RimCenterCoords() {
 
 function syncZ1ProbeInputs() {
   if (typeof document === "undefined") return;
+  const autoProbeEl = document.getElementById("z1AutoZProbe");
+  const autoZProbe = autoProbeEl ? Boolean(autoProbeEl.checked) : true;
+  const probeSection = document.getElementById("z1ProbeTargetSection");
+  const probeWarn = document.getElementById("z1AutoZProbeWarn");
+  if (probeSection) {
+    probeSection.classList.toggle("is-dimmed", !autoZProbe);
+  }
+  if (probeWarn) {
+    probeWarn.style.display = autoZProbe ? "none" : "block";
+  }
+
   const modeEl = document.getElementById("z1ProbeMode");
   const xEl = document.getElementById("z1ProbeX");
   const yEl = document.getElementById("z1ProbeY");
@@ -12388,6 +13438,7 @@ function openZ1SendModal({ source = "topbar" } = {}) {
     setZ1SendFeedback("");
     setZ1UploadProgress(null);
   }
+  syncZeroAtPostFacingRimControls();
   syncZ1ProbeInputs();
   renderZ1ExportScopeSummary();
   updateZ1StatusUI(state.z1Status);
@@ -12464,14 +13515,37 @@ async function submitZ1Job({ start = false } = {}) {
   const displayX = document.getElementById("z1ProbeX")?.value || "0.00";
   const displayY = document.getElementById("z1ProbeY")?.value || "0.00";
 
+  const fromGcodeModal = state.z1ModalSource === "gcodeModal";
+  const activeFilter =
+    fromGcodeModal &&
+    state.activeExportFilter &&
+    state.activeExportFilter.side === state.activeSide
+      ? state.activeExportFilter
+      : null;
+
   if (start) {
     const sideUpper = String(state.activeSide || "obverse").toUpperCase();
+    const faceDepth = Number(getSideSetup()?.face_depth) || 0;
+    const zeroAtRim = Boolean(state.exportZeroAtPostFacingRim);
+    const rimLine = zeroAtRim
+      ? `ON${faceDepth > 0 ? ` (+${faceDepth.toFixed(2)} mm)` : ""}`
+      : "OFF";
+    let opsLine = "All enabled cached operations";
+    if (activeFilter && Array.isArray(activeFilter.selectedOpIds)) {
+      const sideOps = getSideOps();
+      const names = activeFilter.selectedOpIds.map((oid) => {
+        const found = sideOps.find((o) => o && o.id === oid);
+        return found?.name || oid;
+      });
+      opsLine = `Subset (${names.length} of ${activeFilter.totalComputed}): ${names.join(", ")}`;
+    }
     const confirmMsg =
       `Start machining on Makera Z1 now?\n\n` +
       `Side: ${sideUpper}\n` +
-      `Auto Z-Probe: ${autoZProbe ? `ON (${probeMode} @ X=${displayX}, Y=${displayY} mm)` : "OFF"}\n` +
+      `Operations: ${opsLine}\n` +
+      `Auto Z-Probe: ${autoZProbe ? `ON (${probeMode} @ X=${displayX}, Y=${displayY} mm)` : "OFF (active G54 work zero; soft-limit check runs)"}\n` +
       `Auto-Blow: ${autoBlow ? "ON" : "OFF"}\n` +
-      `Z=0 at Post-Facing Rim: ${state.exportZeroAtPostFacingRim ? "ON" : "OFF"}\n\n` +
+      `Zero at Post-Facing Rim: ${rimLine}\n\n` +
       `Confirm blank is clamped, correct tool is loaded, and enclosure is clear.`;
     if (typeof window !== "undefined" && typeof window.confirm === "function") {
       if (!window.confirm(confirmMsg)) {
@@ -12481,13 +13555,6 @@ async function submitZ1Job({ start = false } = {}) {
   }
 
   readFormIntoProject({ commitFocused: true });
-  const fromGcodeModal = state.z1ModalSource === "gcodeModal";
-  const activeFilter =
-    fromGcodeModal &&
-    state.activeExportFilter &&
-    state.activeExportFilter.side === state.activeSide
-      ? state.activeExportFilter
-      : null;
 
   const urlEl = document.getElementById("z1MonitorUrlInput");
   const monitorUrl = saveZ1MonitorUrl(urlEl ? urlEl.value : getSavedZ1MonitorUrl());
@@ -12970,14 +14037,23 @@ async function init() {
         scheduleLiveReliefRefresh();
       },
       onOverlayChange: ({ refreshRelief = true } = {}) => {
-        if (refreshRelief) {
+        const rimOpChanged = syncRimEngraveOpForSide(state.activeSide);
+        const anisoOpChanged = syncAnisoOverlayOpsForSide(state.activeSide);
+        const opsChanged = rimOpChanged || anisoOpChanged;
+        if (opsChanged) {
+          renderOperationsList();
+          updateHudSummary();
+        }
+        if (refreshRelief || opsChanged) {
           clearSideCamData(state.activeSide);
           state.activeStage = "target";
         }
+        updateAnisoViewportBarUI();
         scheduleSyncProjectToServer(150);
         if (refreshRelief) {
           scheduleLiveReliefRefresh();
         }
+        scheduleAnisotropicFieldRefresh(120);
       },
     });
   }

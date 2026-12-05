@@ -252,6 +252,18 @@ function buildFallbackDefaultSideSetup() {
     aniso_relight_specular: 0.35,
     aniso_relight_shininess: 24.0,
     aniso_relight_contrast: 1.0,
+    aniso_flip_mode: "adaptive_interleaved",
+    aniso_flip_cell_mm: 0.50,
+    aniso_flip_angle_a_deg: 0.0,
+    aniso_flip_angle_b_deg: 90.0,
+    aniso_flip_dark_thresh: 0.08,
+    aniso_flip_skip_dark: false,
+    aniso_image_b_filename: null,
+    aniso_image_b_scale_pct: 100.0,
+    aniso_image_b_offset_x: 0.0,
+    aniso_image_b_offset_y: 0.0,
+    aniso_image_b_rotate_deg: 0.0,
+    aniso_image_b_invert: false,
     face_depth: 0.175,
     top_offset: 0.125,
     relief_depth: 0.9,
@@ -864,6 +876,38 @@ export class HttpCamBackend {
     return data;
   }
 
+  async getSystemFonts() {
+    const url = this._baseUrl ? `${this._baseUrl}/api/system-fonts` : "./api/system-fonts";
+    try {
+      const res = await fetch(url);
+      if (!res.ok) return { fonts: [] };
+      const data = await res.json();
+      return { fonts: Array.isArray(data?.fonts) ? data.fonts : [] };
+    } catch (_) {
+      return { fonts: [] };
+    }
+  }
+
+  async uploadOverlayTextRaster(side, layerId, pngBlob, _float32Array = null, _w = 0, _h = 0) {
+    const sideKey = side === "reverse" ? "reverse" : "obverse";
+    const lid = String(layerId || "ov_1");
+    const fd = new FormData();
+    const filename = `${sideKey}_${lid}_text.png`;
+    fd.append("file", pngBlob, filename);
+    const url = this._baseUrl
+      ? `${this._baseUrl}/api/upload/overlay-text-raster/${encodeURIComponent(sideKey)}/${encodeURIComponent(lid)}`
+      : `./api/upload/overlay-text-raster/${encodeURIComponent(sideKey)}/${encodeURIComponent(lid)}`;
+    const res = await fetch(url, {
+      method: "POST",
+      body: fd,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || "Overlay text raster upload failed");
+    }
+    return data;
+  }
+
   // ---- Function-based heightmaps ----
   async funcCapabilities() {
     const res = await fetch(this._url("/api/function/capabilities"));
@@ -920,6 +964,24 @@ export class HttpCamBackend {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(data.detail || "Anisotropic image upload failed");
+    }
+    return data;
+  }
+
+  async uploadAnisoImageB(side, file) {
+    const sideKey = side === "reverse" ? "reverse" : "obverse";
+    const fd = new FormData();
+    fd.append("file", file);
+    const url = this._baseUrl
+      ? `${this._baseUrl}/api/upload/aniso-image-b/${encodeURIComponent(sideKey)}`
+      : `./api/upload/aniso-image-b/${encodeURIComponent(sideKey)}`;
+    const res = await fetch(url, {
+      method: "POST",
+      body: fd,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || "Anisotropic Image B upload failed");
     }
     return data;
   }
@@ -1637,6 +1699,22 @@ export class WasmCamBackend {
             });
           }
         }
+        if (project?.[side]?.aniso_image_b_filename) {
+          const bKey = this._anisoImageBIdbKey(side);
+          const bMeta = await this._idbGet(IDB_STORE_ASSETS, `${bKey}:meta`).catch(() => null);
+          const bRaw = await this._readRawAssetKey(bKey).catch(() => null);
+          if (bMeta && bMeta.data && bMeta.width > 0 && bMeta.height > 0) {
+            const data = bMeta.data instanceof Float32Array ? bMeta.data : new Float32Array(bMeta.data);
+            await this._callWorker("set-aniso-image-b", {
+              side,
+              width: bMeta.width,
+              height: bMeta.height,
+              filename: bMeta.filename || project[side].aniso_image_b_filename,
+              data,
+              bytes: bRaw,
+            });
+          }
+        }
       }
     } catch (_) {
       // Non-fatal hydration failure
@@ -1675,6 +1753,14 @@ export class WasmCamBackend {
   }
 
   async saveProject(project) {
+    const activeId = (await this._idbGet(IDB_STORE_KV, KV_ACTIVE_PROJECT_ID_KEY)) || null;
+    if (activeId && project?.project_id && project.project_id !== activeId) {
+      const err = new Error(
+        `Stale project update rejected: payload project_id=${project.project_id} does not match active_project_id=${activeId}.`
+      );
+      err.status = 409;
+      throw err;
+    }
     this._cachedProject = project;
     await this._idbPut(IDB_STORE_KV, KV_PROJECT_KEY, project);
     if (Array.isArray(project?.tools)) {
@@ -2924,6 +3010,52 @@ export class WasmCamBackend {
     return { ok: true, side: sideKey, layer_id: layerId || null };
   }
 
+  async getSystemFonts() {
+    return { fonts: [] };
+  }
+
+  async uploadOverlayTextRaster(side, layerId, pngBlob, float32Array, width, height) {
+    const sideKey = side === "reverse" ? "reverse" : "obverse";
+    const lid = layerId ? String(layerId) : null;
+    const filename = `${sideKey}_${lid || "text"}_text.png`;
+    let rawBytes = null;
+    try {
+      if (pngBlob && typeof pngBlob.arrayBuffer === "function") {
+        rawBytes = new Uint8Array(await pngBlob.arrayBuffer());
+      }
+    } catch (_) {
+      rawBytes = null;
+    }
+    const w = Math.max(1, Math.round(Number(width) || 0));
+    const h = Math.max(1, Math.round(Number(height) || 0));
+    const data = float32Array instanceof Float32Array ? float32Array : new Float32Array(float32Array || 0);
+    const idbKey = this._overlayImageIdbKey(sideKey, lid);
+    await this._idbPut(IDB_STORE_ASSETS, idbKey, {
+      filename,
+      width: w,
+      height: h,
+      data,
+      thumbnail_data_url: null,
+      raw_bytes: rawBytes,
+    });
+    await this._callWorker("set-overlay-image", {
+      side: sideKey,
+      layer_id: lid,
+      width: w,
+      height: h,
+      filename,
+      data,
+    });
+    return {
+      ok: true,
+      side: sideKey,
+      layer_id: lid,
+      filename,
+      width: w,
+      height: h,
+    };
+  }
+
   async getOverlayImageThumbnail(side, layerId = null) {
     const sideKey = side === "reverse" ? "reverse" : "obverse";
     let rec = await this._idbGet(IDB_STORE_ASSETS, this._overlayImageIdbKey(sideKey, layerId)).catch(() => null);
@@ -3017,6 +3149,10 @@ export class WasmCamBackend {
     return `aniso_image_${sideKey}:${String(opId || "default")}`;
   }
 
+  _anisoImageBIdbKey(sideKey) {
+    return `aniso_image_b_${sideKey}`;
+  }
+
   async getAnisotropicField(side, opId = null, project = null) {
     const sideKey = side === "reverse" ? "reverse" : "obverse";
     if (project) this._cachedProject = project;
@@ -3064,6 +3200,47 @@ export class WasmCamBackend {
       ok: true,
       side: sideKey,
       op_id: String(opId || ""),
+      filename,
+      width: decoded.width,
+      height: decoded.height,
+      thumbnail_data_url: decoded.thumbnail_data_url,
+    };
+  }
+
+  async uploadAnisoImageB(side, file) {
+    const sideKey = side === "reverse" ? "reverse" : "obverse";
+    const filename = file?.name || `${sideKey}_aniso_b.png`;
+    let rawBytes = null;
+    try {
+      if (file && typeof file.arrayBuffer === "function") {
+        rawBytes = new Uint8Array(await file.arrayBuffer());
+      }
+    } catch (_) {
+      rawBytes = null;
+    }
+    const decoded = await this._decodeOverlayImageToGrayscale(file);
+    const idbKey = this._anisoImageBIdbKey(sideKey);
+    if (rawBytes && rawBytes.byteLength > 0) {
+      await this._writeRawAssetKey(idbKey, rawBytes).catch(() => {});
+    }
+    await this._idbPut(IDB_STORE_ASSETS, `${idbKey}:meta`, {
+      filename,
+      width: decoded.width,
+      height: decoded.height,
+      data: decoded.data,
+      thumbnail_data_url: decoded.thumbnail_data_url,
+    });
+    await this._callWorker("set-aniso-image-b", {
+      side: sideKey,
+      width: decoded.width,
+      height: decoded.height,
+      filename,
+      data: decoded.data,
+      bytes: rawBytes,
+    });
+    return {
+      ok: true,
+      side: sideKey,
       filename,
       width: decoded.width,
       height: decoded.height,
