@@ -9199,9 +9199,23 @@ function renderProjectBrowserList() {
     .join("");
 }
 
-async function openProjectBrowserModal() {
+async function openProjectBrowserModal(options = {}) {
   const modal = document.getElementById("projectBrowserModal");
   if (!modal) return;
+  if (options && typeof options.tab === "string") {
+    state.projectBrowserTab = options.tab;
+    document.querySelectorAll("#projBrowserTabs .proj-tab-btn").forEach((b) => {
+      b.classList.toggle("active", (b.dataset.projTab || "all") === options.tab);
+    });
+  }
+  if (options && typeof options.folder === "string") {
+    state.projectBrowserFolder = options.folder;
+  }
+  if (options && options.clearSearch) {
+    state.projectBrowserSearch = "";
+    const searchInput = document.getElementById("projBrowserSearch");
+    if (searchInput) searchInput.value = "";
+  }
   const activeBackend = typeof getActiveBackend === "function" ? getActiveBackend() : null;
   const badge = document.getElementById("projBrowserStorageBadge");
   if (badge) {
@@ -11042,6 +11056,12 @@ function bindEvents() {
   const btnOpenProjects = document.getElementById("btnOpenProjects");
   if (btnOpenProjects) {
     btnOpenProjects.addEventListener("click", () => openProjectBrowserModal());
+  }
+  const btnOpenExamples = document.getElementById("btnOpenExamples");
+  if (btnOpenExamples) {
+    btnOpenExamples.addEventListener("click", () =>
+      openProjectBrowserModal({ tab: "examples", folder: "__ALL__", clearSearch: true })
+    );
   }
   const btnSaveProjectNow = document.getElementById("btnSaveProjectNow");
   if (btnSaveProjectNow) {
@@ -14189,6 +14209,11 @@ function applyBackendCapabilitiesUI(activeBackend) {
   const rotaryLink = document.querySelector('.mode-nav a[href*="rotary"]');
   if (rotaryLink) {
     rotaryLink.style.display = !caps.hasMonitor || isWeb ? "none" : "";
+  }
+
+  const btnOpenExamples = document.getElementById("btnOpenExamples");
+  if (btnOpenExamples) {
+    btnOpenExamples.style.display = isWeb ? "" : "none";
   }
 
   const storageBadge = document.getElementById("projBrowserStorageBadge");
