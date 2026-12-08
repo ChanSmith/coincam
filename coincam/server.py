@@ -2755,11 +2755,16 @@ async def import_project(file: UploadFile = File(...)) -> Dict:
 # ---------------------------------------------------------------------------
 
 
+DEFAULT_INITIAL_EXAMPLE_ID = "example_snowflake_sparkle"
+
+
 def _hydrate_project_into_session(
     proj: CoinProject,
     assets_manifest: Dict[str, Any],
+    session: Optional[WorkspaceSession] = None,
 ) -> None:
-    """Load a project and its stored relief/overlay assets into active SESSION and reset CAM caches."""
+    """Load a project and its stored relief/overlay assets into active session and reset CAM caches."""
+    target_session = SESSION if session is None else session
     _migrate_project_face_top(proj)
     new_assets: Dict[str, UploadedAsset] = {}
     for side, info in (assets_manifest.get("relief") or {}).items():
@@ -2839,8 +2844,8 @@ def _hydrate_project_into_session(
             height=int(ah),
         )
 
-    with SESSION._lock:
-        lib_tools = SESSION.get_library_tools()
+    with target_session._lock:
+        lib_tools = target_session.get_library_tools()
         default_map = {d.id: d for d in build_default_tools()}
         enrich_map = {**default_map, **{t.id: t for t in lib_tools}}
         proj.tools = merge_tools_with_library(
@@ -2849,14 +2854,45 @@ def _hydrate_project_into_session(
         _ensure_tool_categories(proj.tools)
         _migrate_project_chamfer_rim(proj)
 
-        SESSION.project = proj
-        SESSION.active_project_id = proj.project_id
-        SESSION.assets = new_assets
-        SESSION.overlay_images = new_overlays
-        SESSION.aniso_images = new_aniso
-        SESSION.invalidate_side_cache("both")
-        SESSION._save_persisted_session(sync_tools_library=True, sync_assets=True)
-        SESSION._library_assets_dirty = False
+        target_session.project = proj
+        target_session.active_project_id = proj.project_id
+        target_session.assets = new_assets
+        target_session.overlay_images = new_overlays
+        target_session.aniso_images = new_aniso
+        target_session.invalidate_side_cache("both")
+        target_session._save_persisted_session(sync_tools_library=True, sync_assets=True)
+        target_session._library_assets_dirty = False
+
+
+def initialize_fresh_session_from_example(
+    session: WorkspaceSession,
+    store: ProjectStore,
+    example_id: str = DEFAULT_INITIAL_EXAMPLE_ID,
+) -> bool:
+    """
+    On fresh server startup (no persisted cache project.json AND no user projects in projects/),
+    hydrate `session` with the default built-in showcase example.
+    Existing users with cached sessions or saved projects are 100% unaffected.
+    """
+    if (session.cache_dir / "project.json").exists():
+        return False
+    try:
+        if store.list_projects(include_examples=False):
+            return False
+        if not store.is_example_project(example_id):
+            return False
+        proj, assets_manifest = store.load_example_project(example_id)
+        _hydrate_project_into_session(proj, assets_manifest, session=session)
+        return True
+    except Exception:
+        return False
+
+
+if not _is_test_environment() or _env_projects_dir:
+    try:
+        initialize_fresh_session_from_example(SESSION, project_store)
+    except Exception:
+        pass
 
 
 def _collect_session_active_assets_locked() -> Dict[str, Any]:

@@ -126,6 +126,29 @@
         "overlay_images": {},
         "aniso_images": {}
       }
+    },
+    {
+      "id": "example_snowflake_sparkle",
+      "name": "Snowflake Sparkle Field",
+      "folder": "Examples/Anisotropic",
+      "is_template": true,
+      "is_example": true,
+      "template_description": "Center anisotropic snowflake crystal surrounded by a field of background snowflakes with per-island randomized groove orientations so each flake catches the light independently.",
+      "blank_diameter_mm": 40.0,
+      "source_types": {
+        "obverse": "heightmap",
+        "reverse": "procedural"
+      },
+      "project_path": "example_snowflake_sparkle/project.json",
+      "assets": {
+        "relief": {
+          "obverse": "assets/snowflake_single.png"
+        },
+        "overlay_images": {
+          "obverse:ov_1": "assets/snowflake_tile.png"
+        },
+        "aniso_images": {}
+      }
     }
   ]
 }

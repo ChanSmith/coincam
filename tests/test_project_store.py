@@ -1002,3 +1002,82 @@ def test_duplicate_project_preserves_exact_name_without_copy_suffix(tmp_path: Pa
     ex_proj, _ = store.load_example_project("example_snowflake_flip")
     assert ex_dup["name"] == ex_proj.name
 
+
+def test_example_snowflake_sparkle_loads_and_fresh_server_startup_defaults(tmp_path: Path):
+    """Verify real static/examples/example_snowflake_sparkle loads cleanly and is used only on fresh startup."""
+    real_examples_dir = Path(__file__).resolve().parent.parent / "static" / "examples"
+    store = ProjectStore(projects_dir=tmp_path / "projects", examples_dir=real_examples_dir)
+
+    assert store.is_example_project("example_snowflake_sparkle")
+    proj, assets = store.load_example_project("example_snowflake_sparkle")
+    assert proj.project_id == "example_snowflake_sparkle"
+    assert proj.is_example is True
+    assert proj.is_template is True
+    assert proj.folder == "Examples/Anisotropic"
+    assert proj.blank.two_sided is False
+    assert proj.obverse.surface_mode == "anisotropic"
+    assert proj.obverse.source_type == "heightmap"
+    assert proj.obverse.source_filename == "snowflake_single.png"
+    assert proj.obverse.aniso_mapping_mode == "direct_angle"
+    assert proj.obverse.aniso_angle_max_deg == 90.0
+    assert proj.obverse.add_coin_rim is False
+    assert len(proj.obverse.func_overlays) == 1
+    ov = proj.obverse.func_overlays[0]
+    assert ov.id == "ov_1"
+    assert ov.source_type == "image"
+    assert ov.image_filename == "snowflake_tile.png"
+    assert ov.blend == "anisotropic"
+    assert ov.mask_mode == "field_only"
+    assert ov.aniso_island_random_enabled is True
+    assert ov.aniso_island_mode == "offset"
+    assert ov.aniso_island_threshold == 0.12
+    assert ov.aniso_island_seed == 999999
+
+    aniso_ops = [op for op in proj.operations_obverse if op.strategy == "anisotropic_engrave"]
+    assert len(aniso_ops) == 2
+    assert aniso_ops[0].aniso_region_mask == "model_only"
+    assert aniso_ops[1].aniso_region_mask == "field_only"
+    assert aniso_ops[1].aniso_skip_dark_bg is True
+    assert aniso_ops[1].aniso_dark_threshold == 0.12
+
+    assert "obverse" in assets["relief"]
+    assert Path(assets["relief"]["obverse"]["path"]).name == "snowflake_single.png"
+    assert "obverse:ov_1" in assets["overlay_images"]
+    assert Path(assets["overlay_images"]["obverse:ov_1"]["path"]).name == "snowflake_tile.png"
+
+    # 1) Fresh startup (no cache project.json, no user projects) -> hydrates example_snowflake_sparkle
+    fresh_cache = tmp_path / "fresh_cache"
+    fresh_session = server.WorkspaceSession(cache_dir=fresh_cache, persist=True)
+    loaded = server.initialize_fresh_session_from_example(fresh_session, store)
+    assert loaded is True
+    assert fresh_session.active_project_id == "example_snowflake_sparkle"
+    assert fresh_session.project.project_id == "example_snowflake_sparkle"
+    assert "obverse" in fresh_session.assets
+    assert fresh_session.assets["obverse"].filename == "snowflake_single.png"
+    assert "obverse:ov_1" in fresh_session.overlay_images
+    assert fresh_session.overlay_images["obverse:ov_1"].filename == "snowflake_tile.png"
+
+    # 2) Existing cache project.json -> must NOT overwrite
+    existing_cache = tmp_path / "existing_cache"
+    existing_cache.mkdir()
+    custom_proj = server.build_default_project()
+    custom_proj.name = "Existing Cached Coin"
+    (existing_cache / "project.json").write_text(custom_proj.model_dump_json(), encoding="utf-8")
+    cached_session = server.WorkspaceSession(cache_dir=existing_cache, persist=True)
+    assert server.initialize_fresh_session_from_example(cached_session, store) is False
+    assert cached_session.project.name == "Existing Cached Coin"
+
+    # 3) Existing user project in projects/ (even with empty cache) -> must NOT overwrite
+    store.save_project(CoinProject(name="Existing User Project"))
+    empty_cache2 = tmp_path / "empty_cache2"
+    user_session = server.WorkspaceSession(cache_dir=empty_cache2, persist=True)
+    assert server.initialize_fresh_session_from_example(user_session, store) is False
+    assert user_session.active_project_id != "example_snowflake_sparkle"
+
+    # 4) Missing example manifest -> falls back gracefully to default project
+    empty_store = ProjectStore(projects_dir=tmp_path / "projects_empty", examples_dir=tmp_path / "no_examples")
+    fallback_session = server.WorkspaceSession(cache_dir=tmp_path / "fallback_cache", persist=True)
+    assert server.initialize_fresh_session_from_example(fallback_session, empty_store) is False
+    assert fallback_session.project.obverse.source_type == "procedural"
+
+

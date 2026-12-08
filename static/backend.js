@@ -1859,6 +1859,24 @@ export class WasmCamBackend {
     const savedTools = await this._idbGet(IDB_STORE_KV, KV_TOOLS_KEY);
 
     if (!project) {
+      let existingProjects = [];
+      try {
+        existingProjects = await this._idbGetAll(IDB_STORE_PROJECTS);
+      } catch (_) {
+        existingProjects = [];
+      }
+      if (existingProjects.length === 0) {
+        try {
+          const opened = await this.openProject("example_snowflake_sparkle");
+          if (opened?.project) {
+            project = opened.project;
+          }
+        } catch (_) {
+          // Fall back to default blank project if manifest/example is unavailable
+        }
+      }
+    }
+    if (!project) {
       try {
         project = await this._callWorker("default-project");
       } catch (_) {

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Reproducible generator for CoinCAM's 6 Built-In Showcase Examples in `static/examples/`.
+Reproducible generator for CoinCAM's 7 Built-In Showcase Examples in `static/examples/`.
 
 Usage:
     .\\.venv\\Scripts\\python.exe scripts/build_examples.py
 
 Reads source snowflake heightmaps from `snow examples/` (read-only), generates
-lightweight 1024x1024 PNG assets in `static/examples/assets/`, writes all 6
+lightweight 1024x1024 PNG assets in `static/examples/assets/`, writes all 7
 `project.json` files and `static/examples/manifest.json`, and validates every
 project and shader against CoinCAM's models and function evaluator.
 """
@@ -398,6 +398,11 @@ def _make_aniso_op(
     source: str = "side_input",
     preset: str = "sunburst",
     engrave_depth_mm: float = 0.03,
+    stepover: float = 0.06,
+    skip_dark_bg: bool = False,
+    dark_threshold: float = 0.12,
+    stitch_tol_mm: float = 0.15,
+    feed_xy: float = 450.0,
 ) -> OperationParams:
     return OperationParams(
         id=op_id,
@@ -405,7 +410,7 @@ def _make_aniso_op(
         enabled=True,
         tool_id="diamond_drag_rigid",
         strategy=StrategyType.ANISOTROPIC_ENGRAVE,
-        stepover=0.06,
+        stepover=stepover,
         max_stepdown=0.05,
         stock_to_leave_z=0.0,
         stock_to_leave_xy=0.0,
@@ -413,15 +418,18 @@ def _make_aniso_op(
         smart_multi_depth=False,
         skip_finished_areas=False,
         rpm=0,
-        feed_xy=450.0,
+        feed_xy=feed_xy,
         feed_z=150.0,
         aniso_algorithm="stripe_phasor",
         aniso_engrave_depth_mm=engrave_depth_mm,
         aniso_region_mask=region_mask,  # type: ignore[arg-type]
         aniso_field_threshold=field_threshold,
+        aniso_skip_dark_bg=skip_dark_bg,
+        aniso_dark_threshold=dark_threshold,
         aniso_clearance_mm=clearance_mm,
         aniso_source=source,  # type: ignore[arg-type]
         aniso_preset=preset,  # type: ignore[arg-type]
+        aniso_stitch_tol_mm=stitch_tol_mm,
         aniso_drape_on_relief=True,
     )
 
@@ -927,6 +935,104 @@ clamp(dome + 0.22 * rays + medallion, 0.0, 1.0)"""
         },
     })
 
+    # ------------------------------------------------------------------
+    # 7. Snowflake Sparkle Field (Center Flake + Per-Island Random Field)
+    # ------------------------------------------------------------------
+    ex7_obv = SideReliefSetup(
+        enabled=True,
+        surface_mode="anisotropic",
+        source_type="heightmap",
+        source_filename="snowflake_single.png",
+        aniso_mapping_mode="direct_angle",
+        aniso_light_azimuth_deg=90.0,
+        aniso_angle_min_deg=0.0,
+        aniso_angle_max_deg=90.0,
+        scale_pct=100.0,
+        offset_x=0.0,
+        offset_y=0.0,
+        rotate_deg=0.0,
+        relief_depth=0.8,
+        face_depth=0.12,
+        top_offset=0.125,
+        add_coin_rim=False,
+        rim_width=1.3,
+        func_overlays=[
+            OverlayLayer(
+                id="ov_1",
+                name="Sparkle Snowflake Field",
+                enabled=True,
+                source_type="image",
+                image_filename="snowflake_tile.png",
+                blend="anisotropic",
+                depth_mm=0.15,
+                mask_mode="field_only",
+                field_threshold=0.2,
+                field_feather=0.0,
+                scale_pct=100.0,
+                tile_input=False,
+                aniso_island_random_enabled=True,
+                aniso_island_mode="offset",
+                aniso_island_threshold=0.12,
+                aniso_island_seed=999999,
+            )
+        ],
+    )
+    ex7_ops = [
+        _make_face_op("obv"),
+        _make_aniso_op(
+            op_id="obv_op1_aniso_center",
+            name="Anisotropic Engrave (Center Flake)",
+            region_mask="model_only",
+            field_threshold=0.08,
+            clearance_mm=0.0,
+            source="side_input",
+            engrave_depth_mm=0.05,
+            stepover=0.05,
+            skip_dark_bg=False,
+            dark_threshold=0.12,
+            stitch_tol_mm=0.08,
+            feed_xy=750.0,
+        ),
+        _make_aniso_op(
+            op_id="obv_op2_aniso_field",
+            name="Anisotropic Engrave (Sparkle Field)",
+            region_mask="field_only",
+            field_threshold=0.11,
+            clearance_mm=0.0,
+            source="side_input",
+            engrave_depth_mm=0.05,
+            stepover=0.05,
+            skip_dark_bg=True,
+            dark_threshold=0.12,
+            stitch_tol_mm=0.08,
+            feed_xy=450.0,
+        ),
+    ]
+    ex7 = CoinProject(
+        name="Snowflake Sparkle Field",
+        project_id="example_snowflake_sparkle",
+        is_template=True,
+        template_description="Center anisotropic snowflake crystal surrounded by a field of background snowflakes with per-island randomized groove orientations so each flake catches the light independently.",
+        sync_common_relief=False,
+        sync_operations=False,
+        blank=_base_blank(),
+        obverse=ex7_obv,
+        reverse=_default_reverse(),
+        tools=tools,
+        operations_obverse=ex7_ops,
+        operations_reverse=rev_ops,
+    )
+    specs.append({
+        "id": "example_snowflake_sparkle",
+        "folder": "Examples/Anisotropic",
+        "project": ex7,
+        "assets": {
+            "relief": {"obverse": "assets/snowflake_single.png"},
+            "overlay_images": {"obverse:ov_1": "assets/snowflake_tile.png"},
+            "aniso_images": {},
+        },
+    })
+
     return specs
 
 
@@ -1001,7 +1107,7 @@ def main() -> int:
         bold=True,
     )
 
-    print("2) Building and validating 6 showcase projects ...")
+    print("2) Building and validating 7 showcase projects ...")
     specs = build_all_examples()
     manifest_entries: List[Dict[str, Any]] = []
 
