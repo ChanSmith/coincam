@@ -84,7 +84,7 @@ pub enum AutoLevelMode {
 
 impl Default for AutoLevelMode {
     fn default() -> Self {
-        AutoLevelMode::InscribedG32
+        AutoLevelMode::None
     }
 }
 
@@ -460,6 +460,15 @@ fn default_aniso_flip_mode() -> String {
 fn default_0_50_f64() -> f64 {
     0.50
 }
+fn default_aniso_island_mode() -> String {
+    "offset".to_string()
+}
+fn default_0_12_f64() -> f64 {
+    0.12
+}
+fn default_42_u32() -> u32 {
+    42
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct FuncParamDef {
@@ -549,6 +558,15 @@ pub struct OverlayLayer {
     pub text_italic: bool,
     #[serde(default)]
     pub text_bevel_mm: f64,
+    // Per-Island Random Orientation (active when blend == "anisotropic")
+    #[serde(default)]
+    pub aniso_island_random_enabled: bool,
+    #[serde(default = "default_aniso_island_mode")]
+    pub aniso_island_mode: String,
+    #[serde(default = "default_0_12_f64")]
+    pub aniso_island_threshold: f64,
+    #[serde(default = "default_42_u32")]
+    pub aniso_island_seed: u32,
 }
 
 impl Default for OverlayLayer {
@@ -590,6 +608,10 @@ impl Default for OverlayLayer {
             text_bold: false,
             text_italic: false,
             text_bevel_mm: 0.0,
+            aniso_island_random_enabled: false,
+            aniso_island_mode: default_aniso_island_mode(),
+            aniso_island_threshold: 0.12,
+            aniso_island_seed: 42,
         }
     }
 }
@@ -799,6 +821,15 @@ pub struct SideReliefSetup {
     pub aniso_image_b_rotate_deg: f64,
     #[serde(default)]
     pub aniso_image_b_invert: bool,
+    // Per-Island Random Orientation fields
+    #[serde(default)]
+    pub aniso_island_random_enabled: bool,
+    #[serde(default = "default_aniso_island_mode")]
+    pub aniso_island_mode: String,
+    #[serde(default = "default_0_12_f64")]
+    pub aniso_island_threshold: f64,
+    #[serde(default = "default_42_u32")]
+    pub aniso_island_seed: u32,
 }
 
 impl SideReliefSetup {
@@ -857,6 +888,10 @@ impl SideReliefSetup {
                 tile_input: self.func_overlay_tile_input,
                 tile_mirror: self.func_overlay_tile_mirror,
                 supersample: self.func_overlay_supersample,
+                aniso_island_random_enabled: self.aniso_island_random_enabled,
+                aniso_island_mode: self.aniso_island_mode.clone(),
+                aniso_island_threshold: self.aniso_island_threshold,
+                aniso_island_seed: self.aniso_island_seed,
                 ..OverlayLayer::default()
             }]
         } else {
@@ -966,6 +1001,10 @@ impl Default for SideReliefSetup {
             aniso_image_b_offset_y: 0.0,
             aniso_image_b_rotate_deg: 0.0,
             aniso_image_b_invert: false,
+            aniso_island_random_enabled: false,
+            aniso_island_mode: default_aniso_island_mode(),
+            aniso_island_threshold: 0.12,
+            aniso_island_seed: 42,
         }
     }
 }
@@ -1065,6 +1104,12 @@ pub struct OperationParams {
     #[serde(default)]
     pub face_rim_stepover: Option<f64>,
     #[serde(default)]
+    pub face_final_stepover: Option<f64>,
+    #[serde(default)]
+    pub face_final_stepdown: Option<f64>,
+    #[serde(default)]
+    pub face_final_feed_xy: Option<f64>,
+    #[serde(default)]
     pub area_mask_enabled: bool,
     #[serde(default)]
     pub area_mask_mode: AreaMaskMode,
@@ -1139,6 +1184,10 @@ pub struct OperationParams {
     pub aniso_region_mask: String,
     #[serde(default = "default_0_08_f64")]
     pub aniso_field_threshold: f64,
+    #[serde(default)]
+    pub aniso_skip_dark_bg: bool,
+    #[serde(default = "default_0_12_f64")]
+    pub aniso_dark_threshold: f64,
     #[serde(default = "default_0_25_f64")]
     pub aniso_clearance_mm: f64,
     #[serde(default = "default_side_input")]
@@ -1187,6 +1236,9 @@ impl Default for OperationParams {
             chamfer_rim_to_edge: false,
             face_rim_mode: "single_ring".to_string(),
             face_rim_stepover: None,
+            face_final_stepover: None,
+            face_final_stepdown: None,
+            face_final_feed_xy: None,
             area_mask_enabled: false,
             area_mask_mode: AreaMaskMode::Polar,
             area_mask_r_min: None,
@@ -1224,6 +1276,8 @@ impl Default for OperationParams {
             aniso_depth_mod_mm: 0.0,
             aniso_region_mask: default_all(),
             aniso_field_threshold: 0.08,
+            aniso_skip_dark_bg: false,
+            aniso_dark_threshold: 0.12,
             aniso_clearance_mm: 0.25,
             aniso_source: default_side_input(),
             aniso_preset: default_sunburst(),
@@ -1327,7 +1381,7 @@ pub struct AutoLevelConfig {
 impl Default for AutoLevelConfig {
     fn default() -> Self {
         Self {
-            mode: AutoLevelMode::InscribedG32,
+            mode: AutoLevelMode::None,
             edge_margin: 1.5,
             g32_grid_points: 5,
             probe_rings: 2,

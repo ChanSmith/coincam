@@ -12627,3 +12627,240 @@ def test_image_upload_and_reset_default_scale_100():
     assert r_rst.status_code == 200
     assert r_rst.json()["project"]["obverse"]["scale_pct"] == pytest.approx(100.0)
     assert r_rst.json()["project"]["reverse"]["scale_pct"] == pytest.approx(100.0)
+
+
+def test_face_top_final_stepover_multi_level():
+    """Verify Face Top uses normal stepover on intermediate Z levels and face_final_stepover on the final Z level."""
+    from coincam.geometry import build_target_surface_z, create_coin_grid
+    from coincam.models import BlankSetup, OperationParams, SideReliefSetup, StrategyType
+    from coincam.server import _compute_op_calc_sig
+    from coincam.toolpath import plan_operation
+
+    proj = build_default_project()
+    tool = next(t for t in proj.tools if t.tool_type.value == "flat")
+    blank = BlankSetup(diameter=30.0, thickness=3.0, rim_margin=0.0, grid_resolution=0.25)
+    grid = create_coin_grid(blank)
+    norm = np.zeros(grid.shape, dtype=np.float32)
+    side = SideReliefSetup(
+        face_depth=0.20,
+        top_offset=0.0,
+        relief_depth=0.5,
+        add_coin_rim=True,
+        rim_width=1.5,
+    )
+    target_z = build_target_surface_z(norm, grid, side)
+    initial_stock = np.zeros(grid.shape, dtype=np.float32)
+
+    def _make_op(final_step):
+        return OperationParams(
+            id="obv_face_final_test",
+            name="Face Top",
+            enabled=True,
+            tool_id=tool.id,
+            strategy=StrategyType.FACE_TOP,
+            stepover=1.25,
+            max_stepdown=0.05,
+            face_rim_mode="single_ring",
+            face_rim_stepover=None,
+            face_final_stepover=final_step,
+        )
+
+    def _dist_by_level(moves):
+        targets = [-0.05, -0.10, -0.15, -0.20]
+        sums = [0.0] * len(targets)
+        prev = None
+        for m in moves:
+            if prev is not None and m.kind == "cut" and abs(m.z - prev[2]) < 1e-3:
+                d = float(np.hypot(m.x - prev[0], m.y - prev[1]))
+                for idx, zt in enumerate(targets):
+                    if abs(m.z - zt) < 0.008:
+                        sums[idx] += d
+                        break
+            prev = (m.x, m.y, m.z)
+        return sums
+
+    op_fine = _make_op(0.15)
+    op_same = _make_op(None)
+
+    # Cache signature must include face_final_stepover
+    sig_fine = _compute_op_calc_sig(op_fine, tool, blank)
+    sig_same = _compute_op_calc_sig(op_same, tool, blank)
+    assert sig_fine != sig_same
+
+    res_fine = plan_operation(
+        op=op_fine,
+        tool=tool,
+        target_z=target_z,
+        current_stock_z=initial_stock,
+        grid=grid,
+        blank=blank,
+        face_depth=side.face_depth,
+        side_setup=side,
+    )
+    res_same = plan_operation(
+        op=op_same,
+        tool=tool,
+        target_z=target_z,
+        current_stock_z=initial_stock,
+        grid=grid,
+        blank=blank,
+        face_depth=side.face_depth,
+        side_setup=side,
+    )
+
+    d_fine = _dist_by_level(res_fine.moves)
+    d_same = _dist_by_level(res_same.moves)
+
+    for i in range(3):
+        assert d_fine[i] > 100.0
+        assert d_fine[i] == pytest.approx(d_same[i], abs=1e-2)
+
+    avg_inter = sum(d_fine[:3]) / 3.0
+    assert d_fine[3] > avg_inter * 4.0
+    assert d_same[3] == pytest.approx(d_same[0], abs=1e-2)
+
+    # Stock stamping must reach -0.20 cleanly across the interior
+    interior = grid.radius_map <= 12.0
+    assert float(np.max(np.abs(res_fine.stock_after[interior] + 0.20))) < 0.01
+
+
+def test_face_top_final_stepdown_and_feed_xy():
+    """Verify Face Top face_final_stepdown Z-level scheduling and face_final_feed_xy G-code/time wiring."""
+    from coincam.gcode import export_side_gcode
+    from coincam.geometry import build_target_surface_z, create_coin_grid
+    from coincam.models import BlankSetup, OperationParams, SideReliefSetup, StrategyType
+    from coincam.server import _compute_op_calc_sig
+    from coincam.toolpath import plan_operation
+
+    proj = build_default_project()
+    tool = next(t for t in proj.tools if t.tool_type.value == "flat")
+    proj.blank = BlankSetup(diameter=30.0, thickness=3.0, rim_margin=0.0, grid_resolution=0.25)
+    grid = create_coin_grid(proj.blank)
+    norm = np.zeros(grid.shape, dtype=np.float32)
+    proj.obverse = SideReliefSetup(
+        face_depth=0.20,
+        top_offset=0.0,
+        relief_depth=0.5,
+        add_coin_rim=True,
+        rim_width=1.5,
+    )
+    target_z = build_target_surface_z(norm, grid, proj.obverse)
+    initial_stock = np.zeros(grid.shape, dtype=np.float32)
+
+    def _make_op(final_sd=0.05, final_feed=600.0):
+        return OperationParams(
+            id="obv_face_final_sd_feed",
+            name="Face Top",
+            enabled=True,
+            tool_id=tool.id,
+            strategy=StrategyType.FACE_TOP,
+            stepover=1.40,
+            max_stepdown=0.10,
+            feed_xy=300.0,
+            feed_z=100.0,
+            face_rim_mode="single_ring",
+            face_rim_stepover=None,
+            face_final_stepover=0.10,
+            face_final_stepdown=final_sd,
+            face_final_feed_xy=final_feed,
+        )
+
+    op_fast = _make_op(final_sd=0.05, final_feed=600.0)
+    op_same_feed = _make_op(final_sd=0.05, final_feed=None)
+    op_uniform_sd = _make_op(final_sd=None, final_feed=600.0)
+
+    # Cache signature must include both face_final_stepdown and face_final_feed_xy
+    sig_fast = _compute_op_calc_sig(op_fast, tool, proj.blank)
+    sig_same_feed = _compute_op_calc_sig(op_same_feed, tool, proj.blank)
+    sig_uniform_sd = _compute_op_calc_sig(op_uniform_sd, tool, proj.blank)
+    assert sig_fast != sig_same_feed
+    assert sig_fast != sig_uniform_sd
+
+    res_fast = plan_operation(
+        op=op_fast,
+        tool=tool,
+        target_z=target_z,
+        current_stock_z=initial_stock,
+        grid=grid,
+        blank=proj.blank,
+        face_depth=proj.obverse.face_depth,
+        side_setup=proj.obverse,
+    )
+    res_same_feed = plan_operation(
+        op=op_same_feed,
+        tool=tool,
+        target_z=target_z,
+        current_stock_z=initial_stock,
+        grid=grid,
+        blank=proj.blank,
+        face_depth=proj.obverse.face_depth,
+        side_setup=proj.obverse,
+    )
+
+    # Exact Z levels: [-0.075, -0.150, -0.200]
+    z_levels = []
+    for m in res_fast.moves:
+        if m.kind == "cut" and m.z < -1e-4:
+            if not any(abs(z - m.z) < 1e-3 for z in z_levels):
+                z_levels.append(m.z)
+    z_levels.sort(reverse=True)
+    assert len(z_levels) == 3, f"expected 3 Z levels, got {z_levels}"
+    assert z_levels[0] == pytest.approx(-0.075, abs=1e-3)
+    assert z_levels[1] == pytest.approx(-0.150, abs=1e-3)
+    assert z_levels[2] == pytest.approx(-0.200, abs=1e-3)
+
+    # Estimated time must reflect the faster final Z feed (600 vs 300)
+    assert res_fast.stats.estimated_time_sec < res_same_feed.stats.estimated_time_sec * 0.8
+
+    # Export G-code and verify F300.0 on roughing passes (-0.075, -0.150) and F600.0 on final (-0.200)
+    proj.operations_obverse = [op_fast]
+    files = export_side_gcode(proj, "obverse", [res_fast], skip_tool_change=True)
+    assert len(files) == 1
+    gcode = files[0].content
+
+    cur_z = proj.blank.safe_z
+    cur_f = 0.0
+    rough_f300 = 0
+    final_f600 = 0
+    rough_bad = 0
+    final_bad = 0
+
+    for line in gcode.splitlines():
+        s = line.strip()
+        if s.startswith("G0 "):
+            for tok in s.split():
+                if tok.startswith("Z"):
+                    cur_z = float(tok[1:])
+            continue
+        if not s.startswith("G1 "):
+            continue
+        has_xy = False
+        for tok in s.split():
+            if tok.startswith(("X", "Y")):
+                has_xy = True
+            elif tok.startswith("Z"):
+                cur_z = float(tok[1:])
+            elif tok.startswith("F"):
+                cur_f = float(tok[1:])
+        if has_xy:
+            if abs(cur_z + 0.075) < 0.002 or abs(cur_z + 0.150) < 0.002:
+                if abs(cur_f - 300.0) < 0.5:
+                    rough_f300 += 1
+                else:
+                    rough_bad += 1
+            elif abs(cur_z + 0.200) < 0.002:
+                if abs(cur_f - 600.0) < 0.5:
+                    final_f600 += 1
+                else:
+                    final_bad += 1
+
+    assert rough_f300 > 10
+    assert final_f600 > 50
+    assert rough_bad == 0
+    assert final_bad == 0
+
+    # Stock stamping must reach -0.20 cleanly across the interior
+    interior = grid.radius_map <= 12.0
+    assert float(np.max(np.abs(res_fast.stock_after[interior] + 0.20))) < 0.01
+
+

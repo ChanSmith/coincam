@@ -4175,3 +4175,42 @@ input[type="range"] {
 .z1-probe-target-section.is-dimmed {
   opacity: 0.45;
 }
+
+/* ============================================================================
+   Z-SKIM CALIBRATION MODAL
+   ============================================================================ */
+
+.modal-z-cal {
+  max-width: 660px;
+  width: min(94vw, 660px);
+}
+
+.zcal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.zcal-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 8px;
+}
+
+.zcal-readout {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  color: #bae6fd;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.zcal-readout.is-warn {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fde68a;
+}

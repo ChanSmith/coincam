@@ -80,6 +80,15 @@ export function clear_overlay_image_for_layer(side, layer_id) {
 }
 
 /**
+ * @param {string} side
+ */
+export function clear_relief_asset(side) {
+    const ptr0 = passStringToWasm0(side, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    wasm.clear_relief_asset(ptr0, len0);
+}
+
+/**
  * @param {string} project_json
  * @param {string} side
  * @param {string | null} [op_id]
@@ -1527,12 +1536,12 @@ function __wbg_get_imports() {
             arg0.writeBuffer(arg1, arg2, arg3, arg4, arg5);
         }, arguments); },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 797, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1224, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_a62a1870ace3ce20___convert__closures_____invoke___wasm_bindgen_a62a1870ace3ce20___JsValue______true_);
             return ret;
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 840, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1266, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_a62a1870ace3ce20___convert__closures_____invoke___wasm_bindgen_a62a1870ace3ce20___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_a62a1870ace3ce20___JsError___true_);
             return ret;
         },

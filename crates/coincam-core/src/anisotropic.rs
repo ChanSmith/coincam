@@ -66,6 +66,15 @@ fn default_0_50_f64() -> f64 {
 fn default_0_08_f32() -> f32 {
     0.08
 }
+fn default_island_mode() -> String {
+    "offset".to_string()
+}
+fn default_0_12_f32() -> f32 {
+    0.12
+}
+fn default_42_u32() -> u32 {
+    42
+}
 
 /// Configuration for `compute_two_image_flip_field` (used by PyO3 & WASM JSON bindings).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -182,6 +191,14 @@ pub struct AnisoFieldConfig {
     pub relight_contrast: Option<f64>,
     #[serde(default)]
     pub radius_mm: Option<f64>,
+    #[serde(default, alias = "aniso_island_random_enabled")]
+    pub island_random_enabled: bool,
+    #[serde(default = "default_island_mode", alias = "aniso_island_mode")]
+    pub island_mode: String,
+    #[serde(default = "default_0_12_f32", alias = "aniso_island_threshold")]
+    pub island_threshold: f32,
+    #[serde(default = "default_42_u32", alias = "aniso_island_seed")]
+    pub island_seed: u32,
 }
 
 impl Default for AnisoFieldConfig {
@@ -205,6 +222,10 @@ impl Default for AnisoFieldConfig {
             relight_shininess: None,
             relight_contrast: None,
             radius_mm: None,
+            island_random_enabled: false,
+            island_mode: default_island_mode(),
+            island_threshold: 0.12,
+            island_seed: 42,
         }
     }
 }
@@ -634,7 +655,7 @@ pub fn compute_anisotropic_field(
             .collect()
     };
 
-    let theta = compute_orientation_field(
+    let mut theta = compute_orientation_field(
         &lum,
         w,
         h,
@@ -647,7 +668,151 @@ pub fn compute_anisotropic_field(
         cfg.contour_perpendicular,
     );
 
+    if cfg.island_random_enabled {
+        apply_island_random_orientation(
+            &mut theta,
+            &lum,
+            cut_mask,
+            w,
+            h,
+            res_mm,
+            cfg.island_threshold,
+            cfg.island_seed,
+            &cfg.island_mode,
+        );
+    }
+
     (theta, lum)
+}
+
+#[inline]
+fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+#[inline]
+fn hash_island_angle(seed: u32, qx: i32, qy: i32) -> f64 {
+    let mut h = splitmix64(seed as u64);
+    h = splitmix64(h ^ (qx as u32 as u64).wrapping_mul(0x9e37_79b1_85eb_ca87));
+    h = splitmix64(h ^ (qy as u32 as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f));
+    let u = ((h >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+    wrap_pi(u * PI)
+}
+
+/// Assign each 8-connected foreground island (`mask[i] != 0 && scalar[i] > threshold`)
+/// its own deterministic random groove orientation `delta_theta in [0, PI)`.
+///
+/// The random angle is derived from a splitmix64 hash of `(seed, qx, qy)` where
+/// `(qx, qy)` is the island's physical coin-centered centroid quantized to `0.5 mm`
+/// buckets, making the assignment invariant across preview, high-res toolpath, and WASM
+/// grid resolutions.
+///
+/// - `mode == "flat"`: sets every pixel in the island to `delta_theta`.
+/// - `mode == "offset"` (default): offsets every pixel by `wrap_pi(theta[i] + delta_theta)`.
+/// Background pixels (`scalar[i] <= threshold`) are left untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_island_random_orientation(
+    theta: &mut [f32],
+    scalar: &[f32],
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    res_mm: f64,
+    threshold: f32,
+    seed: u32,
+    mode: &str,
+) {
+    let n = w.saturating_mul(h);
+    if n == 0 || theta.len() < n || scalar.len() < n {
+        return;
+    }
+    let has_mask = mask.len() >= n;
+    let dx = res_mm.max(1e-6);
+    let half_w = 0.5 * (w.saturating_sub(1)) as f64;
+    let half_h = 0.5 * (h.saturating_sub(1)) as f64;
+    let is_flat = mode == "flat";
+
+    let mut visited = vec![0_u8; n];
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut component: Vec<usize> = Vec::new();
+
+    for start in 0..n {
+        if visited[start] != 0 {
+            continue;
+        }
+        if has_mask && mask[start] == 0 {
+            continue;
+        }
+        let sv = scalar[start];
+        if !sv.is_finite() || sv <= threshold {
+            continue;
+        }
+
+        visited[start] = 1;
+        queue.clear();
+        component.clear();
+        queue.push_back(start);
+
+        let mut sum_col: f64 = 0.0;
+        let mut sum_row: f64 = 0.0;
+
+        while let Some(idx) = queue.pop_front() {
+            component.push(idx);
+            let row = idx / w;
+            let col = idx - row * w;
+            sum_col += col as f64;
+            sum_row += row as f64;
+
+            let r_lo = row.saturating_sub(1);
+            let r_hi = (row + 1).min(h - 1);
+            let c_lo = col.saturating_sub(1);
+            let c_hi = (col + 1).min(w - 1);
+
+            for nr in r_lo..=r_hi {
+                let row_off = nr * w;
+                for nc in c_lo..=c_hi {
+                    let nidx = row_off + nc;
+                    if visited[nidx] != 0 {
+                        continue;
+                    }
+                    if has_mask && mask[nidx] == 0 {
+                        continue;
+                    }
+                    let nsv = scalar[nidx];
+                    if nsv.is_finite() && nsv > threshold {
+                        visited[nidx] = 1;
+                        queue.push_back(nidx);
+                    }
+                }
+            }
+        }
+
+        let count = component.len() as f64;
+        if count <= 0.0 {
+            continue;
+        }
+        let mean_col = sum_col / count;
+        let mean_row = sum_row / count;
+        let cx_mm = (mean_col - half_w) * dx;
+        let cy_mm = (half_h - mean_row) * dx;
+        let qx = (cx_mm * 2.0).round() as i32;
+        let qy = (cy_mm * 2.0).round() as i32;
+        let delta_theta = hash_island_angle(seed, qx, qy);
+
+        if is_flat {
+            let dt_f32 = delta_theta as f32;
+            for &idx in &component {
+                theta[idx] = dt_f32;
+            }
+        } else {
+            for &idx in &component {
+                theta[idx] = wrap_pi(theta[idx] as f64 + delta_theta) as f32;
+            }
+        }
+    }
 }
 
 /// Compute a two-image directional ("flip") anisotropic orientation field that reveals
@@ -2483,5 +2648,100 @@ mod tests {
         }
         assert!(has_a_cell && has_b_cell, "overlap region must interleave A and B angles");
         assert_eq!(m_i[12 * w + 12], 0);
+    }
+
+    #[test]
+    fn test_apply_island_random_orientation_modes_seed_and_resolution_invariance() {
+        // Build two spatially separated circular islands at (-5.0, 2.0) mm and (4.0, -3.0) mm
+        // on two different resolutions (dx = 0.2 mm and dx = 0.1 mm) and verify:
+        // 1. Two islands get different angles
+        // 2. Pixels within each island are consistent (exact in flat, constant delta in offset)
+        // 3. Background pixels remain untouched
+        // 4. Different seeds produce different angles
+        // 5. Coarse (dx=0.2) and fine (dx=0.1) resolutions produce the EXACT same angles per island
+        let build_scene = |res_mm: f64| -> (usize, usize, Vec<f32>, Vec<u8>, Vec<f32>) {
+            // Coin span [-10, 10] mm -> odd dimension so (w-1)/2 is exact center (0, 0)
+            let half_steps = (10.0 / res_mm).round() as usize;
+            let w = half_steps * 2 + 1;
+            let h = half_steps * 2 + 1;
+            let n = w * h;
+            let mut scalar = vec![0.02_f32; n];
+            let mask = vec![1_u8; n];
+            let mut base_theta = vec![0.25_f32; n];
+            for row in 0..h {
+                let y_mm = (half_steps as f64 - row as f64) * res_mm;
+                for col in 0..w {
+                    let x_mm = (col as f64 - half_steps as f64) * res_mm;
+                    let idx = row * w + col;
+                    let d1 = ((x_mm + 5.0).powi(2) + (y_mm - 2.0).powi(2)).sqrt();
+                    let d2 = ((x_mm - 4.0).powi(2) + (y_mm + 3.0).powi(2)).sqrt();
+                    if d1 <= 1.6 {
+                        scalar[idx] = 0.85;
+                        base_theta[idx] = wrap_pi(0.3 + 0.1 * (x_mm + 5.0)) as f32;
+                    } else if d2 <= 1.6 {
+                        scalar[idx] = 0.75;
+                        base_theta[idx] = wrap_pi(0.6 + 0.1 * (x_mm - 4.0)) as f32;
+                    }
+                }
+            }
+            (w, h, scalar, mask, base_theta)
+        };
+
+        let sample_at = |arr: &[f32], w: usize, h: usize, res_mm: f64, x_mm: f64, y_mm: f64| -> f32 {
+            let half_w = 0.5 * (w - 1) as f64;
+            let half_h = 0.5 * (h - 1) as f64;
+            let col = (x_mm / res_mm + half_w).round() as usize;
+            let row = (half_h - y_mm / res_mm).round() as usize;
+            arr[row * w + col]
+        };
+
+        // Coarse (dx = 0.2)
+        let (wc, hc, sc_c, mask_c, base_c) = build_scene(0.2);
+        let mut flat_c = base_c.clone();
+        apply_island_random_orientation(&mut flat_c, &sc_c, &mask_c, wc, hc, 0.2, 0.12, 42, "flat");
+
+        let a1_c = sample_at(&flat_c, wc, hc, 0.2, -5.0, 2.0);
+        let a1_c_edge = sample_at(&flat_c, wc, hc, 0.2, -4.4, 2.4);
+        let a2_c = sample_at(&flat_c, wc, hc, 0.2, 4.0, -3.0);
+        let a2_c_edge = sample_at(&flat_c, wc, hc, 0.2, 4.4, -2.6);
+        let bg_c = sample_at(&flat_c, wc, hc, 0.2, 0.0, 0.0);
+
+        assert!((a1_c - a1_c_edge).abs() < 1e-6, "island 1 pixels must be identical in flat mode");
+        assert!((a2_c - a2_c_edge).abs() < 1e-6, "island 2 pixels must be identical in flat mode");
+        assert!((a1_c - a2_c).abs() > 1e-2, "two islands must receive different random angles");
+        assert!((bg_c - 0.25).abs() < 1e-6, "background pixel must remain unchanged");
+
+        // Offset mode: preserves internal gradient + adds constant island delta
+        let mut off_c = base_c.clone();
+        apply_island_random_orientation(&mut off_c, &sc_c, &mask_c, wc, hc, 0.2, 0.12, 42, "offset");
+        let base_a1 = sample_at(&base_c, wc, hc, 0.2, -5.0, 2.0) as f64;
+        let off_a1 = sample_at(&off_c, wc, hc, 0.2, -5.0, 2.0) as f64;
+        let expected_off_a1 = wrap_pi(base_a1 + a1_c as f64);
+        assert!(
+            (off_a1 - expected_off_a1).abs() < 1e-5,
+            "offset mode must equal wrap_pi(base + delta_theta)"
+        );
+        assert!((sample_at(&off_c, wc, hc, 0.2, 0.0, 0.0) - 0.25).abs() < 1e-6);
+
+        // Changing seed must change orientations
+        let mut flat_seed2 = base_c.clone();
+        apply_island_random_orientation(&mut flat_seed2, &sc_c, &mask_c, wc, hc, 0.2, 0.12, 777, "flat");
+        let a1_s2 = sample_at(&flat_seed2, wc, hc, 0.2, -5.0, 2.0);
+        assert!((a1_s2 - a1_c).abs() > 1e-2, "different seed must change island angle");
+
+        // Fine (dx = 0.1): must produce EXACT same random angles for both islands!
+        let (wf, hf, sc_f, mask_f, base_f) = build_scene(0.1);
+        let mut flat_f = base_f.clone();
+        apply_island_random_orientation(&mut flat_f, &sc_f, &mask_f, wf, hf, 0.1, 0.12, 42, "flat");
+        let a1_f = sample_at(&flat_f, wf, hf, 0.1, -5.0, 2.0);
+        let a2_f = sample_at(&flat_f, wf, hf, 0.1, 4.0, -3.0);
+        assert!(
+            (a1_f - a1_c).abs() < 1e-6,
+            "island 1 angle must be resolution-invariant: coarse={a1_c}, fine={a1_f}"
+        );
+        assert!(
+            (a2_f - a2_c).abs() < 1e-6,
+            "island 2 angle must be resolution-invariant: coarse={a2_c}, fine={a2_f}"
+        );
     }
 }

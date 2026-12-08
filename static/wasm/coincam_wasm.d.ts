@@ -11,6 +11,8 @@ export function clear_overlay_image(side: string): void;
 
 export function clear_overlay_image_for_layer(side: string, layer_id: string): void;
 
+export function clear_relief_asset(side: string): void;
+
 export function compute_anisotropic_field_json(project_json: string, side: string, op_id?: string | null, asset_bytes?: Uint8Array | number[] | null, filename?: string | null): string;
 
 export function compute_anisotropic_field_wasm(scalar: Float32Array | number[], cut_mask: Uint8Array | number[], w: number, h: number, res_mm: number, relief_depth_mm: number, config_json: string): object;
@@ -90,6 +92,7 @@ export interface InitOutput {
     readonly clear_func_raster: () => void;
     readonly clear_overlay_image: (a: number, b: number) => void;
     readonly clear_overlay_image_for_layer: (a: number, b: number, c: number, d: number) => void;
+    readonly clear_relief_asset: (a: number, b: number) => void;
     readonly compute_anisotropic_field_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
     readonly compute_anisotropic_field_wasm: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
     readonly compute_engine: () => [number, number];

@@ -511,6 +511,8 @@ def _emit_operation_block(
 
     if need_swap:
         lines.append(f"T{tool.tool_number} M6")
+    elif not emit_tool_change and first_op:
+        lines.append("; M6 SKIPPED (Tool already loaded & Z-calibrated)")
 
     if post.use_air_assist and is_initial_entry:
         lines.append("M7")
@@ -649,6 +651,7 @@ def export_side_gcode(
     z_offset_mm: float = 0.0,
     include_coincam_tags: Optional[bool] = None,
     suppress_probing: bool = False,
+    skip_tool_change: bool = False,
 ) -> List[GeneratedGcodeFile]:
     """
     Post-process computed `op_results` for `side` into Makera Z1 `.nc` G-code file(s),
@@ -785,6 +788,14 @@ def export_side_gcode(
         else bool(include_coincam_tags)
     )
 
+    distinct_tool_numbers = {int(t.tool_number) for _, t, _, _ in prepared_blocks}
+    effective_skip_m6 = bool(skip_tool_change) and len(distinct_tool_numbers) == 1
+    skip_m6_ignored_multi_tool = bool(skip_tool_change) and len(distinct_tool_numbers) > 1
+    if effective_skip_m6:
+        combined_summary = f"M6 Skipped (Tool already loaded) · {combined_summary}"
+    elif skip_m6_ignored_multi_tool:
+        combined_summary = f"M6 Skip ignored (multi-tool export: {len(distinct_tool_numbers)} tools) · {combined_summary}"
+
     thumbnail_lines: List[str] = (
         _build_thumbnail_gcode_lines(project, side, effective_results, thumbnail_png_b64)
         if prepared_blocks
@@ -824,9 +835,13 @@ def export_side_gcode(
         hdr.append("G90 G21 G54")
         if include_probing and not suppress_probing:
             if first_tool_for_probing is not None:
-                hdr.append(f"; Initial tool calibration before probing: T{first_tool_for_probing.tool_number}")
-                hdr.append(f"T{first_tool_for_probing.tool_number} M6")
-                hdr.append("G53 G0 Z-1.0000")
+                if effective_skip_m6:
+                    hdr.append("; M6 SKIPPED (Tool already loaded & Z-calibrated)")
+                    hdr.append("G53 G0 Z-1.0000")
+                else:
+                    hdr.append(f"; Initial tool calibration before probing: T{first_tool_for_probing.tool_number}")
+                    hdr.append(f"T{first_tool_for_probing.tool_number} M6")
+                    hdr.append("G53 G0 Z-1.0000")
             if effective_z_probe:
                 hdr.extend(z_probe_lines)
             hdr.extend(al_header_lines)
@@ -842,6 +857,10 @@ def export_side_gcode(
                 hdr.extend(al_header_lines)
             else:
                 hdr.append("; Retaining active G32 leveling mesh from Operation 1")
+        if skip_m6_ignored_multi_tool:
+            hdr.append(
+                f"; WARNING: skip_tool_change ignored because {len(distinct_tool_numbers)} distinct tools are exported"
+            )
         return hdr
 
     def make_footer() -> List[str]:
@@ -894,7 +913,7 @@ def export_side_gcode(
                 moves,
                 project.blank,
                 project.post,
-                emit_tool_change=True,
+                emit_tool_change=(not effective_skip_m6),
                 current_tool_num=curr_t,
                 is_first_op_in_file=(op_idx == 0),
                 prev_z=effective_safe_z if op_idx > 0 else None,
@@ -943,7 +962,7 @@ def export_side_gcode(
                 moves,
                 project.blank,
                 project.post,
-                emit_tool_change=True,
+                emit_tool_change=(not effective_skip_m6),
                 current_tool_num=initial_curr_t,
                 is_first_op_in_file=True,
                 prev_z=None,
@@ -1493,3 +1512,352 @@ def parse_coincam_nc_file(nc_text: str) -> ParsedNcFile:
             "This .nc file contains baked 3D Circular Surface Warp (TPS) Z offsets; imported Z heights and simulated stock include the warped surface compensation."
         )
     return result
+
+
+def compute_z_calibration_steps(
+    project: CoinProject,
+    side: Literal["obverse", "reverse"] = "obverse",
+    ref_surface: Literal["flat_field", "rim"] = "flat_field",
+    start_offset_mm: float = 0.05,
+    end_offset_mm: float = -0.05,
+    step_mm: float = 0.01,
+    zero_at_post_facing_rim: bool = False,
+) -> Dict[str, Any]:
+    """Compute reference Z, rim shift, and step list for a Z-Skim Calibration pass."""
+    side_setup = project.obverse if side == "obverse" else project.reverse
+    face_depth = float(side_setup.face_depth)
+    top_offset = float(side_setup.top_offset)
+    is_proud_rim = (
+        bool(side_setup.add_coin_rim)
+        and float(side_setup.rim_width) > 0.0
+        and top_offset > 0.0
+    )
+
+    if ref_surface == "rim":
+        ref_z_nominal = -face_depth
+    else:
+        ref_z_nominal = -(face_depth + top_offset) if is_proud_rim else -face_depth
+
+    rim_z_shift = face_depth if (zero_at_post_facing_rim and face_depth > 0.0) else 0.0
+    ref_z = round(ref_z_nominal + rim_z_shift, 6)
+
+    start_off = max(-1.0, min(2.0, float(start_offset_mm)))
+    end_off = max(-1.0, min(2.0, float(end_offset_mm)))
+    step = max(0.001, min(0.5, float(step_mm)))
+
+    span = abs(start_off - end_off)
+    n_intervals = int(math.floor(span / step + 1e-9))
+    if n_intervals > 500:
+        raise ValueError(
+            f"Z-Skim Calibration step count ({n_intervals + 1}) exceeds maximum of 501 steps. "
+            f"Narrow the offset range or increase step_mm."
+        )
+    direction = -1.0 if start_off >= end_off else 1.0
+    offsets: List[float] = [round(start_off + direction * i * step, 6) for i in range(n_intervals + 1)]
+    if abs(offsets[-1] - end_off) > 1e-6:
+        offsets.append(round(end_off, 6))
+
+    steps = [
+        {
+            "index": idx + 1,
+            "offset_mm": off,
+            "z_mm": round(ref_z + off, 6),
+        }
+        for idx, off in enumerate(offsets)
+    ]
+    return {
+        "ref_surface": ref_surface,
+        "is_proud_rim": is_proud_rim,
+        "ref_z_nominal_mm": round(ref_z_nominal, 6),
+        "rim_z_shift_mm": round(rim_z_shift, 6),
+        "ref_z_mm": ref_z,
+        "step_mm": step,
+        "steps": steps,
+    }
+
+
+def _select_z_calibration_tool(
+    project: CoinProject,
+    side: Literal["obverse", "reverse"],
+    tool_id: Optional[str],
+) -> Tuple[ToolDefinition, Optional[OperationParams]]:
+    """Resolve the requested tool (or pick a sensible finish/face endmill) and matching op."""
+    ops_cfg = project.operations_obverse if side == "obverse" else project.operations_reverse
+    tool_map: Dict[str, ToolDefinition] = {t.id: t for t in project.tools}
+    if not project.tools:
+        raise ValueError("Project has no tools defined.")
+
+    tool: Optional[ToolDefinition] = tool_map.get(tool_id) if tool_id else None
+    matched_op: Optional[OperationParams] = None
+
+    if tool is not None:
+        for op in ops_cfg:
+            if op.tool_id == tool.id:
+                matched_op = op
+                break
+        return tool, matched_op
+
+    # Default: first enabled finish/face op's tool, or first finish/face tool, or first tool
+    for op in ops_cfg:
+        if op.enabled and op.tool_id in tool_map:
+            strat = getattr(op.strategy, "value", str(op.strategy)).lower()
+            if any(k in strat for k in ("finish", "face", "skim")):
+                return tool_map[op.tool_id], op
+    for op in ops_cfg:
+        if op.enabled and op.tool_id in tool_map:
+            return tool_map[op.tool_id], op
+    for t in project.tools:
+        if t.tool_type in (ToolType.FLAT, ToolType.BALL, ToolType.TAPERED_BALL):
+            return t, None
+    return project.tools[0], None
+
+
+def generate_z_calibration_gcode(
+    project: CoinProject,
+    side: Literal["obverse", "reverse"] = "obverse",
+    tool_id: Optional[str] = None,
+    patch_x_mm: float = 0.0,
+    patch_y_mm: float = 0.0,
+    patch_diameter_mm: float = 4.0,
+    ref_surface: Literal["flat_field", "rim"] = "flat_field",
+    start_offset_mm: float = 0.05,
+    end_offset_mm: float = -0.05,
+    step_mm: float = 0.01,
+    pause_mode: Literal["m0", "dwell"] = "m0",
+    zero_at_post_facing_rim: bool = False,
+    skip_tool_change: bool = False,
+    rpm_override: Optional[int] = None,
+    feed_xy_override: Optional[float] = None,
+    feed_z_override: Optional[float] = None,
+    stepover_override: Optional[float] = None,
+) -> GeneratedGcodeFile:
+    """
+    Generate a Makera Z1 Z-Skim Calibration `.nc` file that cuts tiny stepped concentric/spiral
+    skim patches from `start_offset_mm` down to `end_offset_mm` by `step_mm` (min 0.001 mm),
+    pausing after each step (`M0` or `G4 P5`) so the operator can inspect and dial in exact
+    sub-0.01 mm finishing Z offset before running a full-area cleanup pass.
+    """
+    tool, matched_op = _select_z_calibration_tool(project, side, tool_id)
+    plan = compute_z_calibration_steps(
+        project=project,
+        side=side,
+        ref_surface=ref_surface,
+        start_offset_mm=start_offset_mm,
+        end_offset_mm=end_offset_mm,
+        step_mm=step_mm,
+        zero_at_post_facing_rim=zero_at_post_facing_rim,
+    )
+    steps: List[Dict[str, float]] = plan["steps"]
+    rim_z_shift = float(plan["rim_z_shift_mm"])
+    ref_z = float(plan["ref_z_mm"])
+    eff_step = float(plan["step_mm"])
+
+    patch_x = float(patch_x_mm)
+    patch_y = float(patch_y_mm)
+    patch_diam = max(1.0, min(15.0, float(patch_diameter_mm)))
+    patch_r = 0.5 * patch_diam
+
+    is_diamond_drag = tool.tool_type == ToolType.DIAMOND_DRAG
+    if rpm_override is not None:
+        rpm = max(0, int(rpm_override))
+    elif is_diamond_drag:
+        rpm = 0
+    elif matched_op is not None:
+        rpm = max(0, int(matched_op.rpm))
+    else:
+        rpm = max(0, int(getattr(tool, "default_rpm", 16000) or 16000))
+
+    if feed_xy_override is not None and float(feed_xy_override) > 0:
+        feed_xy = float(feed_xy_override)
+    elif matched_op is not None and float(matched_op.feed_xy) > 0:
+        feed_xy = float(matched_op.feed_xy)
+    else:
+        feed_xy = float(getattr(tool, "default_feed_xy", 240.0) or 240.0)
+
+    if feed_z_override is not None and float(feed_z_override) > 0:
+        feed_z = float(feed_z_override)
+    elif matched_op is not None and float(matched_op.feed_z) > 0:
+        feed_z = float(matched_op.feed_z)
+    else:
+        feed_z = float(getattr(tool, "default_feed_z", 80.0) or 80.0)
+
+    eff_tool_d = (
+        float(tool.tip_diameter)
+        if tool.tool_type in (ToolType.V_ENGRAVE, ToolType.TAPERED_BALL, ToolType.DIAMOND_DRAG)
+        and float(tool.tip_diameter) > 0.0
+        else float(tool.diameter)
+    )
+    eff_tool_d = max(0.05, eff_tool_d)
+
+    if stepover_override is not None and float(stepover_override) > 0:
+        stepover = float(stepover_override)
+    elif matched_op is not None and float(matched_op.stepover) > 0:
+        stepover = min(float(matched_op.stepover), max(0.05, 0.5 * eff_tool_d))
+    else:
+        stepover = max(0.05, min(0.45 * eff_tool_d, 0.5))
+
+    max_center_r = max(0.0, patch_r - 0.5 * eff_tool_d)
+    effective_safe_z = max(0.5, float(project.blank.safe_z) + rim_z_shift)
+
+    # Build spiral XY points once (reused for every calibration step)
+    spiral_pts: List[Tuple[float, float]] = []
+    if max_center_r < 0.05:
+        tiny_r = min(0.05, 0.25 * patch_r)
+        segs = 16
+        for k in range(segs + 1):
+            ang = 2.0 * math.pi * (k / segs)
+            spiral_pts.append((patch_x + tiny_r * math.cos(ang), patch_y + tiny_r * math.sin(ang)))
+    else:
+        # Archimedean spiral outward from center to max_center_r, then clean perimeter circle
+        n_turns = max(1.0, max_center_r / max(0.02, stepover))
+        theta_end = 2.0 * math.pi * n_turns
+        segs_per_turn = 24
+        total_segs = max(24, int(math.ceil(n_turns * segs_per_turn)))
+        for k in range(1, total_segs + 1):
+            t = k / total_segs
+            theta = t * theta_end
+            r = t * max_center_r
+            spiral_pts.append((patch_x + r * math.cos(theta), patch_y + r * math.sin(theta)))
+        # Clean perimeter ring at r = max_center_r
+        ring_segs = 32
+        start_ang = theta_end
+        for k in range(1, ring_segs + 1):
+            ang = start_ang + 2.0 * math.pi * (k / ring_segs)
+            spiral_pts.append((patch_x + max_center_r * math.cos(ang), patch_y + max_center_r * math.sin(ang)))
+
+    # Estimate cut time for ;@MKR|TIME
+    cut_len_per_step = 0.0
+    px_prev, py_prev = patch_x, patch_y
+    for sx, sy in spiral_pts:
+        cut_len_per_step += math.hypot(sx - px_prev, sy - py_prev)
+        px_prev, py_prev = sx, sy
+    est_sec = len(steps) * (
+        (cut_len_per_step / max(1.0, feed_xy)) * 60.0
+        + (abs(effective_safe_z - ref_z) / max(1.0, feed_z)) * 60.0
+        + (5.0 if pause_mode == "dwell" else 2.0)
+    )
+
+    clean_tool_name = _sanitize_mkr_text(tool.name)
+    mat_group, mat_name = _format_mkr_material(project.blank)
+    d_str = _fmt_mkr_num(project.blank.diameter)
+    h_str = _fmt_mkr_num(project.blank.thickness)
+    z_orig_str = _fmt_mkr_num(0.5 * float(project.blank.thickness))
+
+    lines: List[str] = [
+        ";@MKR|BEGIN",
+        ";@MKR|SCHEMA|v=1.0.0",
+        ";@MKR|MACHINE|id=Z1|name=Makera Z1",
+        f";@MKR|MATERIAL|id=|name3=other|name1={mat_group}|name2={mat_name}",
+        f";@MKR|STOCK|id=cuboid|length={d_str}|width={d_str}|height={h_str}|diameter={d_str}",
+        f";@MKR|ORIGIN|id=2|type_name=topCenter|x=0|y=0|z={z_orig_str}",
+        ";@MKR|CAM|id=MakeraStudio|name=MakeraStudio|v=0.1.3.0",
+        ";@MKR|UNIT|value=mm",
+        ";@MKR|MAXFEEDRATE|value=1200",
+        _format_mkr_tool_line(tool),
+        f";@MKR|TIME|seconds={est_sec:.2f}",
+        f";@MKR|TOOLPATH|number=1|tool_number={int(tool.tool_number)}|name=[T{int(tool.tool_number)}]Z-Skim Calibration",
+        ";@MKR|END",
+    ]
+
+    if zero_at_post_facing_rim and rim_z_shift > 0.0:
+        origin_note = f"Post-Facing Rim Top (Z=0 shifted +{rim_z_shift:.4f}mm from un-faced stock top)"
+    elif zero_at_post_facing_rim:
+        origin_note = "Post-facing rim Z=0 enabled (face_depth=0.0000mm, no shift)"
+    else:
+        origin_note = "Center Top X0 Y0 Z0"
+
+    lines.extend(
+        [
+            f"; Program  : {project.name} - {side.upper()} Z-Skim Calibration",
+            "; Generator: CoinCAM for Makera Z1 - Z-Skim Calibration Pass",
+            f"; Blank    : Circular D={project.blank.diameter:.2f}mm, Thickness={project.blank.thickness:.2f}mm, Origin={origin_note}",
+            f"; Tool Req : T{int(tool.tool_number)}: {clean_tool_name} (D={tool.diameter}mm)",
+            f"; Patch    : Center=({patch_x:.3f}, {patch_y:.3f})mm, D={patch_diam:.2f}mm, Ref={ref_surface} (Z={ref_z:.4f}mm)",
+            f"; Steps    : {len(steps)} steps ({steps[0]['offset_mm']:+.4f} -> {steps[-1]['offset_mm']:+.4f}mm by {eff_step:.4f}mm), Pause={pause_mode.upper()}",
+            "",
+            "G90 G21 G54",
+        ]
+    )
+
+    if project.autolevel.mode == AutoLevelMode.NONE:
+        lines.append("M370 ; Clear active bed-leveling mesh")
+
+    lines.append(";@MKR|TOOLPATH_START|toolpath_number=1")
+    lines.append("")
+    lines.append(f"; T{int(tool.tool_number)}-{clean_tool_name}")
+    lines.append("; Operation: Z-Skim Calibration")
+    lines.append("")
+
+    if skip_tool_change:
+        lines.append("; M6 SKIPPED (Tool already loaded & Z-calibrated)")
+    else:
+        lines.append(f"T{int(tool.tool_number)} M6")
+
+    if project.post.use_air_assist:
+        lines.append("M7")
+
+    lines.append("G53 G0 Z-1.0000")
+    lines.append(f"G0 X{patch_x:.4f} Y{patch_y:.4f}")
+
+    if is_diamond_drag or rpm <= 0:
+        lines.append("M5 ; Spindle OFF (Diamond Drag Bit)")
+    else:
+        lines.append(f"S{rpm} M3")
+        if project.post.spindle_warmup_sec > 0.05:
+            lines.append(f"G4 P{project.post.spindle_warmup_sec:.1f}")
+
+    high_z = max(15.0, effective_safe_z)
+    if high_z > effective_safe_z + 1e-4:
+        lines.append(f"G0 Z{high_z:.4f}")
+    lines.append(f"G0 Z{effective_safe_z:.4f}")
+
+    total_n = len(steps)
+    for st in steps:
+        idx = int(st["index"])
+        off = float(st["offset_mm"])
+        z_cut = float(st["z_mm"])
+        lines.append("")
+        lines.append(
+            f"; === CALIBRATION STEP {idx}/{total_n}: offset = {off:+.4f} mm (Z = {z_cut:.4f} mm) ==="
+        )
+        lines.append(f"G0 X{patch_x:.4f} Y{patch_y:.4f}")
+        lines.append(f"G1 Z{z_cut:.4f} F{feed_z:.1f}")
+        first_seg = True
+        for sx, sy in spiral_pts:
+            if first_seg:
+                lines.append(f"G1 X{sx:.4f} Y{sy:.4f} F{feed_xy:.1f}")
+                first_seg = False
+            else:
+                lines.append(f"G1 X{sx:.4f} Y{sy:.4f}")
+        lines.append(f"G0 Z{effective_safe_z:.4f}")
+        if pause_mode == "dwell":
+            lines.append(f"G4 P5 ; Dwell 5s to inspect patch (offset {off:+.4f}mm)")
+        else:
+            lines.append(
+                f"M0 ; Inspect patch (offset {off:+.4f}mm) — Resume for next step or Stop"
+            )
+
+    lines.append("")
+    if project.post.use_air_assist:
+        lines.append("M9")
+    lines.append("M05")
+    if project.post.return_g28_at_end:
+        lines.append("G28")
+    lines.append("M02")
+
+    content = "\n".join(lines) + "\n"
+    base_slug = f"{_slugify(project.name)}_{side}"
+    fname = f"{base_slug}_z_cal_T{int(tool.tool_number)}.nc"
+    summary = (
+        f"Z-Skim Calibration ({total_n} steps: {steps[0]['offset_mm']:+.4f} → {steps[-1]['offset_mm']:+.4f} mm "
+        f"by {eff_step:.4f} mm, ref={ref_surface} @ Z={ref_z:.4f} mm)"
+    )
+    if skip_tool_change:
+        summary = f"M6 Skipped · {summary}"
+    return GeneratedGcodeFile(
+        filename=fname,
+        content=content,
+        line_count=len(lines),
+        auto_level_summary=summary,
+        tag_bytes_delta=0,
+    )

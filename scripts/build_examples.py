@@ -643,13 +643,13 @@ def build_all_examples() -> List[Dict[str, Any]]:
     guilloche_wgsl = """fn height(c: Coords) -> f32 {
     let r = clamp(c.r, 0.0, 1.0);
     let a = c.theta;
-    let dome_h = P.dome * (1.0 - r * r) * smoothstep(1.0, 0.72, r);
+    let dome_h = P.dome * (1.0 - r * r) * (1.0 - smoothstep(0.72, 1.0, r));
     let braid1 = 0.5 + 0.5 * cos(P.rings * TAU * r + P.petals * a + P.twist * r * TAU);
     let braid2 = 0.5 + 0.5 * cos(P.rings * TAU * r - P.petals * a - P.twist * r * TAU);
     let weave = max(braid1, braid2) * 0.65 + (braid1 * braid2) * 0.35;
     let lotus = 0.5 + 0.5 * cos(P.petals * a + sin(r * PI) * 1.4);
-    let envelope = smoothstep(0.02, 0.14, r) * smoothstep(1.0, 0.86, r);
-    let cabochon = smoothstep(0.16, 0.0, r) * 0.85;
+    let envelope = smoothstep(0.02, 0.14, r) * (1.0 - smoothstep(0.86, 1.0, r));
+    let cabochon = (1.0 - smoothstep(0.0, 0.16, r)) * 0.85;
     return clamp(dome_h + envelope * (0.42 * weave + 0.18 * lotus) + cabochon * 0.35, 0.0, 1.0);
 }
 """
@@ -853,7 +853,7 @@ clamp(dome + 0.22 * rays + medallion, 0.0, 1.0)"""
     let vx = cos(ang) * r * P.cells;
     let vy = sin(ang) * r * P.cells;
     let v_cell = clamp(1.0 - voronoi(vx, vy) * 1.15, 0.0, 1.0);
-    let fade = smoothstep(1.0, 0.85, r);
+    let fade = 1.0 - smoothstep(0.85, 1.0, r);
     let core = 0.30 * (1.0 - r * r);
     return clamp(fade * (core + 0.45 * rosette + 0.35 * v_cell * smoothstep(0.05, 0.25, r)), 0.0, 1.0);
 }

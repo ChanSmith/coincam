@@ -246,6 +246,10 @@ export function createDefaultOverlayLayer(overrides = {}, existingLayers = []) {
       text_bold: true,
       text_italic: false,
       text_bevel_mm: 0.08,
+      aniso_island_random_enabled: false,
+      aniso_island_mode: "offset",
+      aniso_island_threshold: 0.12,
+      aniso_island_seed: 42,
       ...overrides,
     },
     idx
@@ -311,6 +315,12 @@ export function normalizeOverlayLayer(raw, idx = 0) {
   l.text_italic = Boolean(l.text_italic ?? false);
   const tBevel = Number(l.text_bevel_mm);
   l.text_bevel_mm = Number.isFinite(tBevel) ? Math.min(2, Math.max(0, tBevel)) : 0.08;
+  l.aniso_island_random_enabled = Boolean(l.aniso_island_random_enabled ?? false);
+  l.aniso_island_mode = l.aniso_island_mode === "flat" ? "flat" : "offset";
+  const islThresh = Number(l.aniso_island_threshold);
+  l.aniso_island_threshold = Number.isFinite(islThresh) ? Math.min(1, Math.max(0, islThresh)) : 0.12;
+  const islSeed = Math.round(Number(l.aniso_island_seed));
+  l.aniso_island_seed = Number.isFinite(islSeed) ? Math.min(999999, Math.max(0, islSeed)) : 42;
   return l;
 }
 
@@ -427,6 +437,10 @@ export function normalizeFuncOverlayFields(s) {
           tile_input: s.func_overlay_tile_input,
           tile_mirror: s.func_overlay_tile_mirror,
           supersample: s.func_overlay_supersample,
+          aniso_island_random_enabled: Boolean(s.aniso_island_random_enabled ?? false),
+          aniso_island_mode: s.aniso_island_mode === "flat" ? "flat" : "offset",
+          aniso_island_threshold: s.aniso_island_threshold ?? 0.12,
+          aniso_island_seed: s.aniso_island_seed ?? 42,
         },
         0
       ),
@@ -1948,6 +1962,10 @@ function syncSelectedLayerEditorFromProject(s, { force = false } = {}) {
   setVal("funcOverlayTileInput", layer.tile_input);
   setVal("funcOverlayTileMirror", layer.tile_mirror);
   setVal("funcOverlayImageInvert", layer.image_invert);
+  setVal("funcOverlayAnisoIslandRandomEnabled", Boolean(layer.aniso_island_random_enabled));
+  setVal("funcOverlayAnisoIslandMode", layer.aniso_island_mode === "flat" ? "flat" : "offset");
+  setVal("funcOverlayAnisoIslandThreshold", layer.aniso_island_threshold ?? 0.12);
+  setVal("funcOverlayAnisoIslandSeed", layer.aniso_island_seed ?? 42);
 
   // Text Overlay fields
   setVal("funcOverlayTextContent", layer.text_content ?? "");
@@ -2020,6 +2038,8 @@ function updateOverlayAnisoDepthUI(layer) {
   const depthInput = $("funcOverlayDepthMm");
   const depthField = $("funcOverlayDepthField");
   const noteEl = $("funcOverlayAnisoDepthNote");
+  const islandWrap = $("funcOverlayAnisoIslandWrap");
+  const islandBox = $("funcOverlayAnisoIslandBox");
   if (depthInput) {
     depthInput.disabled = isAniso;
     depthInput.style.opacity = isAniso ? "0.45" : "";
@@ -2029,6 +2049,12 @@ function updateOverlayAnisoDepthUI(layer) {
   }
   if (noteEl) {
     noteEl.style.display = isAniso ? "block" : "none";
+  }
+  if (islandWrap) {
+    islandWrap.style.display = isAniso ? "block" : "none";
+  }
+  if (islandBox) {
+    islandBox.style.display = isAniso && Boolean(layer?.aniso_island_random_enabled) ? "block" : "none";
   }
 }
 
@@ -2132,6 +2158,24 @@ function readOverlayControlsIntoSide(s) {
   }
   const txtFlipEl = $("funcOverlayTextArcFlip");
   if (txtFlipEl) layer.text_arc_flip = Boolean(txtFlipEl.checked);
+
+  // Per-Island Random Orientation controls (blend == "anisotropic")
+  const anisoIslEnEl = $("funcOverlayAnisoIslandRandomEnabled");
+  if (anisoIslEnEl) layer.aniso_island_random_enabled = Boolean(anisoIslEnEl.checked);
+  const anisoIslModeEl = $("funcOverlayAnisoIslandMode");
+  if (anisoIslModeEl && ["offset", "flat"].includes(anisoIslModeEl.value)) {
+    layer.aniso_island_mode = anisoIslModeEl.value;
+  }
+  const anisoIslThreshEl = $("funcOverlayAnisoIslandThreshold");
+  if (anisoIslThreshEl) {
+    const v = Number(anisoIslThreshEl.value);
+    if (Number.isFinite(v)) layer.aniso_island_threshold = Math.min(1, Math.max(0, v));
+  }
+  const anisoIslSeedEl = $("funcOverlayAnisoIslandSeed");
+  if (anisoIslSeedEl) {
+    const v = Math.round(Number(anisoIslSeedEl.value));
+    if (Number.isFinite(v)) layer.aniso_island_seed = Math.min(999999, Math.max(0, v));
+  }
 
   syncLegacyOverlayEnabledFlag(s);
 }
@@ -2408,7 +2452,7 @@ function bindOverlayControlEvents() {
     });
   }
 
-  const onOverlayControlChange = ({ affectsPreview = false, maskChanged = false } = {}) => {
+  const onOverlayControlChange = ({ affectsPreview = false, maskChanged = false, anisoOnly = false } = {}) => {
     const s = activeSide();
     if (!s) return;
     const prevLayer = getSelectedOverlayLayer(s);
@@ -2441,7 +2485,7 @@ function bindOverlayControlEvents() {
     renderOverlayLayerList(s);
     updateOverlayBadge(s);
     try {
-      shared.ctx?.onOverlayChange?.({ refreshRelief: Boolean(layer.enabled) });
+      shared.ctx?.onOverlayChange?.({ refreshRelief: Boolean(layer.enabled) && !anisoOnly, anisoOnly });
     } catch (_) {
       // ignore host refresh errors
     }
@@ -2476,7 +2520,7 @@ function bindOverlayControlEvents() {
       scheduleOverlayTextRasterSync(s, layer, { immediate: true });
     }
     try {
-      shared.ctx?.onOverlayChange?.({ refreshRelief: Boolean(layer.enabled) });
+      shared.ctx?.onOverlayChange?.({ refreshRelief: Boolean(layer.enabled) && !anisoOnly, anisoOnly });
     } catch (_) {
       // ignore host refresh errors
     }
@@ -2515,6 +2559,28 @@ function bindOverlayControlEvents() {
   $("funcOverlayTileInput")?.addEventListener("change", () => onOverlayControlChange({ affectsPreview: true }));
   $("funcOverlayTileMirror")?.addEventListener("change", () => onOverlayControlChange({ affectsPreview: true }));
   $("funcOverlayImageInvert")?.addEventListener("change", () => onOverlayControlChange());
+
+  // Per-Island Random Orientation controls (blend == "anisotropic")
+  $("funcOverlayAnisoIslandRandomEnabled")?.addEventListener("change", () =>
+    onOverlayControlChange({ anisoOnly: true })
+  );
+  $("funcOverlayAnisoIslandMode")?.addEventListener("change", () =>
+    onOverlayControlChange({ anisoOnly: true })
+  );
+  for (const id of ["funcOverlayAnisoIslandThreshold", "funcOverlayAnisoIslandSeed"]) {
+    const el = $(id);
+    el?.addEventListener("input", () => onOverlayControlChange({ anisoOnly: true }));
+    el?.addEventListener("change", () => onOverlayControlChange({ anisoOnly: true }));
+  }
+  $("btnFuncOverlayAnisoIslandReroll")?.addEventListener("click", () => {
+    const newSeed = 1 + Math.floor(Math.random() * 99999);
+    const seedEl = $("funcOverlayAnisoIslandSeed");
+    if (seedEl) seedEl.value = String(newSeed);
+    const s = activeSide();
+    const layer = getSelectedOverlayLayer(s);
+    if (layer) layer.aniso_island_seed = newSeed;
+    onOverlayControlChange({ anisoOnly: true });
+  });
 
   // Text Overlay controls
   const onTextControlInput = ({ immediate = false } = {}) => {

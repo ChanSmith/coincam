@@ -32,7 +32,14 @@ from .autolevel import (
     generate_circular_probe_xy,
     parse_probe_log_text,
 )
-from .gcode import ParsedNcFile, ParsedNcOp, export_side_gcode, parse_coincam_nc_file
+from .gcode import (
+    ParsedNcFile,
+    ParsedNcOp,
+    compute_z_calibration_steps,
+    export_side_gcode,
+    generate_z_calibration_gcode,
+    parse_coincam_nc_file,
+)
 from .geometry import (
     MAX_GRID_SIDE,
     CoinGrid,
@@ -74,6 +81,7 @@ from .toolpath import (
     OperationStats,
     ToolpathMove,
     compute_anisotropic_field,
+    compute_anisotropic_overlay_layers_field,
     extract_cut_plunge_segments_soa,
     pack_moves_soa_for_client,
     pack_moves_soa_with_overload,
@@ -823,6 +831,11 @@ def _canonical_side_setup_for_env_sig(side_setup: SideReliefSetup) -> Dict[str, 
         d["aniso_angle_min_deg"] = float(side_setup.aniso_angle_min_deg)
         d["aniso_angle_max_deg"] = float(side_setup.aniso_angle_max_deg)
         d["aniso_contour_perpendicular"] = bool(side_setup.aniso_contour_perpendicular)
+        d["aniso_island_random_enabled"] = bool(side_setup.aniso_island_random_enabled)
+        if side_setup.aniso_island_random_enabled:
+            d["aniso_island_mode"] = side_setup.aniso_island_mode
+            d["aniso_island_threshold"] = float(side_setup.aniso_island_threshold)
+            d["aniso_island_seed"] = int(side_setup.aniso_island_seed)
         d["aniso_relight_enabled"] = bool(side_setup.aniso_relight_enabled)
         if side_setup.aniso_relight_enabled:
             d["aniso_relight_azimuth_deg"] = float(side_setup.aniso_relight_azimuth_deg)
@@ -916,6 +929,12 @@ def _canonical_side_setup_for_env_sig(side_setup: SideReliefSetup) -> Dict[str, 
                     ld["range_min"] = float(layer.range_min)
                     ld["range_max"] = float(layer.range_max)
                 ld["supersample"] = int(layer.supersample)
+            if layer.blend == "anisotropic":
+                ld["aniso_island_random_enabled"] = bool(layer.aniso_island_random_enabled)
+                if layer.aniso_island_random_enabled:
+                    ld["aniso_island_mode"] = layer.aniso_island_mode
+                    ld["aniso_island_threshold"] = float(layer.aniso_island_threshold)
+                    ld["aniso_island_seed"] = int(layer.aniso_island_seed)
             ov_list.append(ld)
         d["active_overlays"] = ov_list
     return d
@@ -1167,6 +1186,15 @@ def _compute_op_calc_sig(
             "face_rim_stepover": (
                 float(op.face_rim_stepover) if op.face_rim_stepover is not None else None
             ),
+            "face_final_stepover": (
+                float(op.face_final_stepover) if op.face_final_stepover is not None else None
+            ),
+            "face_final_stepdown": (
+                float(op.face_final_stepdown) if op.face_final_stepdown is not None else None
+            ),
+            "face_final_feed_xy": (
+                float(op.face_final_feed_xy) if op.face_final_feed_xy is not None else None
+            ),
             "rpm": int(op.rpm),
             "feed_xy": float(op.feed_xy),
             "feed_z": float(op.feed_z),
@@ -1224,6 +1252,8 @@ def _compute_op_calc_sig(
             "aniso_depth_mod_mm": float(op.aniso_depth_mod_mm),
             "aniso_region_mask": str(op.aniso_region_mask),
             "aniso_field_threshold": float(op.aniso_field_threshold),
+            "aniso_skip_dark_bg": bool(op.aniso_skip_dark_bg),
+            "aniso_dark_threshold": float(op.aniso_dark_threshold),
             "aniso_clearance_mm": float(op.aniso_clearance_mm),
             "aniso_source": str(op.aniso_source),
             "aniso_preset": str(op.aniso_preset),
@@ -3376,10 +3406,9 @@ def preview_anisotropic_field(
 
     def _eval_op_field(op: OperationParams) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         op_norm = norm
-        op_ov_scalar: Optional[np.ndarray] = None
-        op_ov_mask: Optional[np.ndarray] = None
+        op_ov_layers = []
         if op.aniso_source == "side_input" and has_aniso_overlays:
-            ov_res = fn_relief.evaluate_anisotropic_overlay_field(
+            op_ov_layers = fn_relief.evaluate_anisotropic_overlay_layers(
                 op_norm,
                 grid,
                 side_setup,
@@ -3388,11 +3417,19 @@ def preview_anisotropic_field(
                 overlay_images=ov_imgs,
                 clearance_mm=float(op.aniso_clearance_mm),
             )
-            if ov_res is not None:
-                op_ov_scalar, op_ov_mask = ov_res
+            if op_ov_layers:
+                return compute_anisotropic_overlay_layers_field(
+                    op_norm,
+                    grid,
+                    side_setup,
+                    op_ov_layers,
+                    op=op,
+                    aniso_image_b_norm=aniso_img_b_grid,
+                    use_overlay_mask_directly=False,
+                )
 
         if (
-            op_ov_scalar is None
+            not op_ov_layers
             and op.aniso_region_mask == "rim_only"
             and op.aniso_source == "side_input"
             and side_setup.add_coin_rim
@@ -3436,9 +3473,6 @@ def preview_anisotropic_field(
             op=op,
             aniso_image_norm=op_img_grid,
             aniso_image_b_norm=aniso_img_b_grid,
-            aniso_overlay_scalar=op_ov_scalar,
-            aniso_overlay_mask=op_ov_mask,
-            use_overlay_mask_directly=False,
         )
 
     if requested_op is not None:
@@ -3473,10 +3507,13 @@ def preview_anisotropic_field(
                 mask_u8 = np.maximum(mask_u8, l_mask_01)
 
         # 1. Base / inner-field anisotropic texture
-        if non_rim_ops:
-            for op in non_rim_ops:
-                _composite_layer(*_eval_op_field(op))
-        elif side_setup.surface_mode == "anisotropic":
+        # On a Flat Anisotropic side (`surface_mode == "anisotropic"`), if enabled non-rim ops
+        # only cover a subset (e.g. a `field_only` overlay op without a `model_only`/`all` op),
+        # composite the base side field first so the main anisotropic model is never dropped.
+        non_rim_covers_main = any(
+            o.aniso_region_mask in ("all", "model_only") for o in non_rim_ops
+        )
+        if side_setup.surface_mode == "anisotropic" and not non_rim_covers_main:
             _composite_layer(
                 *compute_anisotropic_field(
                     norm,
@@ -3486,10 +3523,31 @@ def preview_anisotropic_field(
                     aniso_image_b_norm=aniso_img_b_grid,
                 )
             )
+        if non_rim_ops:
+            for op in non_rim_ops:
+                _composite_layer(*_eval_op_field(op))
 
         # 2. Enabled blend=="anisotropic" overlay layers (rim_only, field_only, model_only, all)
+        # Skip overlay layers already covered by an enabled side_input anisotropic_engrave op
+        # so op-level filters (e.g. aniso_skip_dark_bg, aniso_clearance_mm, aniso_field_threshold)
+        # are not overwritten back to mask=255 by the raw overlay composite.
+        def _overlay_layer_covered_by_ops(layer_mask_mode: str) -> bool:
+            for o in enabled_aniso_ops:
+                if o.aniso_source != "side_input":
+                    continue
+                rm = str(o.aniso_region_mask)
+                if rm == "rim_only":
+                    if layer_mask_mode == "rim_only":
+                        return True
+                elif rm == "all":
+                    if layer_mask_mode != "rim_only":
+                        return True
+                elif layer_mask_mode == rm:
+                    return True
+            return False
+
         if has_aniso_overlays:
-            ov_res = fn_relief.evaluate_anisotropic_overlay_field(
+            ov_layers = fn_relief.evaluate_anisotropic_overlay_layers(
                 norm,
                 grid,
                 side_setup,
@@ -3498,17 +3556,18 @@ def preview_anisotropic_field(
                 overlay_images=ov_imgs,
                 clearance_mm=0.0,
             )
-            if ov_res is not None:
-                ov_scalar, ov_mask = ov_res
+            uncovered_ov_layers = [
+                item for item in ov_layers if not _overlay_layer_covered_by_ops(str(item[0].mask_mode))
+            ]
+            if uncovered_ov_layers:
                 _composite_layer(
-                    *compute_anisotropic_field(
+                    *compute_anisotropic_overlay_layers_field(
                         norm,
                         grid,
                         side_setup,
+                        uncovered_ov_layers,
                         op=None,
                         aniso_image_b_norm=aniso_img_b_grid,
-                        aniso_overlay_scalar=ov_scalar,
-                        aniso_overlay_mask=ov_mask,
                         use_overlay_mask_directly=True,
                     )
                 )
@@ -5915,6 +5974,7 @@ class ExportGcodeRequest(BaseModel):
     zero_at_post_facing_rim: bool = False
     z_offset_mm: float = Field(default=0.0, ge=-10.0, le=10.0)
     include_coincam_tags: Optional[bool] = None
+    skip_tool_change: bool = False
 
 
 def _ensure_results_for_side(project: CoinProject, side: Literal["obverse", "reverse"]) -> List[OperationResult]:
@@ -6009,6 +6069,7 @@ def export_gcode_endpoint(req: ExportGcodeRequest) -> Dict:
         zero_at_post_facing_rim=req.zero_at_post_facing_rim,
         z_offset_mm=req.z_offset_mm,
         include_coincam_tags=eff_tags,
+        skip_tool_change=bool(req.skip_tool_change),
     )
     if not files:
         raise HTTPException(status_code=400, detail="No selected operations with toolpaths to export.")
@@ -6028,6 +6089,7 @@ def export_gcode_endpoint(req: ExportGcodeRequest) -> Dict:
         "zero_at_post_facing_rim": bool(req.zero_at_post_facing_rim),
         "z_offset_mm": float(req.z_offset_mm),
         "z_shift_mm": z_shift_mm,
+        "skip_tool_change": bool(req.skip_tool_change),
         "include_coincam_tags": bool(eff_tags),
         "tag_bytes_delta": total_delta,
         "bytes_with_tags": bytes_with_tags,
@@ -6075,6 +6137,7 @@ def download_gcode_bundle(req: ExportGcodeRequest) -> Response:
         zero_at_post_facing_rim=req.zero_at_post_facing_rim,
         z_offset_mm=req.z_offset_mm,
         include_coincam_tags=eff_tags,
+        skip_tool_change=bool(req.skip_tool_change),
     )
     if not files:
         raise HTTPException(status_code=400, detail="No G-code generated.")
@@ -6109,6 +6172,7 @@ class SendZ1JobRequest(BaseModel):
     zero_at_post_facing_rim: bool = False
     z_offset_mm: float = Field(default=0.0, ge=-10.0, le=10.0)
     include_coincam_tags: Optional[bool] = None
+    skip_tool_change: bool = False
     file_index: int = 0
     z1_monitor_url: Optional[str] = None
     auto_z_probe: bool = True
@@ -6155,6 +6219,7 @@ def _prepare_z1_job_submission(req: SendZ1JobRequest):
         z_offset_mm=req.z_offset_mm,
         include_coincam_tags=eff_tags,
         suppress_probing=(not bool(req.auto_z_probe)),
+        skip_tool_change=bool(req.skip_tool_change),
     )
     if not files:
         raise HTTPException(status_code=400, detail="No selected operations with toolpaths to export.")
@@ -6309,6 +6374,129 @@ def cancel_z1_job_endpoint(
     url: Optional[str] = Query(default=None),
 ) -> Dict[str, Any]:
     return cancel_z1_job(resolve_z1_monitor_url(url), job_id)
+
+
+class ZCalibrationRequest(BaseModel):
+    project: CoinProject
+    side: Literal["obverse", "reverse"] = "obverse"
+    tool_id: Optional[str] = None
+    patch_x_mm: float = Field(default=0.0, ge=-100.0, le=100.0)
+    patch_y_mm: float = Field(default=0.0, ge=-100.0, le=100.0)
+    patch_diameter_mm: float = Field(default=4.0, ge=1.0, le=15.0)
+    ref_surface: Literal["flat_field", "rim"] = "flat_field"
+    start_offset_mm: float = Field(default=0.05, ge=-1.0, le=2.0)
+    end_offset_mm: float = Field(default=-0.05, ge=-1.0, le=2.0)
+    step_mm: float = Field(default=0.01, ge=0.001, le=0.5)
+    pause_mode: Literal["m0", "dwell"] = "m0"
+    zero_at_post_facing_rim: bool = False
+    skip_tool_change: bool = False
+
+
+class ZCalibrationSendZ1Request(ZCalibrationRequest):
+    z1_monitor_url: Optional[str] = None
+    auto_z_probe: bool = False
+    auto_blow: bool = True
+    start: bool = False
+
+
+@app.post("/api/z-calibration/generate")
+def generate_z_calibration_endpoint(req: ZCalibrationRequest) -> Dict[str, Any]:
+    try:
+        plan = compute_z_calibration_steps(
+            project=req.project,
+            side=req.side,
+            ref_surface=req.ref_surface,
+            start_offset_mm=req.start_offset_mm,
+            end_offset_mm=req.end_offset_mm,
+            step_mm=req.step_mm,
+            zero_at_post_facing_rim=req.zero_at_post_facing_rim,
+        )
+        gcode_file = generate_z_calibration_gcode(
+            project=req.project,
+            side=req.side,
+            tool_id=req.tool_id,
+            patch_x_mm=req.patch_x_mm,
+            patch_y_mm=req.patch_y_mm,
+            patch_diameter_mm=req.patch_diameter_mm,
+            ref_surface=req.ref_surface,
+            start_offset_mm=req.start_offset_mm,
+            end_offset_mm=req.end_offset_mm,
+            step_mm=req.step_mm,
+            pause_mode=req.pause_mode,
+            zero_at_post_facing_rim=req.zero_at_post_facing_rim,
+            skip_tool_change=req.skip_tool_change,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "ok": True,
+        "side": req.side,
+        "filename": gcode_file.filename,
+        "content": gcode_file.content,
+        "line_count": gcode_file.line_count,
+        "summary": gcode_file.auto_level_summary,
+        "ref_surface": plan["ref_surface"],
+        "ref_z_mm": plan["ref_z_mm"],
+        "rim_z_shift_mm": plan["rim_z_shift_mm"],
+        "step_count": len(plan["steps"]),
+        "steps": plan["steps"],
+    }
+
+
+@app.post("/api/z-calibration/send-z1")
+def send_z_calibration_to_z1_endpoint(req: ZCalibrationSendZ1Request) -> Dict[str, Any]:
+    try:
+        gcode_file = generate_z_calibration_gcode(
+            project=req.project,
+            side=req.side,
+            tool_id=req.tool_id,
+            patch_x_mm=req.patch_x_mm,
+            patch_y_mm=req.patch_y_mm,
+            patch_diameter_mm=req.patch_diameter_mm,
+            ref_surface=req.ref_surface,
+            start_offset_mm=req.start_offset_mm,
+            end_offset_mm=req.end_offset_mm,
+            step_mm=req.step_mm,
+            pause_mode=req.pause_mode,
+            zero_at_post_facing_rim=req.zero_at_post_facing_rim,
+            skip_tool_change=req.skip_tool_change,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    nc_bytes = gcode_file.content.encode("utf-8")
+    bbox = compute_gcode_xyz_bbox(gcode_file.content)
+    xmin, ymin = bbox["xmin"], bbox["ymin"]
+    z_probe_offset_x, z_probe_offset_y = compute_probe_offsets(xmin, ymin, req.patch_x_mm, req.patch_y_mm)
+    base_url = resolve_z1_monitor_url(req.z1_monitor_url)
+
+    result = submit_z1_job(
+        base_url=base_url,
+        filename=gcode_file.filename,
+        nc_bytes=nc_bytes,
+        auto_z_probe=bool(req.auto_z_probe),
+        xmin=xmin,
+        ymin=ymin,
+        z_probe_offset_x=z_probe_offset_x,
+        z_probe_offset_y=z_probe_offset_y,
+        auto_blow=bool(req.auto_blow),
+        start=bool(req.start),
+        bbox=bbox,
+    )
+    return {
+        "ok": bool(result["ok"]),
+        "status_code": result.get("status_code"),
+        "filename": gcode_file.filename,
+        "bytes_sent": len(nc_bytes),
+        "uploaded": bool(result["uploaded"]),
+        "skipped_md5": bool(result["skipped_md5"]),
+        "started": bool(result["started"]),
+        "auto_z_probe": bool(req.auto_z_probe),
+        "bbox": bbox,
+        "z1_response": result.get("z1_response"),
+        "error": result.get("error"),
+    }
 
 
 def _build_monitor_redirect_url(request: Request) -> str:

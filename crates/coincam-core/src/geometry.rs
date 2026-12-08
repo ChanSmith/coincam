@@ -1301,30 +1301,35 @@ pub fn apply_rim_only_overlay_to_z(
     }
 }
 
-/// Evaluate enabled `blend == "anisotropic"` overlay layers and composite them into
-/// `(aniso_scalar_norm: Vec<f32>, aniso_overlay_mask: Vec<u8>)` for the requested region.
-///
-/// - `region_filter = None`: combines all enabled `blend == "anisotropic"` layers on the side.
-/// - `region_filter = Some("rim_only")`: selects only `mask_mode == "rim_only"` layers.
-/// - `region_filter = Some("all")`: selects all non-`rim_only` layers.
-/// - `region_filter = Some("field_only" | "model_only")`: selects layers with matching `mask_mode`.
-///
-/// `eval_layer(layer, base_radius_mm)` evaluates a single overlay layer into a `[0, 1]` `Vec<f32>`
-/// of length `grid.ny * grid.nx` (supporting function, image, and text sources).
-pub fn evaluate_anisotropic_overlay_field<F>(
+/// Evaluated per-layer scalar field, active mask, and per-island random orientation settings
+/// for a single enabled `blend == "anisotropic"` overlay layer.
+#[derive(Clone, Debug)]
+pub struct AnisoOverlayLayerField {
+    pub scalar: Vec<f32>,
+    pub mask: Vec<u8>,
+    pub mask_mode: String,
+    pub island_random_enabled: bool,
+    pub island_mode: String,
+    pub island_threshold: f32,
+    pub island_seed: u32,
+}
+
+/// Evaluate each enabled `blend == "anisotropic"` overlay layer individually in bottom-to-top
+/// compositing order, preserving each layer's own per-island random orientation settings.
+pub fn evaluate_anisotropic_overlay_layers<F>(
     base_norm: &[f32],
     grid: &CoinGrid,
     setup: &SideReliefSetup,
     region_filter: Option<&str>,
     clearance_mm: f64,
     mut eval_layer: F,
-) -> Option<(Vec<f32>, Vec<u8>)>
+) -> Vec<AnisoOverlayLayerField>
 where
     F: FnMut(&OverlayLayer, f64) -> Option<Vec<f32>>,
 {
     let n = grid.ny * grid.nx;
     if n == 0 || base_norm.len() != n || grid.cut_mask.len() != n || grid.radius_map.len() != n {
-        return None;
+        return Vec::new();
     }
 
     let layers: Vec<OverlayLayer> = setup
@@ -1344,7 +1349,7 @@ where
         .collect();
 
     if layers.is_empty() {
-        return None;
+        return Vec::new();
     }
 
     let has_rim = setup.add_coin_rim && setup.rim_width > 0.0;
@@ -1359,9 +1364,7 @@ where
     let r_rim_hi = (r_outer - eff_clear) as f32;
     let r_inner_f32 = r_inner as f32;
 
-    let mut out_scalar = vec![0.0_f32; n];
-    let mut out_mask = vec![0_u8; n];
-    let mut evaluated_any = false;
+    let mut out = Vec::with_capacity(layers.len());
 
     for layer in &layers {
         let base_r = if layer.mask_mode == "rim_only" || layer.source_type == "text" {
@@ -1380,6 +1383,9 @@ where
         let is_rim = layer.mask_mode == "rim_only";
         let is_field = layer.mask_mode == "field_only";
         let is_model = layer.mask_mode == "model_only";
+
+        let mut layer_scalar = vec![0.0_f32; n];
+        let mut layer_mask = vec![0_u8; n];
 
         for idx in 0..n {
             if !grid.cut_mask[idx] {
@@ -1402,15 +1408,66 @@ where
             };
             if active {
                 let v = ov_vals[idx];
-                out_scalar[idx] = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+                layer_scalar[idx] = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+                layer_mask[idx] = 1;
+            }
+        }
+        out.push(AnisoOverlayLayerField {
+            scalar: layer_scalar,
+            mask: layer_mask,
+            mask_mode: layer.mask_mode.clone(),
+            island_random_enabled: layer.aniso_island_random_enabled,
+            island_mode: layer.aniso_island_mode.clone(),
+            island_threshold: layer.aniso_island_threshold as f32,
+            island_seed: layer.aniso_island_seed,
+        });
+    }
+
+    out
+}
+
+/// Evaluate enabled `blend == "anisotropic"` overlay layers and composite them into
+/// `(aniso_scalar_norm: Vec<f32>, aniso_overlay_mask: Vec<u8>)` for the requested region.
+///
+/// - `region_filter = None`: combines all enabled `blend == "anisotropic"` layers on the side.
+/// - `region_filter = Some("rim_only")`: selects only `mask_mode == "rim_only"` layers.
+/// - `region_filter = Some("all")`: selects all non-`rim_only` layers.
+/// - `region_filter = Some("field_only" | "model_only")`: selects layers with matching `mask_mode`.
+///
+/// `eval_layer(layer, base_radius_mm)` evaluates a single overlay layer into a `[0, 1]` `Vec<f32>`
+/// of length `grid.ny * grid.nx` (supporting function, image, and text sources).
+pub fn evaluate_anisotropic_overlay_field<F>(
+    base_norm: &[f32],
+    grid: &CoinGrid,
+    setup: &SideReliefSetup,
+    region_filter: Option<&str>,
+    clearance_mm: f64,
+    eval_layer: F,
+) -> Option<(Vec<f32>, Vec<u8>)>
+where
+    F: FnMut(&OverlayLayer, f64) -> Option<Vec<f32>>,
+{
+    let per_layer = evaluate_anisotropic_overlay_layers(
+        base_norm,
+        grid,
+        setup,
+        region_filter,
+        clearance_mm,
+        eval_layer,
+    );
+    if per_layer.is_empty() {
+        return None;
+    }
+    let n = grid.ny * grid.nx;
+    let mut out_scalar = vec![0.0_f32; n];
+    let mut out_mask = vec![0_u8; n];
+    for lf in per_layer {
+        for idx in 0..n {
+            if lf.mask[idx] != 0 {
+                out_scalar[idx] = lf.scalar[idx];
                 out_mask[idx] = 1;
             }
         }
-        evaluated_any = true;
-    }
-
-    if !evaluated_any {
-        return None;
     }
     Some((out_scalar, out_mask))
 }

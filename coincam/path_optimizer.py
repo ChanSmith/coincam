@@ -1300,7 +1300,7 @@ def optimize_operation_result_deep(
             feed_z=float(plan.feed_z),
         )
     else:
-        move_xyz, move_kind, move_role = _link_chains_into_moves_soa(
+        move_xyz, move_kind, move_role, move_feed = _link_chains_into_moves_soa(
             chains=optimized_chains,
             contact_z_before_op=plan.contact_z_before_op,
             z_cl=plan.z_cl,

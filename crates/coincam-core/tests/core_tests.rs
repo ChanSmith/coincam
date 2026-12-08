@@ -427,7 +427,9 @@ fn test_geometry_stl_obj_rasterize_procedural_and_encode() {
 
 #[test]
 fn test_autolevel_g32_probe_parse_tps_and_warp() {
-    let cfg = AutoLevelConfig::default();
+    let mut cfg = AutoLevelConfig::default();
+    assert_eq!(cfg.mode, AutoLevelMode::None);
+    cfg.mode = AutoLevelMode::InscribedG32;
     let g32 = compute_inscribed_g32(40.0, &cfg);
     assert!(g32.gcode_command.starts_with("G32 R1 X-13.081 Y-13.081"));
     assert_eq!(g32.probe_points_xy.len(), 25);
@@ -548,6 +550,7 @@ fn test_gcode_export_mkr_rim_zero_selected_ops_and_separate_files() {
         None,
         false,
         0.0,
+        false,
     );
     assert_eq!(files_nom.len(), 1);
     let nc_nom = &files_nom[0].content;
@@ -568,6 +571,7 @@ fn test_gcode_export_mkr_rim_zero_selected_ops_and_separate_files() {
         None,
         true,
         0.0,
+        false,
     );
     assert_eq!(files_rim.len(), 1);
     assert!(files_rim[0].content.contains("G1 Z-0.7500"));
@@ -577,6 +581,27 @@ fn test_gcode_export_mkr_rim_zero_selected_ops_and_separate_files() {
     assert!(files_rim[0]
         .auto_level_summary
         .contains("Z=0 at Post-Facing Rim (+0.2500mm)"));
+
+    // 2b. skip_tool_change=true on single-tool export suppresses M6 while keeping G53 safe entry
+    let files_skip = export_side_gcode(
+        &proj,
+        "obverse",
+        &[res_finish.clone()],
+        None,
+        None,
+        false,
+        0.0,
+        true,
+    );
+    assert_eq!(files_skip.len(), 1);
+    assert!(!files_skip[0]
+        .content
+        .lines()
+        .any(|l| !l.trim_start().starts_with(';') && l.contains("M6")));
+    assert!(files_skip[0]
+        .content
+        .contains("; M6 SKIPPED (Tool already loaded & Z-calibrated)"));
+    assert!(files_skip[0].content.contains("G53 G0 Z-1.0000"));
 
     // 3. selected_op_ids explicitly includes disabled face op + separate_files mode
     proj.post.tool_change_mode = "separate_files".to_string();
@@ -589,6 +614,7 @@ fn test_gcode_export_mkr_rim_zero_selected_ops_and_separate_files() {
         Some(&sel),
         false,
         0.0,
+        false,
     );
     assert_eq!(files_sep.len(), 2);
     assert!(files_sep[0].content.contains("G32 R1"));

@@ -114,6 +114,10 @@
             <strong>☑ Export Selected Paths…</strong>
             <span>Choose which already-computed operations to include in the .NC export</span>
           </button>
+          <button type="button" class="dropdown-item" id="btnOpenZCalModal">
+            <strong>🎯 Z-Skim Calibration…</strong>
+            <span>Generate stepped micro-skim patches (down to 0.001 mm) to dial in exact finishing Z offset</span>
+          </button>
           <button type="button" class="dropdown-item" id="btnImportNc">
             <strong>📥 Import .NC to Cache</strong>
             <span>Re-import a Makera Z1 .NC file into cached toolpaths &amp; 3D stock simulation</span>
@@ -359,6 +363,36 @@
                   <span>Dark Threshold</span>
                   <input type="number" id="anisoFlipDarkThresh" step="0.01" min="0" max="1" value="0.08" />
                 </label>
+              </div>
+            </div>
+
+            <!-- Per-Island Random Direction sub-panel -->
+            <div class="aniso-relight-box" id="anisoIslandRandomWrap" style="margin-bottom:6px;">
+              <label class="check-row" style="margin:0;">
+                <input type="checkbox" id="anisoIslandRandomEnabled" />
+                <span class="sub-heading" style="margin:0;">Randomize Per-Island Angle <span class="help-tip" data-tip="Assigns each disconnected foreground island (e.g. individual snowflakes or motifs) its own deterministic random groove direction so islands sparkle independently as the coin rotates.">?</span></span>
+              </label>
+              <div id="anisoIslandRandomBox" style="display:none; margin-top:6px;">
+                <label class="field" style="margin-bottom:4px;">
+                  <span>Island Mode</span>
+                  <select id="anisoIslandMode">
+                    <option value="offset">Offset (Keep Internal Detail)</option>
+                    <option value="flat">Flat Facet (Uniform per Island)</option>
+                  </select>
+                </label>
+                <div class="grid-2" style="align-items:end;">
+                  <label class="field" style="margin-bottom:0;">
+                    <span>Island Threshold <span class="help-tip" data-tip="Scalar threshold above which pixels belong to an island (background below is untouched).">?</span></span>
+                    <input type="number" id="anisoIslandThreshold" step="0.02" min="0" max="1" value="0.12" />
+                  </label>
+                  <label class="field" style="margin-bottom:0;">
+                    <span>Random Seed</span>
+                    <div style="display:flex; gap:4px; align-items:center;">
+                      <input type="number" id="anisoIslandSeed" step="1" min="0" max="999999" value="42" style="flex:1; min-width:0;" />
+                      <button type="button" class="btn btn-ghost btn-xs" id="btnAnisoIslandReroll" title="Pick a new random seed">🎲</button>
+                    </div>
+                  </label>
+                </div>
               </div>
             </div>
 
@@ -667,6 +701,34 @@
                   <input type="number" id="funcOverlayDepthMm" step="0.01" min="0" max="20" value="0.15" />
                   <span id="funcOverlayAnisoDepthNote" class="hint" style="display:none; font-size:11px; margin-top:3px; color:#9ec5fe;">Flat anisotropic shimmer — depth set on Anisotropic Engrave op</span>
                 </label>
+                <div class="aniso-relight-box" id="funcOverlayAnisoIslandWrap" style="display:none; grid-column:1 / -1; margin:2px 0 4px 0;">
+                  <label class="check-row" style="margin:0;">
+                    <input type="checkbox" id="funcOverlayAnisoIslandRandomEnabled" />
+                    <span class="sub-heading" style="margin:0;">Randomize Per-Island Angle <span class="help-tip" data-tip="Assigns each disconnected foreground island in this anisotropic overlay its own deterministic random groove direction so islands sparkle independently.">?</span></span>
+                  </label>
+                  <div id="funcOverlayAnisoIslandBox" style="display:none; margin-top:6px;">
+                    <label class="field" style="margin-bottom:4px;">
+                      <span>Style</span>
+                      <select id="funcOverlayAnisoIslandMode">
+                        <option value="offset">Offset (Keep Detail)</option>
+                        <option value="flat">Flat Facet</option>
+                      </select>
+                    </label>
+                    <div class="grid-2" style="align-items:end;">
+                      <label class="field" style="margin-bottom:0;">
+                        <span>Threshold <span class="help-tip" data-tip="Scalar threshold above which pixels belong to an island (background below is untouched).">?</span></span>
+                        <input type="number" id="funcOverlayAnisoIslandThreshold" step="0.02" min="0" max="1" value="0.12" />
+                      </label>
+                      <label class="field" style="margin-bottom:0;">
+                        <span>Seed</span>
+                        <div style="display:flex; gap:4px; align-items:center;">
+                          <input type="number" id="funcOverlayAnisoIslandSeed" step="1" min="0" max="999999" value="42" style="flex:1; min-width:0;" />
+                          <button type="button" class="btn btn-ghost btn-xs" id="btnFuncOverlayAnisoIslandReroll" title="Pick a new random seed">🎲</button>
+                        </div>
+                      </label>
+                    </div>
+                  </div>
+                </div>
                 <label class="field" style="margin-bottom:4px;">
                   <span>Output Fit <span class="help-tip" data-tip="Clamp [0,1] keeps base relief heights exact and clips overflow; Auto-fit rescales the combined result to fill [0,1].">?</span></span>
                   <select id="funcOverlayClampMode">
@@ -1405,6 +1467,10 @@
             <span>Z Offset (mm)</span>
             <input type="number" id="subsetExportZOffset" step="0.01" min="-10" max="10" value="0" style="width:72px;" />
           </label>
+          <label class="check-row modal-thumb-toggle" title="Suppresses T&lt;n&gt; M6 tool change so the Z1 keeps the currently loaded &amp; calibrated tool length (applies only to single-tool exports; ignored on multi-tool jobs for safety).">
+            <input type="checkbox" id="subsetSkipToolChange" />
+            <span>Skip M6 (tool already loaded)</span>
+          </label>
           <button type="button" class="btn btn-secondary" id="btnCloseSubsetModal">Cancel</button>
           <button type="button" class="btn btn-accent" id="btnConfirmSubsetExport">Export &amp; Preview Selected (.NC)</button>
         </div>
@@ -1468,6 +1534,10 @@
             <span>Z Offset (mm)</span>
             <input type="number" id="modalExportZOffset" step="0.01" min="-10" max="10" value="0" style="width:72px;" />
           </label>
+          <label class="check-row modal-thumb-toggle" title="Suppresses T&lt;n&gt; M6 tool change so the Z1 keeps the currently loaded &amp; calibrated tool length (applies only to single-tool exports; ignored on multi-tool jobs for safety).">
+            <input type="checkbox" id="modalSkipToolChange" />
+            <span>Skip M6 (tool already loaded)</span>
+          </label>
           <label class="check-row modal-thumb-toggle" title="Appends an 800×600 PNG preview image at the end of exported .nc files for Makera Studio and the Makera app">
             <input type="checkbox" id="modalIncludeThumbnail" checked />
             <span>Include .NC thumbnail</span>
@@ -1524,10 +1594,22 @@
               <span>Auto-Blow <span class="help-tip" data-tip="Enable Makera Z1 built-in air blow / chip clearing during the cut.">?</span></span>
             </label>
           </div>
-          <label class="check-row" style="margin-top:8px;" title="Shift exported Z coordinates so Z=0 sits on the post-facing rim top instead of the raw blank top">
-            <input type="checkbox" id="z1ZeroAtPostFacingRim" />
-            <span>Zero at Post-Facing Rim <span class="muted-note" id="z1ZeroAtPostFacingRimHint" style="display:inline; margin-left:4px;"></span></span>
-          </label>
+          <div class="z1-checks-row" style="margin-top:8px; align-items:center; justify-content:space-between; gap:10px;">
+            <label class="check-row" style="margin-top:0;" title="Shift exported Z coordinates so Z=0 sits on the post-facing rim top instead of the raw blank top">
+              <input type="checkbox" id="z1ZeroAtPostFacingRim" />
+              <span>Zero at Post-Facing Rim <span class="muted-note" id="z1ZeroAtPostFacingRimHint" style="display:inline; margin-left:4px;"></span></span>
+            </label>
+            <label class="row-gap" style="margin:0; font-size:12px;" title="Extra Z offset applied to exported G-code without regenerating paths (negative shifts cuts deeper/down, positive shifts higher/up).">
+              <span>Z Offset (mm)</span>
+              <input type="number" id="z1ExportZOffset" step="0.01" min="-10" max="10" value="0" style="width:74px;" />
+            </label>
+          </div>
+          <div class="z1-checks-row" style="margin-top:8px;">
+            <label class="check-row" style="margin-top:0;" title="Suppresses T&lt;n&gt; M6 tool change so the Z1 never walks back to the tool-setting probe and keeps the exact calibrated tool length. Only applies to single-tool exports (ignored on multi-tool jobs for safety).">
+              <input type="checkbox" id="z1SkipToolChange" />
+              <span>Skip M6 (tool already loaded &amp; calibrated) <span class="help-tip" data-tip="Single-tool exports only: suppresses T&lt;n&gt; M6 so the Z1 keeps the exact tool length from a prior calibration or pass. Ignored on multi-tool exports for safety.">?</span></span>
+            </label>
+          </div>
 
           <div class="z1-probe-off-warn" id="z1AutoZProbeWarn" style="display:none;" role="alert">
             ⚠ Auto Z-Probe OFF: Z1 will use active G54 work zero; pre-flight soft-limit check still runs.
@@ -1573,11 +1655,107 @@
         <div class="z1-send-feedback" id="z1SendFeedback" style="display:none;" role="status" aria-live="polite"></div>
       </div>
       <div class="modal-footer">
-        <button type="button" class="btn btn-secondary" id="btnCloseZ1SendModal2">Close</button>
+        <div class="row-gap">
+          <button type="button" class="btn btn-secondary" id="btnCloseZ1SendModal2">Close</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btnZ1OpenZCal" title="Open Z-Skim Calibration Pass Generator to dial in exact sub-0.01 mm finishing Z offset">🎯 Z-Skim Calibration…</button>
+        </div>
         <div class="row-gap modal-footer-actions">
           <button type="button" class="btn btn-danger" id="btnZ1CancelUpload" style="display:none;" disabled title="Cancel active .NC upload to Makera Z1">✕ Cancel Upload</button>
           <button type="button" class="btn btn-primary" id="btnZ1UploadOnly" disabled title="Upload .NC file to Z1 SD card without starting playback">⬆ Upload Only</button>
           <button type="button" class="btn btn-z1-run" id="btnZ1UploadAndRun" disabled title="Upload .NC file and start machining on Makera Z1 (requires machine Idle)">▶ Upload &amp; Run</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Z-Skim Calibration Pass Generator Modal -->
+  <div class="modal-backdrop" id="zCalModal" style="display:none;">
+    <div class="modal modal-z-cal">
+      <div class="modal-header">
+        <div>
+          <h3>🎯 Z-Skim Calibration Pass</h3>
+          <div class="muted-note" style="margin:2px 0 0 0;">
+            Step down in tiny increments (down to 0.001 mm) over a small test patch to dial in exact finishing Z offset before a full-area pass.
+          </div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseZCalModal" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body zcal-body">
+        <div class="grid-2">
+          <label class="field">
+            <span>Tool</span>
+            <select id="zCalToolId"></select>
+          </label>
+          <label class="field">
+            <span>Reference Surface</span>
+            <select id="zCalRefSurface">
+              <option value="flat_field" selected>Flat Field (-(face + top_offset))</option>
+              <option value="rim">Rim Top (-face_depth)</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="grid-3">
+          <label class="field">
+            <span>Patch X (mm)</span>
+            <input type="number" id="zCalPatchX" step="0.1" min="-100" max="100" value="0" />
+          </label>
+          <label class="field">
+            <span>Patch Y (mm)</span>
+            <input type="number" id="zCalPatchY" step="0.1" min="-100" max="100" value="0" />
+          </label>
+          <label class="field">
+            <span>Patch Diameter (mm)</span>
+            <input type="number" id="zCalPatchDiameter" step="0.5" min="1" max="15" value="4.0" />
+          </label>
+        </div>
+
+        <div class="grid-3">
+          <label class="field">
+            <span>Start Offset (mm)</span>
+            <input type="number" id="zCalStartOffset" step="0.005" min="-1" max="2" value="0.05" />
+          </label>
+          <label class="field">
+            <span>End Offset (mm)</span>
+            <input type="number" id="zCalEndOffset" step="0.005" min="-1" max="2" value="-0.05" />
+          </label>
+          <label class="field">
+            <span>Step (mm)</span>
+            <input type="number" id="zCalStepMm" step="0.001" min="0.001" max="0.5" value="0.01" />
+          </label>
+        </div>
+
+        <div class="grid-2" style="align-items:center;">
+          <label class="field" style="margin-bottom:0;">
+            <span>Pause Mode Between Steps</span>
+            <select id="zCalPauseMode">
+              <option value="m0" selected>M0 Pause (Resume on click or Stop)</option>
+              <option value="dwell">G4 P5 (5-second dwell)</option>
+            </select>
+          </label>
+          <div class="zcal-checks">
+            <label class="check-row" style="margin-top:0;" title="Shift Z=0 up by Face Skim Depth so Z=0 sits on the machined rim top">
+              <input type="checkbox" id="zCalZeroAtPostFacingRim" />
+              <span>Z=0 at post-facing rim</span>
+            </label>
+            <label class="check-row" style="margin-top:4px;" title="Leave unchecked (default) so this calibration job runs 1× T&lt;n&gt; M6 to lock in tool length, then check Skip M6 on your follow-up full pass.">
+              <input type="checkbox" id="zCalSkipToolChange" />
+              <span>Skip M6 (tool already loaded)</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="zcal-readout" id="zCalStepReadout">11 steps: +0.050 → -0.050 mm by 0.010 mm</div>
+
+        <pre id="zCalPreviewBox" class="gcode-box" style="display:none; max-height:200px; margin-top:8px;"></pre>
+        <div class="z1-send-feedback" id="zCalFeedback" style="display:none;" role="status" aria-live="polite"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" id="btnCloseZCalModal2">Close</button>
+        <div class="row-gap modal-footer-actions">
+          <button type="button" class="btn btn-secondary" id="btnZCalPreview">👁 Preview .NC</button>
+          <button type="button" class="btn btn-accent" id="btnZCalDownload">⬇ Download .NC</button>
+          <button type="button" class="btn btn-z1" id="btnZCalSendToZ1" title="Upload Z-Skim Calibration .NC to Makera Z1 (auto_z_probe=OFF so active G54 is preserved)">🚀 Send to Z1</button>
         </div>
       </div>
     </div>

@@ -18,9 +18,10 @@ use coincam_core::funcexpr::{self, CancelToken, FuncMode, GridSpec};
 use coincam_core::gcode::export_side_gcode;
 use coincam_core::geometry::{
     apply_rim_only_overlay_to_z, build_target_surface_z, compute_effective_grid_resolution,
-    create_coin_grid, encode_grid_f32_b64, evaluate_anisotropic_overlay_field,
+    create_coin_grid, encode_grid_f32_b64, evaluate_anisotropic_overlay_layers,
     generate_procedural_coin_relief, mesh_to_normalized_relief, parse_mesh_bytes,
-    summarize_mesh_bounds, CoinGrid, Triangle3,
+    sample_image_relief_transformed, summarize_mesh_bounds, AnisoOverlayLayerField, CoinGrid,
+    Triangle3,
 };
 use coincam_core::kernels::{
     AsyncComputeAccelerator, BoxFuture, CpuAccelerator, ToolKernel, ToolProfileParams,
@@ -52,6 +53,16 @@ struct CachedMeshAsset {
     tris: Vec<Triangle3>,
 }
 
+#[derive(Clone)]
+struct CachedHeightmapAsset {
+    filename: String,
+    byte_len: usize,
+    shared_two_sided: bool,
+    width: usize,
+    height: usize,
+    data: Vec<f32>,
+}
+
 struct CachedFuncRaster {
     width: usize,
     height: usize,
@@ -68,6 +79,8 @@ struct CachedOverlayImage {
 struct WasmSessionState {
     obverse_mesh: Option<CachedMeshAsset>,
     reverse_mesh: Option<CachedMeshAsset>,
+    obverse_heightmap: Option<CachedHeightmapAsset>,
+    reverse_heightmap: Option<CachedHeightmapAsset>,
     cached_results_obverse: Vec<OperationResult>,
     cached_results_reverse: Vec<OperationResult>,
     func_rasters: HashMap<String, CachedFuncRaster>,
@@ -241,28 +254,134 @@ struct AssetStatusSummary {
 fn build_asset_status(project: &CoinProject) -> AssetStatusSummary {
     SESSION.with(|cell| {
         let state = cell.borrow();
-        let make_side = |setup: &SideReliefSetup, mesh: &Option<CachedMeshAsset>| {
+        let make_side = |setup: &SideReliefSetup,
+                         mesh: &Option<CachedMeshAsset>,
+                         hm: &Option<CachedHeightmapAsset>| {
             let loaded = if setup.source_type == "procedural" || setup.source_type == "function" {
                 true
+            } else if setup.source_type == "heightmap" {
+                hm.is_some()
             } else {
-                mesh.is_some()
+                mesh.is_some() || hm.is_some()
             };
             SideAssetStatus {
                 source_type: setup.source_type.clone(),
                 source_filename: setup
                     .source_filename
                     .clone()
-                    .or_else(|| mesh.as_ref().map(|m| m.filename.clone())),
+                    .or_else(|| mesh.as_ref().map(|m| m.filename.clone()))
+                    .or_else(|| hm.as_ref().map(|h| h.filename.clone())),
                 shared_two_sided: setup.shared_two_sided
-                    || mesh.as_ref().map(|m| m.shared_two_sided).unwrap_or(false),
+                    || mesh.as_ref().map(|m| m.shared_two_sided).unwrap_or(false)
+                    || hm.as_ref().map(|h| h.shared_two_sided).unwrap_or(false),
                 loaded,
             }
         };
         AssetStatusSummary {
-            obverse: make_side(&project.obverse, &state.obverse_mesh),
-            reverse: make_side(&project.reverse, &state.reverse_mesh),
+            obverse: make_side(&project.obverse, &state.obverse_mesh, &state.obverse_heightmap),
+            reverse: make_side(&project.reverse, &state.reverse_mesh, &state.reverse_heightmap),
         }
     })
+}
+
+fn is_heightmap_ext(ext: &str) -> bool {
+    matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff")
+}
+
+/// Decode an 8-bit or 16-bit grayscale/color image into a normalized [0, 1] float32 buffer
+/// with row 0 = bottom (-Y), matching Python `decode_image_to_float_array`.
+fn decode_heightmap_bytes(bytes: &[u8]) -> Result<(usize, usize, Vec<f32>), String> {
+    let img = image::load_from_memory(bytes)
+        .map_err(|e| format!("Failed to decode heightmap image: {e}"))?;
+    let width = img.width() as usize;
+    let height = img.height() as usize;
+    if width == 0 || height == 0 {
+        return Err("Heightmap image has zero dimensions".to_string());
+    }
+
+    let mut raw = vec![0.0_f32; width * height];
+    match img {
+        image::DynamicImage::ImageLuma16(buf) => {
+            for y in 0..height {
+                let dst_row = (height - 1 - y) * width;
+                for x in 0..width {
+                    raw[dst_row + x] = buf.get_pixel(x as u32, y as u32).0[0] as f32;
+                }
+            }
+        }
+        image::DynamicImage::ImageLumaA16(buf) => {
+            for y in 0..height {
+                let dst_row = (height - 1 - y) * width;
+                for x in 0..width {
+                    let p = buf.get_pixel(x as u32, y as u32).0;
+                    let a = (p[1] as f32) / 65535.0;
+                    raw[dst_row + x] = (p[0] as f32) * a;
+                }
+            }
+        }
+        image::DynamicImage::ImageRgba8(buf) => {
+            for y in 0..height {
+                let dst_row = (height - 1 - y) * width;
+                for x in 0..width {
+                    let p = buf.get_pixel(x as u32, y as u32).0;
+                    let a = (p[3] as f32) / 255.0;
+                    let lum = 0.299 * (p[0] as f32) + 0.587 * (p[1] as f32) + 0.114 * (p[2] as f32);
+                    raw[dst_row + x] = lum * a;
+                }
+            }
+        }
+        image::DynamicImage::ImageRgba16(buf) => {
+            for y in 0..height {
+                let dst_row = (height - 1 - y) * width;
+                for x in 0..width {
+                    let p = buf.get_pixel(x as u32, y as u32).0;
+                    let a = (p[3] as f32) / 65535.0;
+                    let lum = 0.299 * (p[0] as f32) + 0.587 * (p[1] as f32) + 0.114 * (p[2] as f32);
+                    raw[dst_row + x] = lum * a;
+                }
+            }
+        }
+        image::DynamicImage::ImageLumaA8(buf) => {
+            for y in 0..height {
+                let dst_row = (height - 1 - y) * width;
+                for x in 0..width {
+                    let p = buf.get_pixel(x as u32, y as u32).0;
+                    let a = (p[1] as f32) / 255.0;
+                    raw[dst_row + x] = (p[0] as f32) * a;
+                }
+            }
+        }
+        other => {
+            let buf = other.to_luma8();
+            for y in 0..height {
+                let dst_row = (height - 1 - y) * width;
+                for x in 0..width {
+                    raw[dst_row + x] = buf.get_pixel(x as u32, y as u32).0[0] as f32;
+                }
+            }
+        }
+    }
+
+    let mut amin = f32::INFINITY;
+    let mut amax = f32::NEG_INFINITY;
+    for &v in &raw {
+        if v < amin {
+            amin = v;
+        }
+        if v > amax {
+            amax = v;
+        }
+    }
+    if amax > amin {
+        let inv = 1.0 / (amax - amin);
+        for v in &mut raw {
+            *v = ((*v - amin) * inv).clamp(0.0, 1.0);
+        }
+    } else {
+        raw.fill(0.0);
+    }
+
+    Ok((width, height, raw))
 }
 
 fn parse_project_or_default(project_json: &str) -> Result<CoinProject, JsValue> {
@@ -292,6 +411,44 @@ fn ensure_mesh_for_side(
         .next()
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
+    if is_heightmap_ext(&ext) {
+        let already_cached = SESSION.with(|cell| {
+            let state = cell.borrow();
+            let slot = if side == "reverse" {
+                &state.reverse_heightmap
+            } else {
+                &state.obverse_heightmap
+            };
+            slot.as_ref()
+                .map(|h| h.filename == fname && h.byte_len == bytes.len())
+                .unwrap_or(false)
+        });
+        if already_cached {
+            return Ok(true);
+        }
+        let (width, height, data) = decode_heightmap_bytes(bytes)
+            .map_err(|e| js_err(format!("Failed to decode heightmap '{fname}': {e}")))?;
+        let cached = CachedHeightmapAsset {
+            filename: fname.to_string(),
+            byte_len: bytes.len(),
+            shared_two_sided,
+            width,
+            height,
+            data,
+        };
+        SESSION.with(|cell| {
+            let mut state = cell.borrow_mut();
+            if side == "reverse" {
+                state.reverse_heightmap = Some(cached);
+                state.reverse_mesh = None;
+            } else {
+                state.obverse_heightmap = Some(cached);
+                state.obverse_mesh = None;
+            }
+        });
+        return Ok(true);
+    }
+
     if ext != "stl" && ext != "obj" {
         return Ok(false);
     }
@@ -323,8 +480,10 @@ fn ensure_mesh_for_side(
         let mut state = cell.borrow_mut();
         if side == "reverse" {
             state.reverse_mesh = Some(cached);
+            state.reverse_heightmap = None;
         } else {
             state.obverse_mesh = Some(cached);
+            state.obverse_heightmap = None;
         }
     });
     Ok(true)
@@ -884,6 +1043,22 @@ fn build_norm_relief_for_side(project: &CoinProject, side: &str, grid: &CoinGrid
     };
     let base_norm = if setup.source_type == "function" {
         build_function_norm_relief(setup, side, grid)
+    } else if setup.source_type == "heightmap" {
+        let maybe_relief = SESSION.with(|cell| {
+            let state = cell.borrow();
+            let hm = if side == "reverse" {
+                &state.reverse_heightmap
+            } else {
+                &state.obverse_heightmap
+            };
+            hm.as_ref()
+                .map(|h| sample_image_relief_transformed(&h.data, h.height, h.width, grid, setup))
+        });
+        if let Some(norm) = maybe_relief {
+            norm
+        } else {
+            generate_procedural_coin_relief(grid, side, &project.blank.flip_axis, Some(setup))
+        }
     } else if setup.source_type == "mesh" {
         let maybe_relief = SESSION.with(|cell| {
             let state = cell.borrow();
@@ -955,18 +1130,18 @@ fn build_target_surface_z_for_side(
     target_z
 }
 
-fn evaluate_anisotropic_overlay_field_for_side(
+fn evaluate_anisotropic_overlay_layers_for_side(
     base_norm: &[f32],
     setup: &SideReliefSetup,
     side: &str,
     grid: &CoinGrid,
     region_filter: Option<&str>,
     clearance_mm: f64,
-) -> Option<(Vec<f32>, Vec<u8>)> {
+) -> Vec<AnisoOverlayLayerField> {
     if !setup.has_active_anisotropic_overlays() {
-        return None;
+        return Vec::new();
     }
-    evaluate_anisotropic_overlay_field(
+    evaluate_anisotropic_overlay_layers(
         base_norm,
         grid,
         setup,
@@ -979,12 +1154,12 @@ fn evaluate_anisotropic_overlay_field_for_side(
     )
 }
 
-fn build_aniso_overlay_by_op_for_side(
+fn build_aniso_overlay_layers_by_op_for_side(
     project: &CoinProject,
     side_key: &str,
     base_norm: &[f32],
     grid: &CoinGrid,
-) -> Vec<(String, Vec<f32>, Vec<u8>)> {
+) -> Vec<(String, Vec<AnisoOverlayLayerField>)> {
     let side_setup = if side_key == "reverse" {
         &project.reverse
     } else {
@@ -1006,15 +1181,16 @@ fn build_aniso_overlay_by_op_for_side(
         {
             continue;
         }
-        if let Some((scalar, mask)) = evaluate_anisotropic_overlay_field_for_side(
+        let layers = evaluate_anisotropic_overlay_layers_for_side(
             base_norm,
             side_setup,
             side_key,
             grid,
             Some(op.aniso_region_mask.as_str()),
             op.aniso_clearance_mm.max(0.0),
-        ) {
-            out.push((op.id.clone(), scalar, mask));
+        );
+        if !layers.is_empty() {
+            out.push((op.id.clone(), layers));
         }
     }
     out
@@ -1203,6 +1379,29 @@ pub fn set_relief_asset(
     .to_string())
 }
 
+#[wasm_bindgen]
+pub fn clear_relief_asset(side: &str) {
+    SESSION.with(|cell| {
+        let mut state = cell.borrow_mut();
+        if side == "reverse" {
+            state.reverse_mesh = None;
+            state.reverse_heightmap = None;
+            state.cached_results_reverse.clear();
+        } else if side == "obverse" {
+            state.obverse_mesh = None;
+            state.obverse_heightmap = None;
+            state.cached_results_obverse.clear();
+        } else {
+            state.obverse_mesh = None;
+            state.reverse_mesh = None;
+            state.obverse_heightmap = None;
+            state.reverse_heightmap = None;
+            state.cached_results_obverse.clear();
+            state.cached_results_reverse.clear();
+        }
+    });
+}
+
 // ============================================================================
 // Relief Preview, Upload & Procedural Reset
 // ============================================================================
@@ -1320,9 +1519,83 @@ pub fn upload_relief_json(
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
+    if is_heightmap_ext(&ext) {
+        let (width, height, data) = decode_heightmap_bytes(&asset_bytes)
+            .map_err(|e| js_err(format!("Failed to decode heightmap image: {e}")))?;
+        let is_both = side == "both";
+        let targets: Vec<&str> = if is_both {
+            vec!["obverse", "reverse"]
+        } else if side == "reverse" {
+            vec!["reverse"]
+        } else {
+            vec!["obverse"]
+        };
+
+        for &s in &targets {
+            let setup = if s == "reverse" {
+                &mut project.reverse
+            } else {
+                &mut project.obverse
+            };
+            let shared_flag = if is_both {
+                true
+            } else if preserve_settings {
+                setup.shared_two_sided
+            } else {
+                false
+            };
+            setup.source_type = "heightmap".to_string();
+            setup.source_filename = Some(filename.to_string());
+            setup.mesh_info = None;
+            setup.shared_two_sided = shared_flag;
+            if !preserve_settings {
+                setup.offset_x = 0.0;
+                setup.offset_y = 0.0;
+                setup.scale_pct = 100.0;
+                setup.aspect_ratio_x = 1.0;
+                setup.rotate_deg = 0.0;
+                setup.z_floor_pct = 0.0;
+            }
+
+            let cached = CachedHeightmapAsset {
+                filename: filename.to_string(),
+                byte_len: asset_bytes.len(),
+                shared_two_sided: shared_flag,
+                width,
+                height,
+                data: data.clone(),
+            };
+            SESSION.with(|cell| {
+                let mut state = cell.borrow_mut();
+                if s == "reverse" {
+                    state.reverse_heightmap = Some(cached);
+                    state.reverse_mesh = None;
+                    state.cached_results_reverse.clear();
+                } else {
+                    state.obverse_heightmap = Some(cached);
+                    state.obverse_mesh = None;
+                    state.cached_results_obverse.clear();
+                }
+            });
+        }
+
+        let resp = serde_json::json!({
+            "ok": true,
+            "kind": "heightmap",
+            "filename": filename,
+            "width": width,
+            "height": height,
+            "sides": targets,
+            "project": project,
+            "asset_status": build_asset_status(&project),
+        });
+        return serde_json::to_string(&resp)
+            .map_err(|e| js_err(format!("Serialization error: {e}")));
+    }
+
     if ext != "stl" && ext != "obj" {
         return Err(js_err(
-            "Unsupported file type in Web-Only WASM mode. Upload a .stl or .obj 3D mesh.",
+            "Unsupported file type in Web-Only WASM mode. Upload a .stl/.obj 3D mesh or a .png/.jpg/.webp/.bmp/.tif heightmap image.",
         ));
     }
 
@@ -1378,9 +1651,11 @@ pub fn upload_relief_json(
             let mut state = cell.borrow_mut();
             if s == "reverse" {
                 state.reverse_mesh = Some(cached);
+                state.reverse_heightmap = None;
                 state.cached_results_reverse.clear();
             } else {
                 state.obverse_mesh = Some(cached);
+                state.obverse_heightmap = None;
                 state.cached_results_obverse.clear();
             }
         });
@@ -1431,9 +1706,11 @@ pub fn reset_procedural_json(project_json: &str, side: &str) -> Result<String, J
             let mut state = cell.borrow_mut();
             if s == "reverse" {
                 state.reverse_mesh = None;
+                state.reverse_heightmap = None;
                 state.cached_results_reverse.clear();
             } else {
                 state.obverse_mesh = None;
+                state.obverse_heightmap = None;
                 state.cached_results_obverse.clear();
             }
         });
@@ -1544,14 +1821,16 @@ pub async fn generate_toolpaths_stream(
     let norm_relief = build_norm_relief_for_side(&run_project, side_key, &grid);
     let target_z = build_target_surface_z_for_side(&norm_relief, side_setup, side_key, &grid);
     let aniso_b_opt = sample_aniso_image_b_for_side(side_key, side_setup, &grid);
-    let aniso_ov_by_op = build_aniso_overlay_by_op_for_side(&run_project, side_key, &norm_relief, &grid);
+    let aniso_ov_layers_by_op =
+        build_aniso_overlay_layers_by_op_for_side(&run_project, side_key, &norm_relief, &grid);
     let extras = SideToolpathExtras {
         target_z_override: Some(&target_z),
         aniso_image_b: aniso_b_opt.as_deref(),
-        aniso_overlay_by_op: if aniso_ov_by_op.is_empty() {
+        aniso_overlay_by_op: None,
+        aniso_overlay_layers_by_op: if aniso_ov_layers_by_op.is_empty() {
             None
         } else {
-            Some(aniso_ov_by_op.as_slice())
+            Some(aniso_ov_layers_by_op.as_slice())
         },
     };
 
@@ -1610,6 +1889,8 @@ struct ExportGcodeRequest {
     zero_at_post_facing_rim: bool,
     #[serde(default)]
     z_offset_mm: f64,
+    #[serde(default)]
+    skip_tool_change: bool,
 }
 
 #[wasm_bindgen]
@@ -1648,15 +1929,16 @@ pub fn export_gcode_json(req_json: &str) -> Result<String, JsValue> {
         let norm_relief = build_norm_relief_for_side(&req.project, side_key, &grid);
         let target_z = build_target_surface_z_for_side(&norm_relief, side_setup, side_key, &grid);
         let aniso_b_opt = sample_aniso_image_b_for_side(side_key, side_setup, &grid);
-        let aniso_ov_by_op =
-            build_aniso_overlay_by_op_for_side(&req.project, side_key, &norm_relief, &grid);
+        let aniso_ov_layers_by_op =
+            build_aniso_overlay_layers_by_op_for_side(&req.project, side_key, &norm_relief, &grid);
         let extras = SideToolpathExtras {
             target_z_override: Some(&target_z),
             aniso_image_b: aniso_b_opt.as_deref(),
-            aniso_overlay_by_op: if aniso_ov_by_op.is_empty() {
+            aniso_overlay_by_op: None,
+            aniso_overlay_layers_by_op: if aniso_ov_layers_by_op.is_empty() {
                 None
             } else {
-                Some(aniso_ov_by_op.as_slice())
+                Some(aniso_ov_layers_by_op.as_slice())
             },
         };
         let accel = CpuAccelerator;
@@ -1692,6 +1974,7 @@ pub fn export_gcode_json(req_json: &str) -> Result<String, JsValue> {
         req.selected_op_ids.as_deref(),
         req.zero_at_post_facing_rim,
         req.z_offset_mm,
+        req.skip_tool_change,
     );
 
     if files.is_empty() {
@@ -2462,7 +2745,7 @@ pub fn compute_anisotropic_field_json(
 
     let eval_single_layer = |target_op: Option<&coincam_core::models::OperationParams>,
                              norm_ref: &[f32],
-                             aniso_ov_res: Option<(Vec<f32>, Vec<u8>)>,
+                             aniso_ov_layer: Option<&AnisoOverlayLayerField>,
                              use_ov_mask_directly: bool|
      -> (Vec<f32>, Vec<u8>, Vec<f32>) {
         let is_rim_only = target_op.is_some_and(|o| o.aniso_region_mask == "rim_only");
@@ -2505,7 +2788,8 @@ pub fn compute_anisotropic_field_json(
             .map(|o| o.aniso_source.as_str())
             .unwrap_or("side_input");
 
-        let region_mask_u8 = if let Some((_, ref ov_mask)) = aniso_ov_res {
+        let mut region_mask_u8 = if let Some(ov_layer) = aniso_ov_layer {
+            let ov_mask = &ov_layer.mask;
             if use_ov_mask_directly || target_op.is_none() {
                 ov_mask.clone()
             } else if let Some(op) = target_op {
@@ -2550,9 +2834,9 @@ pub fn compute_anisotropic_field_json(
             .and_then(|o| o.aniso_light_azimuth_deg)
             .unwrap_or(side_setup.aniso_light_azimuth_deg);
 
-        let has_aniso_ov = aniso_ov_res.is_some();
-        let scalar_input: Vec<f32> = if let Some((ov_scalar, _)) = aniso_ov_res {
-            ov_scalar
+        let has_aniso_ov = aniso_ov_layer.is_some();
+        let scalar_input: Vec<f32> = if let Some(ov_layer) = aniso_ov_layer {
+            ov_layer.scalar.clone()
         } else if source == "image" {
             if let Some(op) = target_op {
                 let key = format!("{side_key}:{}", op.id);
@@ -2570,6 +2854,19 @@ pub fn compute_anisotropic_field_json(
         } else {
             norm_ref.to_vec()
         };
+
+        if let Some(op) = target_op {
+            if op.aniso_skip_dark_bg && source != "preset" {
+                let dark_thresh = op.aniso_dark_threshold as f32;
+                for i in 0..n {
+                    if region_mask_u8[i] != 0
+                        && !(scalar_input[i].is_finite() && scalar_input[i] > dark_thresh)
+                    {
+                        region_mask_u8[i] = 0;
+                    }
+                }
+            }
+        }
 
         let cfg = AnisoFieldConfig {
             source: source.to_string(),
@@ -2596,6 +2893,18 @@ pub fn compute_anisotropic_field_json(
                 contrast: side_setup.aniso_relight_contrast,
             },
             radius_mm: Some(grid.cut_radius()),
+            island_random_enabled: aniso_ov_layer
+                .map(|l| l.island_random_enabled)
+                .unwrap_or(side_setup.aniso_island_random_enabled),
+            island_mode: aniso_ov_layer
+                .map(|l| l.island_mode.clone())
+                .unwrap_or_else(|| side_setup.aniso_island_mode.clone()),
+            island_threshold: aniso_ov_layer
+                .map(|l| l.island_threshold)
+                .unwrap_or(side_setup.aniso_island_threshold as f32),
+            island_seed: aniso_ov_layer
+                .map(|l| l.island_seed)
+                .unwrap_or(side_setup.aniso_island_seed),
             ..AnisoFieldConfig::default()
         };
 
@@ -2646,12 +2955,42 @@ pub fn compute_anisotropic_field_json(
         }
     };
 
+    let eval_ov_layers = |target_op: Option<&coincam_core::models::OperationParams>,
+                          norm_ref: &[f32],
+                          ov_layers: &[AnisoOverlayLayerField],
+                          use_ov_mask_directly: bool|
+     -> (Vec<f32>, Vec<u8>, Vec<f32>) {
+        let mut acc_theta = vec![0.0_f32; n];
+        let mut acc_mask = vec![0_u8; n];
+        let mut acc_lum = vec![0.0_f32; n];
+        let mut has_any = false;
+        for ov_layer in ov_layers {
+            let (l_th, l_mk, l_lm) =
+                eval_single_layer(target_op, norm_ref, Some(ov_layer), use_ov_mask_directly);
+            if !has_any {
+                acc_theta = l_th;
+                acc_mask = l_mk.into_iter().map(|m| if m != 0 { 1 } else { 0 }).collect();
+                acc_lum = l_lm;
+                has_any = true;
+            } else {
+                for i in 0..n {
+                    if l_mk[i] != 0 {
+                        acc_theta[i] = l_th[i];
+                        acc_lum[i] = l_lm[i];
+                        acc_mask[i] = 1;
+                    }
+                }
+            }
+        }
+        (acc_theta, acc_mask, acc_lum)
+    };
+
     let eval_op_field = |op: &coincam_core::models::OperationParams| -> (Vec<f32>, Vec<u8>, Vec<f32>) {
         let clearance = op.aniso_clearance_mm.max(0.0);
         let source = op.aniso_source.as_str();
         let is_rim_only = op.aniso_region_mask == "rim_only";
-        let op_ov_res = if source == "side_input" && has_aniso_overlays {
-            evaluate_anisotropic_overlay_field_for_side(
+        let op_ov_layers = if source == "side_input" && has_aniso_overlays {
+            evaluate_anisotropic_overlay_layers_for_side(
                 &norm,
                 side_setup,
                 side_key,
@@ -2660,10 +2999,14 @@ pub fn compute_anisotropic_field_json(
                 clearance,
             )
         } else {
-            None
+            Vec::new()
         };
 
-        if op_ov_res.is_none() && is_rim_only && source == "side_input" && has_rim {
+        if !op_ov_layers.is_empty() {
+            return eval_ov_layers(Some(op), &norm, &op_ov_layers, false);
+        }
+
+        if is_rim_only && source == "side_input" && has_rim {
             let layers = side_setup.effective_overlay_layers();
             if layers
                 .iter()
@@ -2720,7 +3063,7 @@ pub fn compute_anisotropic_field_json(
                 return eval_single_layer(Some(op), &op_norm, None, false);
             }
         }
-        eval_single_layer(Some(op), &norm, op_ov_res, false)
+        eval_single_layer(Some(op), &norm, None, false)
     };
 
     let (theta, eff_mask_u8, lum, meta_op): (
@@ -2770,27 +3113,55 @@ pub fn compute_anisotropic_field_json(
         };
 
         // 1. Base / inner-field anisotropic texture
+        // On a Flat Anisotropic side, if enabled non-rim ops only cover a subset
+        // (e.g. a `field_only` overlay op without a `model_only`/`all` op), composite
+        // the base side field first so the main anisotropic model is never dropped.
+        let non_rim_covers_main = non_rim_ops
+            .iter()
+            .any(|o| o.aniso_region_mask == "all" || o.aniso_region_mask == "model_only");
+        if is_flat_aniso && !non_rim_covers_main {
+            let (th, mk, lm) = eval_single_layer(None, &norm, None, false);
+            composite_layer(th, mk, lm);
+        }
         if !non_rim_ops.is_empty() {
             for op in &non_rim_ops {
                 let (th, mk, lm) = eval_op_field(op);
                 composite_layer(th, mk, lm);
             }
-        } else if is_flat_aniso {
-            let (th, mk, lm) = eval_single_layer(None, &norm, None, false);
-            composite_layer(th, mk, lm);
         }
 
         // 2. Enabled blend=="anisotropic" overlay layers (rim_only, field_only, model_only, all)
+        // Skip overlay layers already covered by an enabled side_input anisotropic_engrave op
+        // so op-level filters (e.g. aniso_skip_dark_bg, aniso_clearance_mm, aniso_field_threshold)
+        // are not overwritten back to mask=255 by the raw overlay composite.
+        let overlay_layer_covered_by_ops = |layer_mask_mode: &str| -> bool {
+            enabled_aniso_ops.iter().any(|o| {
+                if o.aniso_source != "side_input" {
+                    return false;
+                }
+                match o.aniso_region_mask.as_str() {
+                    "rim_only" => layer_mask_mode == "rim_only",
+                    "all" => layer_mask_mode != "rim_only",
+                    rm => layer_mask_mode == rm,
+                }
+            })
+        };
+
         if has_aniso_overlays {
-            if let Some((ov_scalar, ov_mask)) = evaluate_anisotropic_overlay_field_for_side(
+            let ov_layers = evaluate_anisotropic_overlay_layers_for_side(
                 &norm,
                 side_setup,
                 side_key,
                 &grid,
                 None,
                 0.0,
-            ) {
-                let (th, mk, lm) = eval_single_layer(None, &norm, Some((ov_scalar, ov_mask)), true);
+            );
+            let uncovered_ov_layers: Vec<AnisoOverlayLayerField> = ov_layers
+                .into_iter()
+                .filter(|l| !overlay_layer_covered_by_ops(l.mask_mode.as_str()))
+                .collect();
+            if !uncovered_ov_layers.is_empty() {
+                let (th, mk, lm) = eval_ov_layers(None, &norm, &uncovered_ov_layers, true);
                 composite_layer(th, mk, lm);
             }
         }

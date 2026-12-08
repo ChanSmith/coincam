@@ -5,7 +5,7 @@ use crate::anisotropic::{
 };
 use crate::geometry::{
     build_target_surface_z, compute_effective_grid_resolution, create_coin_grid, encode_grid_f32_b64,
-    CoinGrid,
+    AnisoOverlayLayerField, CoinGrid,
 };
 use crate::kernels::{
     bilinear_sample, build_tool_kernel, compute_surface_contact_z_with_accel_async,
@@ -63,6 +63,7 @@ pub struct CutChain {
     pub priority: i32,
     pub pass_group: i32,
     pub exempt_stock_prune: bool,
+    pub feed_override: Option<f64>,
 }
 
 impl CutChain {
@@ -75,6 +76,7 @@ impl CutChain {
             priority: 0,
             pass_group: 0,
             exempt_stock_prune: false,
+            feed_override: None,
         }
     }
 }
@@ -584,6 +586,7 @@ pub fn clip_chains_to_polar_area_mask(
                     priority: template.priority,
                     pass_group: template.pass_group,
                     exempt_stock_prune: template.exempt_stock_prune,
+                    feed_override: template.feed_override,
                 });
             } else {
                 buf.clear();
@@ -985,14 +988,14 @@ pub fn link_chains_into_moves(
                 }
             } else if can_stay_down {
                 if dist_xy > 1e-4 || (sz - pz).abs() > 1e-4 {
-                    moves.push(ToolpathMove::new(MoveKind::Cut, sx, sy, sz, role));
+                    moves.push(ToolpathMove::with_feed(MoveKind::Cut, sx, sy, sz, role, ch.feed_override));
                 }
             } else if use_low_bridge {
                 if z_bridge > pz + 1e-5 {
-                    moves.push(ToolpathMove::new(MoveKind::Cut, px, py, z_bridge, role));
+                    moves.push(ToolpathMove::with_feed(MoveKind::Cut, px, py, z_bridge, role, ch.feed_override));
                 }
                 if dist_xy > 1e-4 {
-                    moves.push(ToolpathMove::new(MoveKind::Cut, sx, sy, z_bridge, role));
+                    moves.push(ToolpathMove::with_feed(MoveKind::Cut, sx, sy, z_bridge, role, ch.feed_override));
                 }
                 if (z_bridge - sz).abs() > 1e-5 {
                     moves.push(ToolpathMove::new(MoveKind::Plunge, sx, sy, sz, role));
@@ -1067,12 +1070,13 @@ pub fn link_chains_into_moves(
         };
 
         for pt in body_pts.iter().skip(1) {
-            moves.push(ToolpathMove::new(
+            moves.push(ToolpathMove::with_feed(
                 MoveKind::Cut,
                 pt[0] as f64,
                 pt[1] as f64,
                 pt[2] as f64,
                 role,
+                ch.feed_override,
             ));
         }
 
@@ -1574,6 +1578,7 @@ fn generate_rim_edge_draft_chains(
                 priority: 2,
                 pass_group: m as i32,
                 exempt_stock_prune: true,
+                feed_override: None,
             });
         }
     }
@@ -1734,6 +1739,7 @@ fn generate_circular_rim_chains(
                     priority: 2,
                     pass_group,
                     exempt_stock_prune: false,
+                    feed_override: None,
                 }];
             }
             for k in 0..=n_seg {
@@ -1773,6 +1779,7 @@ fn generate_circular_rim_chains(
             priority: 2,
             pass_group,
             exempt_stock_prune: false,
+            feed_override: None,
         }];
     }
 
@@ -1826,6 +1833,7 @@ fn generate_circular_rim_chains(
             priority: 2,
             pass_group,
             exempt_stock_prune: false,
+            feed_override: None,
         });
     }
     chains
@@ -1977,6 +1985,7 @@ fn generate_scanline_chains(
                 priority: 0,
                 pass_group,
                 exempt_stock_prune: false,
+                feed_override: None,
             });
         }
     }
@@ -2016,6 +2025,7 @@ fn build_flat_ring_chain(
         priority: 2,
         pass_group,
         exempt_stock_prune: true,
+        feed_override: None,
     })
 }
 
@@ -2092,6 +2102,7 @@ fn build_flat_spiral_chain(
         priority: 1,
         pass_group,
         exempt_stock_prune: true,
+        feed_override: None,
     })
 }
 
@@ -2178,6 +2189,7 @@ fn generate_spiral_chains(
             priority: 1,
             pass_group,
             exempt_stock_prune: exempt,
+            feed_override: None,
         }];
     }
 
@@ -2222,6 +2234,7 @@ fn generate_spiral_chains(
             priority: 0,
             pass_group,
             exempt_stock_prune: false,
+            feed_override: None,
         });
     }
     chains
@@ -3062,6 +3075,7 @@ fn plan_anisotropic_engrave_moves(
     norm_relief: Option<&[f32]>,
     aniso_image_b: Option<&[f32]>,
     aniso_overlay: Option<(&[f32], &[u8])>,
+    aniso_overlay_layers: Option<&[AnisoOverlayLayerField]>,
 ) -> (Vec<ToolpathMove>, Vec<String>) {
     let w = grid.nx;
     let h = grid.ny;
@@ -3118,13 +3132,25 @@ fn plan_anisotropic_engrave_moves(
     let r_rim_lo = r_inner_raw + clearance;
     let r_rim_hi = r_outer - clearance;
 
-    let valid_aniso_ov = if op.aniso_source == "side_input" {
+    let valid_aniso_ov_layers: Option<&[AnisoOverlayLayerField]> = if op.aniso_source == "side_input"
+    {
+        aniso_overlay_layers
+            .filter(|layers| !layers.is_empty() && layers.iter().all(|l| l.scalar.len() == n && l.mask.len() == n))
+    } else {
+        None
+    };
+    let valid_aniso_ov = if valid_aniso_ov_layers.is_none() && op.aniso_source == "side_input" {
         aniso_overlay.filter(|(s, m)| s.len() == n && m.len() == n)
     } else {
         None
     };
 
-    if valid_aniso_ov.is_none() && is_rim_only && op.aniso_source == "side_input" && has_rim {
+    if valid_aniso_ov_layers.is_none()
+        && valid_aniso_ov.is_none()
+        && is_rim_only
+        && op.aniso_source == "side_input"
+        && has_rim
+    {
         let mut rz_min = f32::INFINITY;
         let mut rz_max = f32::NEG_INFINITY;
         for i in 0..n {
@@ -3250,7 +3276,8 @@ fn plan_anisotropic_engrave_moves(
         contour_perpendicular: side_setup
             .map(|s| s.aniso_contour_perpendicular)
             .unwrap_or(false),
-        relight_enabled: valid_aniso_ov.is_none()
+        relight_enabled: valid_aniso_ov_layers.is_none()
+            && valid_aniso_ov.is_none()
             && side_setup
                 .map(|s| s.aniso_relight_enabled && s.source_type == "mesh")
                 .unwrap_or(false),
@@ -3270,16 +3297,29 @@ fn plan_anisotropic_engrave_moves(
             contrast: side_setup.map(|s| s.aniso_relight_contrast).unwrap_or(1.0),
         },
         radius_mm: Some(grid.cut_radius()),
+        island_random_enabled: side_setup
+            .map(|s| s.aniso_island_random_enabled)
+            .unwrap_or(false),
+        island_mode: side_setup
+            .map(|s| s.aniso_island_mode.clone())
+            .unwrap_or_else(|| "offset".to_string()),
+        island_threshold: side_setup
+            .map(|s| s.aniso_island_threshold as f32)
+            .unwrap_or(0.12),
+        island_seed: side_setup.map(|s| s.aniso_island_seed).unwrap_or(42),
         ..AnisoFieldConfig::default()
     };
 
     let eff_relief_depth = if is_flat_aniso_side { 0.0 } else { relief_depth };
-    let (theta, eff_mask, luminance) =
-        if cfg.mapping_mode == "two_image_flip" && cfg.source != "preset" {
-            let img_a: Vec<f32> = if cfg.relight_enabled && eff_relief_depth > 1e-6 {
-                relight_scalar_field(&base_norm, w, h, dx, eff_relief_depth, &cfg.relight)
+    let eval_field = |scalar_in: &[f32],
+                      mask_in: &[u8],
+                      layer_cfg: &AnisoFieldConfig|
+     -> (Vec<f32>, Vec<u8>, Vec<f32>) {
+        if layer_cfg.mapping_mode == "two_image_flip" && layer_cfg.source != "preset" {
+            let img_a: Vec<f32> = if layer_cfg.relight_enabled && eff_relief_depth > 1e-6 {
+                relight_scalar_field(scalar_in, w, h, dx, eff_relief_depth, &layer_cfg.relight)
             } else {
-                base_norm.clone()
+                scalar_in.to_vec()
             };
             let img_b_owned: Vec<f32>;
             let img_b_slice: &[f32] = match aniso_image_b {
@@ -3305,7 +3345,7 @@ fn plan_anisotropic_engrave_moves(
                 w,
                 h,
                 dx,
-                &region_mask,
+                mask_in,
                 flip_mode,
                 cell_mm,
                 az_a,
@@ -3315,16 +3355,71 @@ fn plan_anisotropic_engrave_moves(
             )
         } else {
             let (th, lum) = compute_anisotropic_field(
-                &base_norm,
-                &region_mask,
+                scalar_in,
+                mask_in,
                 w,
                 h,
                 dx,
                 eff_relief_depth,
-                &cfg,
+                layer_cfg,
             );
-            (th, region_mask, lum)
-        };
+            (th, mask_in.to_vec(), lum)
+        }
+    };
+
+    let skip_dark_bg = op.aniso_skip_dark_bg && op.aniso_source != "preset";
+    let dark_thresh = op.aniso_dark_threshold as f32;
+
+    let (theta, eff_mask, luminance) = if let Some(layers) = valid_aniso_ov_layers {
+        let mut acc_theta = vec![0.0_f32; n];
+        let mut acc_mask = vec![0_u8; n];
+        let mut acc_lum = vec![0.0_f32; n];
+        let mut has_any = false;
+        for lf in layers {
+            let mut l_mask = vec![0_u8; n];
+            for i in 0..n {
+                if region_mask[i] != 0
+                    && lf.mask[i] != 0
+                    && (!skip_dark_bg || (lf.scalar[i].is_finite() && lf.scalar[i] > dark_thresh))
+                {
+                    l_mask[i] = 1;
+                }
+            }
+            let mut l_cfg = cfg.clone();
+            l_cfg.relight_enabled = false;
+            l_cfg.island_random_enabled = lf.island_random_enabled;
+            l_cfg.island_mode = lf.island_mode.clone();
+            l_cfg.island_threshold = lf.island_threshold;
+            l_cfg.island_seed = lf.island_seed;
+            let (l_th, l_mk, l_lm) = eval_field(&lf.scalar, &l_mask, &l_cfg);
+            if !has_any {
+                acc_theta = l_th;
+                acc_mask = l_mk.into_iter().map(|m| if m != 0 { 1 } else { 0 }).collect();
+                acc_lum = l_lm;
+                has_any = true;
+            } else {
+                for i in 0..n {
+                    if l_mk[i] != 0 {
+                        acc_theta[i] = l_th[i];
+                        acc_lum[i] = l_lm[i];
+                        acc_mask[i] = 1;
+                    }
+                }
+            }
+        }
+        (acc_theta, acc_mask, acc_lum)
+    } else {
+        if skip_dark_bg {
+            for i in 0..n {
+                if region_mask[i] != 0
+                    && !(base_norm[i].is_finite() && base_norm[i] > dark_thresh)
+                {
+                    region_mask[i] = 0;
+                }
+            }
+        }
+        eval_field(&base_norm, &region_mask, &cfg)
+    };
 
     let stepover = op.stepover.max(0.01);
     let stitch_tol = op.aniso_stitch_tol_mm.max(0.0);
@@ -3474,6 +3569,7 @@ pub async fn plan_operation_async(
         norm_relief,
         None,
         None,
+        None,
     )
     .await
 }
@@ -3494,6 +3590,7 @@ pub async fn plan_operation_async_with_aniso_b(
     norm_relief: Option<&[f32]>,
     aniso_image_b: Option<&[f32]>,
     aniso_overlay: Option<(&[f32], &[u8])>,
+    aniso_overlay_layers: Option<&[AnisoOverlayLayerField]>,
 ) -> OperationResult {
     let n_cells = grid.ny * grid.nx;
     let eff_face_depth = if let Some(ss) = side_setup {
@@ -3582,6 +3679,7 @@ pub async fn plan_operation_async_with_aniso_b(
                 norm_relief,
                 aniso_image_b,
                 aniso_overlay,
+                aniso_overlay_layers,
             );
             direct_moves = Some(amoves);
             op_warnings = warns;
@@ -3667,7 +3765,6 @@ pub async fn plan_operation_async_with_aniso_b(
                 && (r_rim_mid <= r_face_limit + 1e-4)
                 && ((r_rim_mid - r_tool) <= r_rim_inner - 0.02)
                 && ((r_rim_mid + r_tool) >= r_cut - 1e-4);
-            let eff_step = op.stepover.min((0.95 * tool.diameter).max(0.05)).max(0.01);
 
             contact_initial = compute_surface_contact_z_with_accel_async(
                 &planning_stock,
@@ -3681,15 +3778,29 @@ pub async fn plan_operation_async_with_aniso_b(
             .await;
 
             if z_face_target < -1e-4 {
+                let total_depth = -z_face_target;
                 let sd = op.max_stepdown.max(0.005);
                 let mut levels = Vec::new();
-                let mut z_cur = -sd;
-                while z_cur > z_face_target + 1e-5 {
-                    levels.push(z_cur);
-                    z_cur -= sd;
+                if let Some(final_sd) = op.face_final_stepdown {
+                    if final_sd > 0.0 && final_sd < total_depth - 1e-6 {
+                        let rough_depth = total_depth - final_sd;
+                        let n_rough = ((rough_depth / sd - 1e-9).ceil() as usize).max(1);
+                        let step_rough = rough_depth / (n_rough as f64);
+                        for k in 0..n_rough {
+                            levels.push(-((k + 1) as f64) * step_rough);
+                        }
+                        levels.push(z_face_target);
+                    }
                 }
-                if levels.is_empty() || (levels[levels.len() - 1] - z_face_target).abs() > 0.005 {
-                    levels.push(z_face_target);
+                if levels.is_empty() {
+                    let mut z_cur = -sd;
+                    while z_cur > z_face_target + 1e-5 {
+                        levels.push(z_cur);
+                        z_cur -= sd;
+                    }
+                    if levels.is_empty() || (levels[levels.len() - 1] - z_face_target).abs() > 0.005 {
+                        levels.push(z_face_target);
+                    }
                 }
 
                 let r_face_mask_lim = (r_face_limit + 0.5 * dx) as f32;
@@ -3718,6 +3829,27 @@ pub async fn plan_operation_async_with_aniso_b(
                         continue;
                     }
 
+                    let is_final_level = lvl_idx + 1 == levels.len();
+                    let raw_level_step = if is_final_level {
+                        match op.face_final_stepover {
+                            Some(v) if v > 0.0 => v,
+                            _ => op.stepover,
+                        }
+                    } else {
+                        op.stepover
+                    };
+                    let level_step = raw_level_step
+                        .min((0.95 * tool.diameter).max(0.05))
+                        .max(0.002);
+                    let level_feed = if is_final_level {
+                        match op.face_final_feed_xy {
+                            Some(v) if v > 0.0 => Some(v),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+
                     let base_pg = (lvl_idx as i32) * 4;
                     let mut lvl_chains: Vec<CutChain> = Vec::new();
 
@@ -3731,7 +3863,7 @@ pub async fn plan_operation_async_with_aniso_b(
                             build_flat_spiral_chain(
                                 0.0,
                                 r_spiral_outer,
-                                eff_step,
+                                level_step,
                                 z_eff_f64,
                                 grid,
                                 outside_in,
@@ -3784,11 +3916,11 @@ pub async fn plan_operation_async_with_aniso_b(
                         || (face_rim_mode == "single_ring" && !can_single_ring))
                         && has_rim
                     {
-                        // Case B: Interior spiral at op.stepover + finer circular spiral across rim zone + closing ring
+                        // Case B: Interior spiral at level_step + finer circular spiral across rim zone + closing ring
                         let raw_rim_step = op.face_rim_stepover.unwrap_or_else(|| {
-                            (((0.35 * op.stepover) * 1000.0).round() / 1000.0).max(0.05)
+                            (((0.35 * raw_level_step) * 1000.0).round() / 1000.0).max(0.05)
                         });
-                        let eff_rim_step = raw_rim_step.min(eff_step).max(0.01);
+                        let eff_rim_step = raw_rim_step.min(level_step).max(0.002);
                         let r_inner_zone = (r_rim_inner - r_tool).max(0.0).min(r_face_ring);
                         let pg_int = if outside_in { base_pg + 1 } else { base_pg };
                         let pg_rim = if outside_in { base_pg } else { base_pg + 1 };
@@ -3797,7 +3929,7 @@ pub async fn plan_operation_async_with_aniso_b(
                             build_flat_spiral_chain(
                                 0.0,
                                 r_inner_zone,
-                                eff_step,
+                                level_step,
                                 z_eff_f64,
                                 grid,
                                 outside_in,
@@ -3856,7 +3988,7 @@ pub async fn plan_operation_async_with_aniso_b(
                         if let Some(c) = build_flat_spiral_chain(
                             0.0,
                             r_face_ring,
-                            eff_step,
+                            level_step,
                             z_eff_f64,
                             grid,
                             outside_in,
@@ -3870,6 +4002,11 @@ pub async fn plan_operation_async_with_aniso_b(
                     }
 
                     if !lvl_chains.is_empty() {
+                        if let Some(lf) = level_feed {
+                            for c in &mut lvl_chains {
+                                c.feed_override = Some(lf);
+                            }
+                        }
                         let segs_lvl = chains_to_segments(&lvl_chains);
                         if !segs_lvl.is_empty() {
                             stamp_toolpath_into_stock_with_accel_async(
@@ -4059,6 +4196,7 @@ pub async fn plan_operation_async_with_aniso_b(
                                             priority: 2,
                                             pass_group: grp_base + (m as i32),
                                             exempt_stock_prune: true,
+                                            feed_override: None,
                                         });
                                     }
                                 }
@@ -4103,6 +4241,7 @@ pub async fn plan_operation_async_with_aniso_b(
                                     priority: 2,
                                     pass_group: grp_base + (m as i32),
                                     exempt_stock_prune: true,
+                                    feed_override: None,
                                 });
                             }
                         }
@@ -4276,6 +4415,7 @@ pub async fn plan_operation_async_with_aniso_b(
                                     priority: 0,
                                     pass_group: lvl as i32,
                                     exempt_stock_prune: false,
+                                    feed_override: None,
                                 });
                             } else if any_active {
                                 let mut dilated = vec![false; n_seg];
@@ -4306,6 +4446,7 @@ pub async fn plan_operation_async_with_aniso_b(
                                         priority: 0,
                                         pass_group: lvl as i32,
                                         exempt_stock_prune: false,
+                                        feed_override: None,
                                     });
                                 }
                                 for (s_idx, e_idx) in runs {
@@ -4321,6 +4462,7 @@ pub async fn plan_operation_async_with_aniso_b(
                                         priority: 0,
                                         pass_group: lvl as i32,
                                         exempt_stock_prune: false,
+                                        feed_override: None,
                                     });
                                 }
                             }
@@ -5758,6 +5900,8 @@ pub struct SideToolpathExtras<'a> {
     pub aniso_image_b: Option<&'a [f32]>,
     /// Optional pre-evaluated `(op_id, scalar_norm, mask_u8)` for `blend == "anisotropic"` overlays.
     pub aniso_overlay_by_op: Option<&'a [(String, Vec<f32>, Vec<u8>)]>,
+    /// Optional pre-evaluated per-layer `blend == "anisotropic"` overlay fields (preserving per-layer island randomization).
+    pub aniso_overlay_layers_by_op: Option<&'a [(String, Vec<AnisoOverlayLayerField>)]>,
 }
 
 pub async fn generate_side_toolpaths_stream_async(
@@ -5899,6 +6043,11 @@ pub async fn generate_side_toolpaths_stream_async_with_extras(
                 .find(|(oid, _, _)| oid == &op.id)
                 .map(|(_, s, m)| (s.as_slice(), m.as_slice()))
         });
+        let op_aniso_ov_layers = extras.aniso_overlay_layers_by_op.and_then(|list| {
+            list.iter()
+                .find(|(oid, _)| oid == &op.id)
+                .map(|(_, layers)| layers.as_slice())
+        });
         let res = plan_operation_async_with_aniso_b(
             op,
             tool,
@@ -5914,6 +6063,7 @@ pub async fn generate_side_toolpaths_stream_async_with_extras(
             Some(norm_relief),
             extras.aniso_image_b,
             op_aniso_ov,
+            op_aniso_ov_layers,
         )
         .await;
         active_stock = res.stock_after.clone();
@@ -7279,5 +7429,477 @@ mod tests {
             .filter(|m| m.kind == MoveKind::Cut)
             .count();
         assert_eq!(cut_empty, 0, "clearance > rim_width/2 should produce 0 cuts");
+    }
+
+    #[test]
+    fn test_anisotropic_engrave_skip_dark_bg_three_zone_overlay() {
+        let blank = BlankSetup {
+            diameter: 40.0,
+            thickness: 3.0,
+            rim_margin: 0.0,
+            grid_resolution: 0.25,
+            ..BlankSetup::default()
+        };
+        let grid = create_coin_grid(&blank, 513);
+        let n = grid.nx * grid.ny;
+        let mut norm = vec![0.0_f32; n];
+        let mut ov_scalar = vec![0.0_f32; n];
+        let mut ov_mask = vec![0_u8; n];
+
+        for iy in 0..grid.ny {
+            let y = grid.ys[iy] as f64;
+            for ix in 0..grid.nx {
+                let idx = iy * grid.nx + ix;
+                if !grid.cut_mask[idx] {
+                    continue;
+                }
+                let x = grid.xs[ix] as f64;
+                let r = x.hypot(y);
+                if r <= 5.0 {
+                    // Zone 1: large center shape
+                    norm[idx] = 0.9;
+                } else {
+                    // Field region (Zones 2 & 3)
+                    ov_mask[idx] = 1;
+                    let d_pos = (x - 11.0).hypot(y);
+                    let d_neg = (x + 11.0).hypot(y);
+                    if d_pos <= 3.0 || d_neg <= 3.0 {
+                        // Zone 2: small background overlay shapes
+                        ov_scalar[idx] = 0.85;
+                    }
+                }
+            }
+        }
+
+        let side = SideReliefSetup {
+            surface_mode: "anisotropic".to_string(),
+            face_depth: 0.12,
+            top_offset: 0.0,
+            relief_depth: 0.0,
+            add_coin_rim: false,
+            ..SideReliefSetup::default()
+        };
+        let target_z = build_target_surface_z(&norm, &grid, &side);
+        let tool = crate::models::default_coin_project()
+            .tools
+            .into_iter()
+            .find(|t| t.tool_type == ToolType::DiamondDrag)
+            .expect("default_project must include a diamond_drag tool");
+
+        let ov_layer = AnisoOverlayLayerField {
+            scalar: ov_scalar,
+            mask: ov_mask,
+            mask_mode: "field_only".to_string(),
+            island_random_enabled: true,
+            island_mode: "offset".to_string(),
+            island_threshold: 0.12,
+            island_seed: 42,
+        };
+
+        let op_skip = OperationParams {
+            id: "obv_op_bg_shapes".to_string(),
+            name: "Aniso BG Shapes".to_string(),
+            enabled: true,
+            tool_id: tool.id.clone(),
+            strategy: StrategyType::AnisotropicEngrave,
+            stepover: 0.18,
+            aniso_algorithm: "stripe_phasor".to_string(),
+            aniso_engrave_depth_mm: 0.03,
+            aniso_region_mask: "field_only".to_string(),
+            aniso_field_threshold: 0.20,
+            aniso_skip_dark_bg: true,
+            aniso_dark_threshold: 0.12,
+            aniso_clearance_mm: 0.0,
+            aniso_source: "side_input".to_string(),
+            ..OperationParams::default()
+        };
+
+        let (moves_skip, _warnings) = plan_anisotropic_engrave_moves(
+            &op_skip,
+            &tool,
+            &target_z,
+            &grid,
+            &blank,
+            side.face_depth,
+            Some(&side),
+            Some(&norm),
+            None,
+            None,
+            Some(std::slice::from_ref(&ov_layer)),
+        );
+        let cuts_skip: Vec<&ToolpathMove> = moves_skip
+            .iter()
+            .filter(|m| m.kind == MoveKind::Cut)
+            .collect();
+        assert!(
+            cuts_skip.len() > 20,
+            "expected cuts strictly inside Zone 2 shapes, got {}",
+            cuts_skip.len()
+        );
+        let mut zone1_cuts = 0usize;
+        let mut zone2_cuts = 0usize;
+        let mut zone3_cuts = 0usize;
+        for mv in &cuts_skip {
+            let r = mv.x.hypot(mv.y);
+            let d_min = (mv.x - 11.0).hypot(mv.y).min((mv.x + 11.0).hypot(mv.y));
+            if r <= 5.0 {
+                zone1_cuts += 1;
+            } else if d_min <= 3.5 {
+                zone2_cuts += 1;
+            } else {
+                zone3_cuts += 1;
+            }
+        }
+        assert_eq!(zone1_cuts, 0, "Zone 1 (center shape) must have 0 cuts");
+        assert_eq!(zone3_cuts, 0, "Zone 3 (empty flat background) must have 0 cuts");
+        assert_eq!(zone2_cuts, cuts_skip.len());
+
+        // Control: with aniso_skip_dark_bg = false, Zone 3 IS cut
+        let mut op_no_skip = op_skip.clone();
+        op_no_skip.aniso_skip_dark_bg = false;
+        let (moves_all, _) = plan_anisotropic_engrave_moves(
+            &op_no_skip,
+            &tool,
+            &target_z,
+            &grid,
+            &blank,
+            side.face_depth,
+            Some(&side),
+            Some(&norm),
+            None,
+            None,
+            Some(std::slice::from_ref(&ov_layer)),
+        );
+        let zone3_no_skip = moves_all
+            .iter()
+            .filter(|m| m.kind == MoveKind::Cut)
+            .filter(|m| {
+                let r = m.x.hypot(m.y);
+                let d_min = (m.x - 11.0).hypot(m.y).min((m.x + 11.0).hypot(m.y));
+                r > 5.5 && d_min > 3.5
+            })
+            .count();
+        assert!(
+            zone3_no_skip > 20,
+            "control without skip_dark_bg should cut in Zone 3, got {zone3_no_skip}"
+        );
+    }
+
+    #[test]
+    fn test_face_top_final_stepover_multi_level() {
+        let blank = BlankSetup {
+            diameter: 30.0,
+            thickness: 3.0,
+            rim_margin: 0.0,
+            grid_resolution: 0.25,
+            ..BlankSetup::default()
+        };
+        let grid = create_coin_grid(&blank, 513);
+        let n = grid.nx * grid.ny;
+        let norm = vec![0.0_f32; n];
+        let side = SideReliefSetup {
+            face_depth: 0.20,
+            top_offset: 0.0,
+            relief_depth: 0.5,
+            add_coin_rim: true,
+            rim_width: 1.5,
+            ..SideReliefSetup::default()
+        };
+        let target_z = build_target_surface_z(&norm, &grid, &side);
+        let initial_stock = vec![0.0_f32; n];
+        let tool = crate::models::default_coin_project()
+            .tools
+            .into_iter()
+            .find(|t| t.tool_type == ToolType::Flat)
+            .expect("default_project must include a flat endmill");
+
+        let make_op = |final_step: Option<f64>| OperationParams {
+            id: "obv_face_final_test".to_string(),
+            name: "Face Top".to_string(),
+            enabled: true,
+            tool_id: tool.id.clone(),
+            strategy: StrategyType::FaceTop,
+            stepover: 1.25,
+            max_stepdown: 0.05,
+            face_rim_mode: "single_ring".to_string(),
+            face_rim_stepover: None,
+            face_final_stepover: final_step,
+            ..OperationParams::default()
+        };
+
+        let dist_by_level = |moves: &[ToolpathMove]| -> Vec<(f64, f64)> {
+            let targets = [-0.05_f64, -0.10, -0.15, -0.20];
+            let mut sums = vec![0.0_f64; targets.len()];
+            let mut prev: Option<(f64, f64, f64)> = None;
+            for m in moves {
+                if let Some((px, py, pz)) = prev {
+                    if m.kind == MoveKind::Cut && (m.z - pz).abs() < 1e-3 {
+                        let d = (m.x - px).hypot(m.y - py);
+                        for (idx, &zt) in targets.iter().enumerate() {
+                            if (m.z - zt).abs() < 0.008 {
+                                sums[idx] += d;
+                                break;
+                            }
+                        }
+                    }
+                }
+                prev = Some((m.x, m.y, m.z));
+            }
+            targets.into_iter().zip(sums).collect()
+        };
+
+        let res_fine = plan_operation(
+            &make_op(Some(0.15)),
+            &tool,
+            &target_z,
+            &initial_stock,
+            &grid,
+            &blank,
+            side.face_depth,
+            Some(&side),
+            None,
+            None,
+            None,
+        );
+        let res_same = plan_operation(
+            &make_op(None),
+            &tool,
+            &target_z,
+            &initial_stock,
+            &grid,
+            &blank,
+            side.face_depth,
+            Some(&side),
+            None,
+            None,
+            None,
+        );
+
+        let d_fine = dist_by_level(&res_fine.moves);
+        let d_same = dist_by_level(&res_same.moves);
+
+        // Intermediate Z levels (-0.05, -0.10, -0.15) must match baseline coarse stepover
+        for i in 0..3 {
+            assert!(
+                d_fine[i].1 > 100.0,
+                "intermediate level {:?} expected coarse cuts, got {:.2}",
+                d_fine[i].0,
+                d_fine[i].1
+            );
+            assert!(
+                (d_fine[i].1 - d_same[i].1).abs() < 1e-2,
+                "intermediate level {:?} should match baseline ({:.2} vs {:.2})",
+                d_fine[i].0,
+                d_fine[i].1,
+                d_same[i].1
+            );
+        }
+
+        // Final Z level (-0.20) with face_final_stepover=0.15 must be much finer (>> intermediate)
+        let avg_inter = (d_fine[0].1 + d_fine[1].1 + d_fine[2].1) / 3.0;
+        assert!(
+            d_fine[3].1 > avg_inter * 4.0,
+            "final level cut distance ({:.2}) should be >> intermediate ({:.2})",
+            d_fine[3].1,
+            avg_inter
+        );
+        // Baseline (face_final_stepover=None) keeps final level equal to intermediate levels
+        assert!(
+            (d_same[3].1 - d_same[0].1).abs() < 1e-2,
+            "baseline final level ({:.2}) should match intermediate ({:.2})",
+            d_same[3].1,
+            d_same[0].1
+        );
+
+        // Stock stamping must cleanly reach -0.20 across the blank interior
+        let max_err = grid
+            .radius_map
+            .iter()
+            .enumerate()
+            .filter(|(_, &r)| r <= 12.0)
+            .map(|(i, _)| (res_fine.stock_after[i] + 0.20_f32).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_err < 0.01,
+            "stock_after should be stamped cleanly to -0.20 mm, max err={max_err:.4}"
+        );
+    }
+
+    #[test]
+    fn test_face_top_final_stepdown_and_feed_xy() {
+        let mut proj = crate::models::default_coin_project();
+        proj.blank = BlankSetup {
+            diameter: 30.0,
+            thickness: 3.0,
+            rim_margin: 0.0,
+            grid_resolution: 0.25,
+            ..BlankSetup::default()
+        };
+        let grid = create_coin_grid(&proj.blank, 513);
+        let n = grid.nx * grid.ny;
+        let norm = vec![0.0_f32; n];
+        proj.obverse = SideReliefSetup {
+            face_depth: 0.20,
+            top_offset: 0.0,
+            relief_depth: 0.5,
+            add_coin_rim: true,
+            rim_width: 1.5,
+            ..SideReliefSetup::default()
+        };
+        let target_z = build_target_surface_z(&norm, &grid, &proj.obverse);
+        let initial_stock = vec![0.0_f32; n];
+        let tool = proj
+            .tools
+            .iter()
+            .find(|t| t.tool_type == ToolType::Flat)
+            .expect("default_project must include a flat endmill")
+            .clone();
+
+        let make_op = |final_feed: Option<f64>| OperationParams {
+            id: "obv_face_final_sd_feed".to_string(),
+            name: "Face Top".to_string(),
+            enabled: true,
+            tool_id: tool.id.clone(),
+            strategy: StrategyType::FaceTop,
+            stepover: 1.40,
+            max_stepdown: 0.10,
+            feed_xy: 300.0,
+            feed_z: 100.0,
+            face_rim_mode: "single_ring".to_string(),
+            face_rim_stepover: None,
+            face_final_stepover: Some(0.10),
+            face_final_stepdown: Some(0.05),
+            face_final_feed_xy: final_feed,
+            ..OperationParams::default()
+        };
+
+        let op_fast = make_op(Some(600.0));
+        let op_same = make_op(None);
+
+        let res_fast = plan_operation(
+            &op_fast,
+            &tool,
+            &target_z,
+            &initial_stock,
+            &grid,
+            &proj.blank,
+            proj.obverse.face_depth,
+            Some(&proj.obverse),
+            None,
+            None,
+            None,
+        );
+        let res_same = plan_operation(
+            &op_same,
+            &tool,
+            &target_z,
+            &initial_stock,
+            &grid,
+            &proj.blank,
+            proj.obverse.face_depth,
+            Some(&proj.obverse),
+            None,
+            None,
+            None,
+        );
+
+        // Verify exact Z levels [-0.075, -0.150, -0.200]
+        let mut z_levels: Vec<f64> = Vec::new();
+        for m in &res_fast.moves {
+            if m.kind == MoveKind::Cut && m.z < -1e-4 {
+                if !z_levels.iter().any(|&z| (z - m.z).abs() < 1e-3) {
+                    z_levels.push(m.z);
+                }
+            }
+        }
+        z_levels.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        assert_eq!(
+            z_levels.len(),
+            3,
+            "expected exactly 3 Z levels [-0.075, -0.150, -0.200], got {z_levels:?}"
+        );
+        assert!((z_levels[0] - (-0.075)).abs() < 1e-3, "level 0 = {}", z_levels[0]);
+        assert!((z_levels[1] - (-0.150)).abs() < 1e-3, "level 1 = {}", z_levels[1]);
+        assert!((z_levels[2] - (-0.200)).abs() < 1e-3, "level 2 = {}", z_levels[2]);
+
+        // Estimated time with faster final feed (600 vs 300) must be strictly lower
+        assert!(
+            res_fast.stats.estimated_time_sec < res_same.stats.estimated_time_sec * 0.8,
+            "expected faster est time with F600 final pass ({:.1}s vs {:.1}s)",
+            res_fast.stats.estimated_time_sec,
+            res_same.stats.estimated_time_sec
+        );
+
+        // Export G-code and verify F300.0 on roughing passes (-0.075, -0.150) and F600.0 on final (-0.200)
+        proj.operations_obverse = vec![op_fast.clone()];
+        let files = crate::gcode::export_side_gcode(
+            &proj,
+            "obverse",
+            std::slice::from_ref(&res_fast),
+            None,
+            None,
+            false,
+            0.0,
+            true,
+        );
+        assert_eq!(files.len(), 1);
+        let gcode = &files[0].content;
+
+        let mut cur_z = proj.blank.safe_z;
+        let mut cur_f = 0.0_f64;
+        let mut rough_f300_count = 0usize;
+        let mut final_f600_count = 0usize;
+        let mut rough_bad_feed = 0usize;
+        let mut final_bad_feed = 0usize;
+
+        for line in gcode.lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("G1 ") {
+                if trimmed.starts_with("G0 ") {
+                    for tok in trimmed.split_whitespace() {
+                        if let Some(z_str) = tok.strip_prefix('Z') {
+                            if let Ok(z_val) = z_str.parse::<f64>() {
+                                cur_z = z_val;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let mut has_xy = false;
+            for tok in trimmed.split_whitespace() {
+                if tok.starts_with('X') || tok.starts_with('Y') {
+                    has_xy = true;
+                } else if let Some(z_str) = tok.strip_prefix('Z') {
+                    if let Ok(z_val) = z_str.parse::<f64>() {
+                        cur_z = z_val;
+                    }
+                } else if let Some(f_str) = tok.strip_prefix('F') {
+                    if let Ok(f_val) = f_str.parse::<f64>() {
+                        cur_f = f_val;
+                    }
+                }
+            }
+            if has_xy {
+                if (cur_z + 0.075).abs() < 0.002 || (cur_z + 0.150).abs() < 0.002 {
+                    if (cur_f - 300.0).abs() < 0.5 {
+                        rough_f300_count += 1;
+                    } else {
+                        rough_bad_feed += 1;
+                    }
+                } else if (cur_z + 0.200).abs() < 0.002 {
+                    if (cur_f - 600.0).abs() < 0.5 {
+                        final_f600_count += 1;
+                    } else {
+                        final_bad_feed += 1;
+                    }
+                }
+            }
+        }
+
+        assert!(rough_f300_count > 10, "expected F300 roughing moves, got {rough_f300_count}");
+        assert!(final_f600_count > 50, "expected F600 final moves, got {final_f600_count}");
+        assert_eq!(rough_bad_feed, 0, "roughing passes had unexpected feedrate");
+        assert_eq!(final_bad_feed, 0, "final pass had unexpected feedrate");
     }
 }

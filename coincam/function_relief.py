@@ -1691,7 +1691,7 @@ def apply_function_overlay(
     return cur
 
 
-def evaluate_anisotropic_overlay_field(
+def evaluate_anisotropic_overlay_layers(
     base_norm: np.ndarray,
     grid: Any,
     side_setup: SideReliefSetup,
@@ -1699,23 +1699,22 @@ def evaluate_anisotropic_overlay_field(
     overlay_image: Optional[np.ndarray] = None,
     overlay_images: Optional[Dict[str, np.ndarray]] = None,
     clearance_mm: float = 0.0,
-) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+) -> List[Tuple[OverlayLayer, np.ndarray, np.ndarray]]:
     """
-    Evaluate enabled `blend == "anisotropic"` overlay layers (supporting `function`,
-    `image`, and `text` sources with their scale/offset/rotate/tile/range/invert settings)
-    and composite them into `(aniso_scalar_norm: float32[ny, nx], aniso_overlay_mask: uint8[ny, nx])`.
+    Evaluate each enabled `blend == "anisotropic"` overlay layer individually (supporting
+    `function`, `image`, and `text` sources with their scale/offset/rotate/tile/range/invert
+    settings) and return a list of `(layer, ov_scalar: float32[ny, nx], layer_mask: uint8[ny, nx])`
+    in bottom-to-top compositing order.
 
-    - When `region_filter` is `None` (side-level preview), combines ALL enabled
+    - When `region_filter` is `None` (side-level preview), returns ALL enabled
       `blend == "anisotropic"` layers on the side.
     - When `region_filter == "rim_only"`, selects only `mask_mode == "rim_only"` layers.
     - When `region_filter == "all"`, selects non-`rim_only` layers.
     - When `region_filter` is `"field_only"` or `"model_only"`, selects layers with that `mask_mode`.
-
-    Returns `None` if no matching enabled `blend == "anisotropic"` layers exist.
     """
     layers = [l for l in side_setup.effective_overlay_layers() if l.blend == "anisotropic"]
     if not layers:
-        return None
+        return []
 
     if region_filter is not None:
         if region_filter == "rim_only":
@@ -1725,7 +1724,7 @@ def evaluate_anisotropic_overlay_field(
         else:
             layers = [l for l in layers if l.mask_mode == region_filter]
         if not layers:
-            return None
+            return []
 
     orig_base = np.asarray(base_norm, dtype=np.float32)
     cut_mask = grid.cut_mask
@@ -1736,9 +1735,7 @@ def evaluate_anisotropic_overlay_field(
     full_diam = max(1e-3, 2.0 * r_outer)
     eff_clear = max(0.0, float(clearance_mm))
 
-    out_scalar = np.zeros(grid.shape, dtype=np.float32)
-    out_mask = np.zeros(grid.shape, dtype=np.uint8)
-    evaluated_any = False
+    results: List[Tuple[OverlayLayer, np.ndarray, np.ndarray]] = []
 
     for layer in layers:
         proxy = overlay_layer_proxy_setup(side_setup, layer)
@@ -1793,10 +1790,42 @@ def evaluate_anisotropic_overlay_field(
             else:
                 layer_mask = base_m
 
-        out_scalar = np.where(layer_mask, ov, out_scalar)
-        out_mask = np.where(layer_mask, np.uint8(1), out_mask)
-        evaluated_any = True
+        layer_scalar = np.where(layer_mask, ov, np.float32(0.0)).astype(np.float32, copy=False)
+        layer_mask_u8 = np.where(layer_mask, np.uint8(1), np.uint8(0)).astype(np.uint8, copy=False)
+        results.append((layer, layer_scalar, layer_mask_u8))
 
-    if not evaluated_any:
+    return results
+
+
+def evaluate_anisotropic_overlay_field(
+    base_norm: np.ndarray,
+    grid: Any,
+    side_setup: SideReliefSetup,
+    region_filter: Optional[str] = None,
+    overlay_image: Optional[np.ndarray] = None,
+    overlay_images: Optional[Dict[str, np.ndarray]] = None,
+    clearance_mm: float = 0.0,
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """
+    Evaluate enabled `blend == "anisotropic"` overlay layers and composite them into
+    `(aniso_scalar_norm: float32[ny, nx], aniso_overlay_mask: uint8[ny, nx])`.
+    Returns `None` if no matching enabled `blend == "anisotropic"` layers exist.
+    """
+    per_layer = evaluate_anisotropic_overlay_layers(
+        base_norm,
+        grid,
+        side_setup,
+        region_filter=region_filter,
+        overlay_image=overlay_image,
+        overlay_images=overlay_images,
+        clearance_mm=clearance_mm,
+    )
+    if not per_layer:
         return None
+    out_scalar = np.zeros(grid.shape, dtype=np.float32)
+    out_mask = np.zeros(grid.shape, dtype=np.uint8)
+    for _layer, layer_scalar, layer_mask_u8 in per_layer:
+        active = layer_mask_u8 > 0
+        out_scalar = np.where(active, layer_scalar, out_scalar)
+        out_mask = np.where(active, np.uint8(1), out_mask)
     return out_scalar.astype(np.float32, copy=False), out_mask.astype(np.uint8, copy=False)

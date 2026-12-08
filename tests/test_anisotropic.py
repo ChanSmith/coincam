@@ -1362,4 +1362,616 @@ def test_composite_anisotropic_preview_main_field_and_rim_overlay():
     assert np.all(mask_rim_only[inner_field] == 0)
 
 
+def test_per_island_random_orientation_resolution_invariant_and_cache_sig():
+    """
+    Verify Per-Island Random Orientation (`aniso_island_random_enabled`):
+    1. Two spatially separated islands receive DIFFERENT random orientations.
+    2. Pixels within each island stay consistent (identical in flat mode; constant delta in offset mode).
+    3. Background pixels (`scalar <= threshold`) remain untouched.
+    4. Changing `aniso_island_seed` changes island orientations.
+    5. Same two islands at dx=0.2 and dx=0.1 receive the EXACT same random angles.
+    6. Pure-Python fallback matches Rust `_coincam_rs` output bit-for-bit.
+    7. `_canonical_side_setup_for_env_sig` invalidates cache when island fields change.
+    """
+    from coincam.server import _canonical_side_setup_for_env_sig
+    from coincam.toolpath import _apply_island_random_orientation_py, compute_anisotropic_field
+
+    def _build_two_island_scene(dx: float):
+        blank = BlankSetup(diameter=24.0, thickness=3.0, rim_margin=0.0, grid_resolution=dx)
+        grid = create_coin_grid(blank)
+        xx, yy = np.meshgrid(grid.xs, grid.ys)
+        scalar = np.full(grid.shape, 0.02, dtype=np.float32)
+        island1 = ((xx + 4.5) ** 2 + (yy - 2.0) ** 2) <= 1.8 ** 2
+        island2 = ((xx - 4.0) ** 2 + (yy + 2.5) ** 2) <= 1.8 ** 2
+        # Give each island internal variation so offset vs flat is distinguishable
+        scalar[island1] = np.clip(0.55 + 0.15 * (xx[island1] + 4.5) / 1.8, 0.3, 0.95).astype(np.float32)
+        scalar[island2] = np.clip(0.60 + 0.15 * (xx[island2] - 4.0) / 1.8, 0.3, 0.95).astype(np.float32)
+        bg = grid.cut_mask & (~island1) & (~island2)
+        return grid, scalar, island1 & grid.cut_mask, island2 & grid.cut_mask, bg
+
+    grid_c, sc_c, isl1_c, isl2_c, bg_c = _build_two_island_scene(0.20)
+    grid_f, sc_f, isl1_f, isl2_f, bg_f = _build_two_island_scene(0.10)
+
+    base_setup = SideReliefSetup(
+        source_type="heightmap",
+        surface_mode="anisotropic",
+        aniso_mapping_mode="direct_angle",
+        aniso_angle_min_deg=0.0,
+        aniso_angle_max_deg=180.0,
+        add_coin_rim=False,
+        aniso_island_random_enabled=False,
+    )
+    theta_base_c, mask_c, lum_c = compute_anisotropic_field(sc_c, grid_c, base_setup)
+
+    # Flat mode (coarse dx=0.20)
+    flat_setup = base_setup.model_copy(
+        update={
+            "aniso_island_random_enabled": True,
+            "aniso_island_mode": "flat",
+            "aniso_island_threshold": 0.12,
+            "aniso_island_seed": 42,
+        }
+    )
+    theta_flat_c, _, _ = compute_anisotropic_field(sc_c, grid_c, flat_setup)
+
+    # 1 & 2. Each island is uniform in flat mode, and the two islands differ
+    ang1_c = float(theta_flat_c[isl1_c][0])
+    ang2_c = float(theta_flat_c[isl2_c][0])
+    assert np.allclose(theta_flat_c[isl1_c], ang1_c, atol=1e-5)
+    assert np.allclose(theta_flat_c[isl2_c], ang2_c, atol=1e-5)
+    assert abs(math.sin(ang1_c - ang2_c)) > 1e-2, "Two islands must receive distinct orientations"
+
+    # 3. Background pixels stay completely unchanged
+    assert np.allclose(theta_flat_c[bg_c], theta_base_c[bg_c], atol=1e-6)
+
+    # Offset mode: preserves internal gradient + adds constant island delta
+    off_setup = flat_setup.model_copy(update={"aniso_island_mode": "offset"})
+    theta_off_c, _, _ = compute_anisotropic_field(sc_c, grid_c, off_setup)
+    expected_off_1 = np.mod(theta_base_c[isl1_c].astype(np.float64) + ang1_c, math.pi)
+    assert np.allclose(theta_off_c[isl1_c], expected_off_1, atol=1e-4)
+    assert np.allclose(theta_off_c[bg_c], theta_base_c[bg_c], atol=1e-6)
+
+    # 4. Changing seed changes orientations
+    seed2_setup = flat_setup.model_copy(update={"aniso_island_seed": 999})
+    theta_seed2_c, _, _ = compute_anisotropic_field(sc_c, grid_c, seed2_setup)
+    ang1_s2 = float(theta_seed2_c[isl1_c][0])
+    assert abs(math.sin(ang1_s2 - ang1_c)) > 1e-2, "Changing seed must change island orientation"
+
+    # 5. Resolution invariance: dx=0.10 produces the EXACT same angles for both islands!
+    theta_flat_f, _, _ = compute_anisotropic_field(sc_f, grid_f, flat_setup)
+    ang1_f = float(theta_flat_f[isl1_f][0])
+    ang2_f = float(theta_flat_f[isl2_f][0])
+    assert abs(ang1_f - ang1_c) < 1e-5, f"Island 1 angle must match across resolutions: {ang1_c} vs {ang1_f}"
+    assert abs(ang2_f - ang2_c) < 1e-5, f"Island 2 angle must match across resolutions: {ang2_c} vs {ang2_f}"
+
+    # 6. Pure-Python fallback matches Rust output
+    theta_py = _apply_island_random_orientation_py(
+        theta_base_c, lum_c, mask_c, float(grid_c.dx), 0.12, 42, "flat"
+    )
+    assert np.allclose(theta_py, theta_flat_c, atol=1e-5)
+
+    # 7. Cache signature includes all 4 island fields
+    sig_off = _canonical_side_setup_for_env_sig(base_setup)
+    sig_on = _canonical_side_setup_for_env_sig(flat_setup)
+    sig_seed2 = _canonical_side_setup_for_env_sig(seed2_setup)
+    assert sig_off != sig_on
+    assert sig_on != sig_seed2
+    assert sig_on["aniso_island_random_enabled"] is True
+    assert sig_on["aniso_island_mode"] == "flat"
+    assert sig_on["aniso_island_threshold"] == 0.12
+    assert sig_on["aniso_island_seed"] == 42
+
+
+def test_overlay_layer_aniso_island_random_preview_and_toolpath(isolated_workspace_cache: Path):
+    """
+    Verify Per-Island Random Orientation on OverlayLayer (`blend == "anisotropic"`):
+    1. On a `surface_mode="relief"` side (side-level `aniso_island_random_enabled=False`),
+       a `blend="anisotropic"` overlay layer with `aniso_island_random_enabled=True` produces
+       distinct random orientations per island in `/api/preview/anisotropic-field/obverse`.
+    2. A separate `blend="anisotropic"` rim overlay layer with `aniso_island_random_enabled=False`
+       stays smooth (unaffected by the field layer's island randomization).
+    3. `anisotropic_engrave` toolpath generation (`plan_operation`) reflects the overlay layer's
+       per-island randomized orientations (different cut segment angles vs. disabled).
+    4. `_canonical_side_setup_for_env_sig` invalidates cache when overlay `aniso_island_*` changes.
+    """
+    from coincam.models import OverlayLayer
+    from coincam.server import UploadedOverlayImage, _canonical_side_setup_for_env_sig
+
+    # Create a 128x128 grayscale overlay image with two clearly separated bright circular islands
+    img_arr = np.zeros((128, 128), dtype=np.float32)
+    yy_i, xx_i = np.mgrid[0:128, 0:128]
+    # Island A in upper-left, Island B in lower-right
+    c1 = ((xx_i - 40.0) ** 2 + (yy_i - 42.0) ** 2) <= 13.0 ** 2
+    c2 = ((xx_i - 88.0) ** 2 + (yy_i - 86.0) ** 2) <= 13.0 ** 2
+    img_arr[c1] = 0.75
+    img_arr[c2] = 0.75
+
+    field_layer_on = OverlayLayer(
+        id="ov_isl_field",
+        name="Two Islands",
+        enabled=True,
+        source_type="image",
+        image_filename="two_islands.png",
+        blend="anisotropic",
+        mask_mode="all",
+        aniso_island_random_enabled=True,
+        aniso_island_mode="flat",
+        aniso_island_threshold=0.12,
+        aniso_island_seed=42,
+    )
+    field_layer_off = field_layer_on.model_copy(update={"aniso_island_random_enabled": False})
+    field_layer_seed2 = field_layer_on.model_copy(update={"aniso_island_seed": 777})
+
+    rim_layer_smooth = OverlayLayer(
+        id="ov_rim_smooth",
+        name="Smooth Rim",
+        enabled=True,
+        source_type="function",
+        code="0.5",
+        params=[],
+        blend="anisotropic",
+        mask_mode="rim_only",
+        range_mode="unit",
+        aniso_island_random_enabled=False,
+    )
+
+    # 4. Cache signature invalidation
+    setup_off = SideReliefSetup(
+        surface_mode="relief",
+        aniso_island_random_enabled=False,
+        func_overlays=[field_layer_off, rim_layer_smooth],
+    )
+    setup_on = SideReliefSetup(
+        surface_mode="relief",
+        aniso_island_random_enabled=False,
+        func_overlays=[field_layer_on, rim_layer_smooth],
+    )
+    setup_seed2 = SideReliefSetup(
+        surface_mode="relief",
+        aniso_island_random_enabled=False,
+        func_overlays=[field_layer_seed2, rim_layer_smooth],
+    )
+    assert _canonical_side_setup_for_env_sig(setup_off) != _canonical_side_setup_for_env_sig(setup_on)
+    assert _canonical_side_setup_for_env_sig(setup_on) != _canonical_side_setup_for_env_sig(setup_seed2)
+
+    # 1 & 2. Preview endpoint `/api/preview/anisotropic-field/obverse`
+    client = TestClient(app)
+    with server_mod.SESSION._lock:
+        server_mod.SESSION.project.blank = BlankSetup(
+            diameter=24.0, thickness=3.0, rim_margin=0.0, grid_resolution=0.15
+        )
+        server_mod.SESSION.project.obverse = setup_on.model_copy(
+            update={
+                "add_coin_rim": True,
+                "rim_width": 2.0,
+                "aniso_mapping_mode": "direct_angle",
+                "aniso_angle_min_deg": 0.0,
+                "aniso_angle_max_deg": 180.0,
+            }
+        )
+        server_mod.SESSION.project.operations_obverse = []
+        server_mod.SESSION.overlay_images["obverse:ov_isl_field"] = UploadedOverlayImage(
+            filename="two_islands.png",
+            raw_bytes=b"test",
+            decoded_img=img_arr,
+            sha256="test_two_islands_sha256",
+            width=int(img_arr.shape[1]),
+            height=int(img_arr.shape[0]),
+        )
+
+    r_on = client.get("/api/preview/anisotropic-field/obverse")
+    assert r_on.status_code == 200
+    body_on = r_on.json()
+    w, h = int(body_on["width"]), int(body_on["height"])
+    theta_on = np.frombuffer(base64.b64decode(body_on["theta_b64"]), dtype=np.uint8).reshape((h, w))
+    lum_on = np.frombuffer(base64.b64decode(body_on["luminance_b64"]), dtype=np.uint8).reshape((h, w))
+
+    # Locate inner-field island pixels in upper-left (y > 0, x < 0) and lower-right (y < 0, x > 0)
+    xs_p = np.linspace(body_on["x_min"], body_on["x_max"], w)
+    ys_p = np.linspace(body_on["y_min"], body_on["y_max"], h)
+    xx_p, yy_p = np.meshgrid(xs_p, ys_p)
+    rr_p = np.hypot(xx_p, yy_p)
+    r_inner_p = 12.0 - 2.0
+    isl_a_p = (rr_p < r_inner_p - 0.5) & (lum_on > 100) & (xx_p < 0.0)
+    isl_b_p = (rr_p < r_inner_p - 0.5) & (lum_on > 100) & (xx_p > 0.0)
+    assert np.count_nonzero(isl_a_p) >= 15
+    assert np.count_nonzero(isl_b_p) >= 15
+
+    # In flat mode, each island has a single uniform angle, and the two islands differ!
+    ang_a = int(np.median(theta_on[isl_a_p]))
+    ang_b = int(np.median(theta_on[isl_b_p]))
+    assert abs(ang_a - ang_b) >= 5, (
+        f"Expected distinct random orientations for the two islands, got {ang_a} vs {ang_b}"
+    )
+
+    # Compare against rim_layer_smooth: rim pixels should stay uniform (not randomized)
+    rim_p = (rr_p >= r_inner_p + 0.4) & (rr_p <= 12.0 - 0.4)
+    assert np.count_nonzero(rim_p) >= 20
+    rim_vals = theta_on[rim_p]
+    assert int(rim_vals.max()) - int(rim_vals.min()) <= 2, "Smooth rim overlay must stay uniform"
+
+    # Compare against disabled (`aniso_island_random_enabled=False`): both islands had equal scalar 0.75 -> same angle
+    with server_mod.SESSION._lock:
+        server_mod.SESSION.project.obverse.func_overlays = [field_layer_off, rim_layer_smooth]
+    r_off = client.get("/api/preview/anisotropic-field/obverse")
+    assert r_off.status_code == 200
+    body_off = r_off.json()
+    theta_off = np.frombuffer(base64.b64decode(body_off["theta_b64"]), dtype=np.uint8).reshape((h, w))
+    ang_a_off = int(np.median(theta_off[isl_a_p]))
+    ang_b_off = int(np.median(theta_off[isl_b_p]))
+    assert abs(ang_a_off - ang_b_off) <= 2, "With island random disabled, identical islands must share orientation"
+
+    # 3. Toolpath generation (`plan_operation` with `StrategyType.ANISOTROPIC_ENGRAVE`)
+    blank = BlankSetup(diameter=24.0, thickness=3.0, rim_margin=0.0, grid_resolution=0.15)
+    grid = create_coin_grid(blank)
+    norm_relief = np.zeros(grid.shape, dtype=np.float32)
+    tp_setup_on = setup_on.model_copy(
+        update={
+            "add_coin_rim": True,
+            "rim_width": 2.0,
+            "aniso_mapping_mode": "direct_angle",
+            "aniso_angle_min_deg": 0.0,
+            "aniso_angle_max_deg": 180.0,
+        }
+    )
+    tp_setup_off = tp_setup_on.model_copy(update={"func_overlays": [field_layer_off, rim_layer_smooth]})
+    target_z = build_target_surface_z(norm_relief, grid, tp_setup_on)
+    tool = {t.id: t for t in build_default_tools()}["diamond_drag_rigid"]
+    op = OperationParams(
+        id="op_ov_isl_aniso",
+        name="Overlay Island Aniso",
+        tool_id=tool.id,
+        strategy=StrategyType.ANISOTROPIC_ENGRAVE,
+        stepover=0.35,
+        rpm=0,
+        feed_xy=600.0,
+        feed_z=150.0,
+        aniso_algorithm="stripe_phasor",
+        aniso_engrave_depth_mm=0.03,
+        aniso_region_mask="all",
+        aniso_source="side_input",
+    )
+
+    def _mean_seg_angle_in_disk(res, cx: float, cy: float, rad: float) -> float:
+        vecs = []
+        for i in range(1, len(res.moves)):
+            m0, m1 = res.moves[i - 1], res.moves[i]
+            if m1.kind != "cut":
+                continue
+            mx = 0.5 * (m0.x + m1.x)
+            my = 0.5 * (m0.y + m1.y)
+            if math.hypot(mx - cx, my - cy) > rad:
+                continue
+            dx_m, dy_m = m1.x - m0.x, m1.y - m0.y
+            seg_len = math.hypot(dx_m, dy_m)
+            if seg_len < 1e-4:
+                continue
+            ang = math.atan2(dy_m, dx_m) % math.pi
+            vecs.append((math.cos(2.0 * ang) * seg_len, math.sin(2.0 * ang) * seg_len))
+        assert len(vecs) > 0, f"Expected cut segments inside island at ({cx:.1f}, {cy:.1f})"
+        sx = sum(v[0] for v in vecs)
+        sy = sum(v[1] for v in vecs)
+        return (0.5 * math.atan2(sy, sx)) % math.pi
+
+    res_on = plan_operation(
+        op,
+        tool,
+        target_z,
+        target_z.copy(),
+        grid,
+        blank,
+        face_depth=tp_setup_on.face_depth,
+        side_setup=tp_setup_on,
+        norm_relief=norm_relief,
+        overlay_images={"ov_isl_field": img_arr},
+    )
+    res_off = plan_operation(
+        op,
+        tool,
+        target_z,
+        target_z.copy(),
+        grid,
+        blank,
+        face_depth=tp_setup_off.face_depth,
+        side_setup=tp_setup_off,
+        norm_relief=norm_relief,
+        overlay_images={"ov_isl_field": img_arr},
+    )
+
+    # Compute exact island centers in coin (x, y) mm from the sampled preview luminance
+    cx_a, cy_a = float(xx_p[isl_a_p].mean()), float(yy_p[isl_a_p].mean())
+    cx_b, cy_b = float(xx_p[isl_b_p].mean()), float(yy_p[isl_b_p].mean())
+
+    tp_ang_a_on = _mean_seg_angle_in_disk(res_on, cx_a, cy_a, 1.8)
+    tp_ang_b_on = _mean_seg_angle_in_disk(res_on, cx_b, cy_b, 1.8)
+    assert abs(math.sin(tp_ang_a_on - tp_ang_b_on)) > 0.1, (
+        f"Expected distinct groove angles in toolpath for the two islands, got {tp_ang_a_on:.3f} vs {tp_ang_b_on:.3f}"
+    )
+
+    # With island randomization disabled, the two islands have identical groove angles
+    tp_ang_a_off = _mean_seg_angle_in_disk(res_off, cx_a, cy_a, 1.8)
+    tp_ang_b_off = _mean_seg_angle_in_disk(res_off, cx_b, cy_b, 1.8)
+    assert abs(math.sin(tp_ang_a_off - tp_ang_b_off)) < 0.12, (
+        f"Expected matching groove angles when disabled, got {tp_ang_a_off:.3f} vs {tp_ang_b_off:.3f}"
+    )
+
+
+def test_anisotropic_preview_hybrid_relief_vs_flat_with_field_only_overlay(
+    isolated_workspace_cache: Path,
+):
+    """
+    Verify /api/preview/anisotropic-field/obverse for a main model + field_only anisotropic overlay:
+    1. On `surface_mode="relief"` with a `field_only` anisotropic overlay + `field_only` op,
+       the raised 3D model stays unmasked (`mask == 0` -> 3D PBR lighting) while the field has `mask == 255`.
+    2. On `surface_mode="anisotropic"` with ONLY a `field_only` overlay + `field_only` op,
+       the base flat-anisotropic model is STILL composited underneath (`mask == 255` on BOTH
+       model and field) so the main model is never dropped from the preview.
+    """
+    from coincam.models import OverlayLayer
+
+    blank = BlankSetup(diameter=40.0, thickness=3.0, rim_margin=0.0, grid_resolution=0.25)
+
+    # Center disk main model (r <= 6mm -> norm = 1.0, r > 6mm -> norm = 0.0)
+    ov_layer = OverlayLayer(
+        id="ov_field_shimmer",
+        name="Field Shimmer",
+        enabled=True,
+        source_type="function",
+        mode="simple",
+        code="0.2 + 0.6 * (0.5 + 0.5 * sin(8 * x))",
+        params=[],
+        blend="anisotropic",
+        mask_mode="field_only",
+        field_threshold=0.2,
+    )
+    op_field = OperationParams(
+        id="obv_op_aniso_overlay",
+        name="Anisotropic Engrave (Overlay)",
+        enabled=True,
+        tool_id="diamond_drag_rigid",
+        strategy=StrategyType.ANISOTROPIC_ENGRAVE,
+        stepover=0.10,
+        rpm=0,
+        feed_xy=350.0,
+        feed_z=120.0,
+        aniso_source="side_input",
+        aniso_region_mask="field_only",
+        aniso_field_threshold=0.2,
+        aniso_clearance_mm=0.0,
+    )
+
+    def _run_preview(surface_mode: str):
+        setup = SideReliefSetup(
+            source_type="function",
+            func_mode="simple",
+            func_code="smoothstep(0.38, 0.32, r)",
+            func_params=[],
+            surface_mode=surface_mode,
+            add_coin_rim=False,
+            face_depth=0.12,
+            top_offset=0.10,
+            relief_depth=0.80,
+            aniso_mapping_mode="direct_angle",
+            aniso_angle_min_deg=0.0,
+            aniso_angle_max_deg=90.0,
+            func_overlays=[ov_layer],
+        )
+        client = TestClient(app)
+        with server_mod.SESSION._lock:
+            server_mod.SESSION.project.blank = blank
+            server_mod.SESSION.project.obverse = setup
+            server_mod.SESSION.project.operations_obverse = [op_field]
+        resp = client.get("/api/preview/anisotropic-field/obverse")
+        assert resp.status_code == 200
+        body = resp.json()
+        w, h = int(body["width"]), int(body["height"])
+        mask_arr = np.frombuffer(base64.b64decode(body["mask_b64"]), dtype=np.uint8).reshape((h, w))
+        xs = np.linspace(float(body["x_min"]), float(body["x_max"]), w)
+        ys = np.linspace(float(body["y_min"]), float(body["y_max"]), h)
+        xx, yy = np.meshgrid(xs, ys)
+        rr = np.hypot(xx, yy)
+        model_core = rr <= 5.0
+        field_ann = (rr >= 9.0) & (rr <= 17.0)
+        return mask_arr, model_core, field_ann
+
+    # Case 1: 3D Relief + field_only anisotropic overlay -> model unmasked (0), field masked (255)
+    mask_rel, model_core, field_ann = _run_preview("relief")
+    assert np.all(mask_rel[model_core] == 0), "3D relief model should remain unmasked (mask == 0)"
+    assert np.all(mask_rel[field_ann] == 255), "field_only overlay should be masked (mask == 255)"
+
+    # Case 2: Flat Anisotropic + field_only overlay op -> BOTH model and field masked (255)
+    mask_flat, model_core, field_ann = _run_preview("anisotropic")
+    assert np.all(mask_flat[model_core] == 255), (
+        "Flat anisotropic main model must stay masked (mask == 255) even when only a field_only op exists"
+    )
+    assert np.all(mask_flat[field_ann] == 255), "field_only overlay should remain masked (mask == 255)"
+
+
+def test_aniso_skip_dark_bg_three_zone_toolpath_and_preview(
+    isolated_workspace_cache: Path,
+):
+    """
+    Reproduce the 3-zone anisotropic coin scenario with `aniso_skip_dark_bg=True`:
+      - Zone 1: large center shape (base_relief_norm = 0.9, r <= 4.6 mm)
+      - Zone 2: small background overlay shapes in field (base_relief_norm = 0.0, ov_scalar = 0.85,
+        two disks at (±11 mm, 0) of radius ~3.0 mm)
+      - Zone 3: empty flat background (base_relief_norm = 0.0, ov_scalar = 0.0)
+
+    Verify:
+      1. Op 2 (`field_only`, `aniso_skip_dark_bg=True`, `aniso_dark_threshold=0.12`) generates
+         toolpath cuts strictly in Zone 2, with ZERO cuts in Zone 1 and ZERO cuts in Zone 3.
+      2. `GET /api/preview/anisotropic-field/obverse` has `mask == 255` in Zone 1 (Op 1
+         `model_only`) and Zone 2 (Op 2 `field_only` + `skip_dark_bg`), and `mask == 0` in
+         Zone 3 (empty flat background).
+      3. `_compute_op_calc_sig` changes when `aniso_skip_dark_bg` or `aniso_dark_threshold` changes.
+    """
+    from coincam.models import OverlayLayer
+    from coincam.server import _compute_op_calc_sig
+
+    blank = BlankSetup(diameter=40.0, thickness=3.0, rim_margin=0.0, grid_resolution=0.25)
+
+    ov_layer = OverlayLayer(
+        id="ov_small_shapes",
+        name="Small Background Shapes",
+        enabled=True,
+        source_type="function",
+        mode="simple",
+        code=(
+            "0.85 * max("
+            "smoothstep(0.16, 0.14, sqrt((x - 0.55)**2 + y**2)), "
+            "smoothstep(0.16, 0.14, sqrt((x + 0.55)**2 + y**2))"
+            ")"
+        ),
+        params=[],
+        blend="anisotropic",
+        mask_mode="field_only",
+        field_threshold=0.20,
+        aniso_island_random_enabled=True,
+    )
+
+    setup = SideReliefSetup(
+        source_type="function",
+        func_mode="simple",
+        func_code="0.9 * smoothstep(0.27, 0.23, r)",
+        func_params=[],
+        surface_mode="anisotropic",
+        add_coin_rim=False,
+        face_depth=0.12,
+        top_offset=0.0,
+        relief_depth=0.80,
+        aniso_mapping_mode="direct_angle",
+        aniso_angle_min_deg=0.0,
+        aniso_angle_max_deg=90.0,
+        func_overlays=[ov_layer],
+    )
+
+    op_model = OperationParams(
+        id="obv_op_model",
+        name="Anisotropic Center Shape",
+        enabled=True,
+        tool_id="diamond_drag_rigid",
+        strategy=StrategyType.ANISOTROPIC_ENGRAVE,
+        stepover=0.18,
+        rpm=0,
+        feed_xy=350.0,
+        feed_z=120.0,
+        aniso_source="side_input",
+        aniso_region_mask="model_only",
+        aniso_field_threshold=0.20,
+        aniso_clearance_mm=0.0,
+        aniso_skip_dark_bg=False,
+    )
+    op_bg_shapes = OperationParams(
+        id="obv_op_bg_shapes",
+        name="Anisotropic Background Shapes",
+        enabled=True,
+        tool_id="diamond_drag_rigid",
+        strategy=StrategyType.ANISOTROPIC_ENGRAVE,
+        stepover=0.18,
+        rpm=0,
+        feed_xy=350.0,
+        feed_z=120.0,
+        aniso_source="side_input",
+        aniso_region_mask="field_only",
+        aniso_field_threshold=0.20,
+        aniso_clearance_mm=0.0,
+        aniso_skip_dark_bg=True,
+        aniso_dark_threshold=0.12,
+    )
+
+    # 1. Toolpath verification for Op 2 (field_only + skip_dark_bg)
+    tools_by_id = {t.id: t for t in server_mod.SESSION.project.tools}
+    grid = create_coin_grid(blank)
+    from coincam.function_relief import function_relief_on_grid
+
+    norm = function_relief_on_grid(
+        grid.xs,
+        grid.ys,
+        grid.cut_mask,
+        2.0 * grid.cut_radius,
+        setup,
+    ).norm
+    target_z = build_target_surface_z(norm, grid, setup)
+
+    tool = tools_by_id["diamond_drag_rigid"]
+    res_bg = plan_operation(
+        op_bg_shapes,
+        tool,
+        target_z,
+        target_z.copy(),
+        grid,
+        blank,
+        face_depth=setup.face_depth,
+        side_setup=setup,
+        norm_relief=norm,
+    )
+    cut_moves = [m for m in res_bg.moves if m.kind == "cut"]
+    assert len(cut_moves) > 20, f"expected cuts inside Zone 2 shapes, got {len(cut_moves)}"
+
+    in_zone1 = 0
+    in_zone2 = 0
+    in_zone3 = 0
+    for m in cut_moves:
+        r = math.hypot(m.x, m.y)
+        d_pos = math.hypot(m.x - 11.0, m.y)
+        d_neg = math.hypot(m.x + 11.0, m.y)
+        d_min = min(d_pos, d_neg)
+        if r <= 5.0:
+            in_zone1 += 1
+        elif d_min <= 3.5:
+            in_zone2 += 1
+        else:
+            in_zone3 += 1
+
+    assert in_zone2 == len(cut_moves), (
+        f"Expected all cuts strictly in Zone 2, got zone1={in_zone1}, zone2={in_zone2}, zone3={in_zone3}"
+    )
+    assert in_zone1 == 0, f"Zone 1 (center shape) must have 0 cuts, got {in_zone1}"
+    assert in_zone3 == 0, f"Zone 3 (empty flat background) must have 0 cuts, got {in_zone3}"
+
+    # 2. Preview endpoint verification with Op 1 (model_only) + Op 2 (field_only + skip_dark_bg)
+    client = TestClient(app)
+    with server_mod.SESSION._lock:
+        server_mod.SESSION.project.blank = blank
+        server_mod.SESSION.project.obverse = setup
+        server_mod.SESSION.project.operations_obverse = [op_model, op_bg_shapes]
+
+    resp = client.get("/api/preview/anisotropic-field/obverse")
+    assert resp.status_code == 200
+    body = resp.json()
+    w, h = int(body["width"]), int(body["height"])
+    mask_arr = np.frombuffer(base64.b64decode(body["mask_b64"]), dtype=np.uint8).reshape((h, w))
+    xs = np.linspace(float(body["x_min"]), float(body["x_max"]), w)
+    ys = np.linspace(float(body["y_min"]), float(body["y_max"]), h)
+    xx, yy = np.meshgrid(xs, ys)
+    rr = np.hypot(xx, yy)
+    d_pos_grid = np.hypot(xx - 11.0, yy)
+    d_neg_grid = np.hypot(xx + 11.0, yy)
+    d_shapes = np.minimum(d_pos_grid, d_neg_grid)
+
+    zone1_core = rr <= 4.2
+    zone2_core = d_shapes <= 2.4
+    zone3_bg = (rr >= 6.5) & (rr <= 18.0) & (d_shapes >= 4.0)
+
+    assert np.any(zone1_core) and np.any(zone2_core) and np.any(zone3_bg)
+    assert np.all(mask_arr[zone1_core] == 255), "Zone 1 (center shape) must be masked (255)"
+    assert np.all(mask_arr[zone2_core] == 255), "Zone 2 (background overlay shapes) must be masked (255)"
+    assert np.all(mask_arr[zone3_bg] == 0), (
+        f"Zone 3 (empty flat background) must be unmasked (0), "
+        f"got {int(np.count_nonzero(mask_arr[zone3_bg]))} non-zero pixels"
+    )
+
+    # 3. Cache signature must invalidate when aniso_skip_dark_bg or aniso_dark_threshold changes
+    tool = tools_by_id["diamond_drag_rigid"]
+    sig_on = _compute_op_calc_sig(op_bg_shapes, tool)
+    sig_off = _compute_op_calc_sig(op_bg_shapes.model_copy(update={"aniso_skip_dark_bg": False}), tool)
+    sig_thresh = _compute_op_calc_sig(op_bg_shapes.model_copy(update={"aniso_dark_threshold": 0.25}), tool)
+    assert sig_on != sig_off
+    assert sig_on != sig_thresh
+
+
+
+
+
+
 

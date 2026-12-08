@@ -172,6 +172,7 @@ const state = {
   activeExportFilter: null,
   exportZeroAtPostFacingRim: false,
   exportZOffsetMm: 0.0,
+  exportSkipToolChange: false,
   liveProbeTimer: null,
   previewTimer: null,
   previewInFlight: false,
@@ -261,6 +262,12 @@ function normalizeSideAnisoFields(s) {
   s.aniso_image_b_offset_y = parseNum(s.aniso_image_b_offset_y, 0.0);
   s.aniso_image_b_rotate_deg = parseNum(s.aniso_image_b_rotate_deg, 0.0);
   s.aniso_image_b_invert = Boolean(s.aniso_image_b_invert);
+  s.aniso_island_random_enabled = Boolean(s.aniso_island_random_enabled);
+  if (!["offset", "flat"].includes(s.aniso_island_mode)) {
+    s.aniso_island_mode = "offset";
+  }
+  s.aniso_island_threshold = Math.max(0.0, Math.min(1.0, parseNum(s.aniso_island_threshold, 0.12)));
+  s.aniso_island_seed = Math.max(0, Math.min(999999, Math.round(parseNum(s.aniso_island_seed, 42))));
 }
 
 function normalizeOpAnisoFields(op) {
@@ -274,6 +281,8 @@ function normalizeOpAnisoFields(op) {
     op.aniso_region_mask = "all";
   }
   op.aniso_field_threshold = parseNum(op.aniso_field_threshold, 0.08);
+  op.aniso_skip_dark_bg = Boolean(op.aniso_skip_dark_bg);
+  op.aniso_dark_threshold = clampNum(parseNum(op.aniso_dark_threshold, 0.12), 0.0, 1.0);
   op.aniso_clearance_mm = parseNum(op.aniso_clearance_mm, 0.25);
   if (!["side_input", "preset", "image"].includes(op.aniso_source)) {
     op.aniso_source = "side_input";
@@ -1641,7 +1650,8 @@ function buildAnisotropicCoinShaderMaterial(field, matCfg, coinRadius) {
         vec4 wp = modelMatrix * vec4(position, 1.0);
         vWorldPos = wp.xyz;
         mat3 nm = mat3(modelMatrix);
-        vWorldNormal = normalize(nm * normal);
+        vec3 wn = nm * normal;
+        vWorldNormal = length(wn) > 1e-5 ? normalize(wn) : normalize(nm * vec3(0.0, 0.0, 1.0));
         vLocalX = normalize(nm * vec3(1.0, 0.0, 0.0));
         vLocalY = normalize(nm * vec3(0.0, 1.0, 0.0));
         gl_Position = projectionMatrix * viewMatrix * wp;
@@ -1672,33 +1682,130 @@ function buildAnisotropicCoinShaderMaterial(field, matCfg, coinRadius) {
         return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
       }
 
+      // GGX / Trowbridge-Reitz normal distribution + Smith-GGX geometry visibility for 3D relief PBR
+      float dGGX(float ndh, float roughness) {
+        float a = max(roughness * roughness, 0.04);
+        float a2 = a * a;
+        float d = (ndh * ndh) * (a2 - 1.0) + 1.0;
+        return a2 / (3.14159265 * d * d + 1e-5);
+      }
+
+      float vSmithGGX(float ndl, float ndv, float roughness) {
+        float r = roughness + 1.0;
+        float k = (r * r) * 0.125;
+        float gl = ndl / (ndl * (1.0 - k) + k + 1e-5);
+        float gv = ndv / (ndv * (1.0 - k) + k + 1e-5);
+        return (gl * gv) / (4.0 * ndl * ndv + 1e-4);
+      }
+
+      // Procedural studio softbox environment matching Standard 3D RoomEnvironment
+      vec3 sampleStudioEnv(vec3 R, vec3 L, float roughness) {
+        float up = clamp(R.z * 0.5 + 0.5, 0.0, 1.0);
+        // Dark slate studio floor below horizon, neutral-cool softbox ceiling above
+        vec3 env = mix(vec3(0.04, 0.06, 0.10), vec3(0.36, 0.44, 0.54), smoothstep(0.32, 0.85, up));
+        // Overhead studio softbox strip
+        float topBox = pow(max(R.z, 0.0), mix(5.0, 1.6, roughness));
+        env += vec3(0.28, 0.30, 0.34) * topBox;
+        // Warm key-side studio reflection panel aligned with virtual light L
+        float keyPanel = pow(max(dot(R, L), 0.0), mix(14.0, 3.0, roughness));
+        env += vec3(0.75, 0.68, 0.58) * keyPanel;
+        // Cool opposing studio fill panel
+        vec3 coolDir = normalize(vec3(-L.x * 0.85 - L.y * 0.35, -L.y * 0.85 + L.x * 0.35, 0.52));
+        float coolPanel = pow(max(dot(R, coolDir), 0.0), mix(10.0, 2.5, roughness));
+        env += vec3(0.24, 0.36, 0.56) * coolPanel;
+        return env;
+      }
+
+      // Match Three.js ACESFilmicToneMapping (exposure 1.08) + Linear-to-sRGB output
+      vec3 acesToneMap(vec3 x) {
+        x *= 1.08;
+        const float a = 2.51;
+        const float b = 0.03;
+        const float c = 2.43;
+        const float d = 0.59;
+        const float e = 0.14;
+        return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+      }
+
+      vec3 linearToSrgb(vec3 c) {
+        c = max(c, vec3(0.0));
+        return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+      }
+
       void main() {
-        vec3 N = normalize(vWorldNormal);
+        vec3 N = length(vWorldNormal) > 1e-5 ? normalize(vWorldNormal) : vec3(0.0, 0.0, 1.0);
         if (!gl_FrontFacing) N = -N;
         vec3 V = normalize(cameraPosition - vWorldPos);
 
-        // Primary controllable virtual light + subtle cool fill light
+        // Primary controllable virtual light (drives both anisotropic shimmer & 3D relief lighting)
         vec3 L = normalize(vec3(
           cos(uLightEl) * cos(uLightAz),
           cos(uLightEl) * sin(uLightAz),
           sin(uLightEl)
         ));
+        // Secondary cool fill light + warm grazing opposing rim light so shadowed relief never crushes
         vec3 L2 = normalize(vec3(-L.x * 0.65, -L.y * 0.65, 0.72));
+        vec3 LFill = normalize(vec3(-L.x * 0.85 - L.y * 0.35, -L.y * 0.85 + L.x * 0.35, 0.48));
+        vec3 LRim = normalize(vec3(-L.x * 0.35 + L.y * 0.88, -L.y * 0.35 - L.x * 0.88, 0.28));
+
         vec3 H = normalize(L + V);
         vec3 H2 = normalize(L2 + V);
+        vec3 HFill = normalize(LFill + V);
+        vec3 HRim = normalize(LRim + V);
 
         float ndl = max(dot(N, L), 0.0);
         float ndl2 = max(dot(N, L2), 0.0);
+        float ndlFill = max(dot(N, LFill), 0.0);
+        float ndlRim = max(dot(N, LRim), 0.0);
         float ndv = max(dot(N, V), 0.02);
         float ndh = max(dot(N, H), 0.0);
-        float ndh2 = max(dot(N, H2), 0.0);
+        float ndhFill = max(dot(N, HFill), 0.0);
+        float ndhRim = max(dot(N, HRim), 0.0);
 
-        // Isotropic PBR-like metallic shading (for raised 3D relief outside mask on hybrid coins)
-        vec3 metalTint = mix(vec3(1.0), uBaseColor, uMetalness);
-        float isoExp = mix(12.0, 72.0, clamp(1.0 - uRoughness, 0.0, 1.0));
-        float isoSpec = pow(ndh, isoExp) * (0.55 + 0.55 * uMetalness)
-                      + pow(ndh2, isoExp * 0.5) * 0.18;
-        vec3 isoColor = vColor * (0.24 + 0.68 * ndl + 0.20 * ndl2) + metalTint * isoSpec * 0.72;
+        // Rich PBR metallic lighting in linear space for unmasked 3D relief (mask == 0 on hybrid coins)
+        const float invPi = 0.318309886;
+        float rough = clamp(uRoughness, 0.14, 0.85);
+        float metal = clamp(uMetalness, 0.0, 1.0);
+        // Safe fallback to uBaseColor if vertex color attribute is ever zeroed
+        vec3 albedo = dot(vColor, vColor) > 1e-5 ? max(vColor, vec3(0.0)) : uBaseColor;
+        // Recover vertex cavity / Laplacian AO factor baked into vColor by rebuildCoinMesh()
+        float baseLum = max(dot(uBaseColor, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+        float vertLum = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
+        float cavityAO = clamp(vertLum / baseLum, 0.38, 1.32);
+
+        vec3 F0 = mix(vec3(0.04), albedo, metal);
+        vec3 kD = (1.0 - F0) * (1.0 - metal * 0.70);
+
+        // Schlick Fresnel for key light and environment
+        float vdh = max(dot(V, H), 0.0);
+        vec3 FKey = F0 + (1.0 - F0) * pow(1.0 - vdh, 5.0);
+        vec3 FEnv = F0 + (max(vec3(1.0 - rough), F0) - F0) * pow(1.0 - ndv, 4.0);
+
+        // 1. Primary warm key light (Lambert / PI diffuse + Smith-GGX metallic specular)
+        vec3 keySpec = FKey * dGGX(ndh, rough) * vSmithGGX(ndl, ndv, rough) * ndl;
+        vec3 keyCol = vec3(1.0, 0.97, 0.90) * 2.6;
+        vec3 isoLinear = (kD * albedo * invPi * ndl + keySpec * cavityAO) * keyCol;
+
+        // 2. Soft cool sky/ground hemisphere fill light (Z-up)
+        float hemi = clamp(N.z * 0.5 + 0.5, 0.0, 1.0);
+        vec3 hemiLightCol = mix(vec3(0.05, 0.08, 0.14), vec3(0.55, 0.70, 0.92), hemi);
+        isoLinear += albedo * (1.0 - 0.55 * metal) * hemiLightCol * 0.16 * cavityAO;
+
+        // 3. Cool opposing fill light + warm grazing rim light
+        float fillRough = min(0.9, rough + 0.18);
+        float fillSpec = dGGX(ndhFill, fillRough) * vSmithGGX(ndlFill, ndv, fillRough) * ndlFill;
+        isoLinear += (kD * albedo * invPi * ndlFill + F0 * fillSpec * cavityAO) * vec3(0.58, 0.77, 1.0) * 0.45;
+        float rimRough = min(0.9, rough + 0.15);
+        float rimSpec = dGGX(ndhRim, rimRough) * vSmithGGX(ndlRim, ndv, rimRough) * ndlRim;
+        isoLinear += (kD * albedo * invPi * ndlRim * 0.50 + F0 * rimSpec * cavityAO) * vec3(1.0, 0.86, 0.68) * 0.35;
+
+        // 4. Studio softbox environment reflections along reflect(-V, N)
+        vec3 R = reflect(-V, N);
+        vec3 envCol = sampleStudioEnv(R, L, rough);
+        isoLinear += FEnv * envCol * (0.28 + 0.28 * metal) * cavityAO;
+
+        // ACES filmic tone map + linear-to-sRGB so 3D relief matches Standard 3D & rim/wall meshes
+        vec3 isoColor = linearToSrgb(acesToneMap(isoLinear));
 
         // Sample orientation field at exact coin local XY using grid bounds (x_min, x_max, y_min, y_max)
         // with half-texel center alignment so the BRDF texture rotates with the coin geometry & rim.
@@ -1713,8 +1820,9 @@ function buildAnisotropicCoinShaderMaterial(field, matCfg, coinRadius) {
 
         if (uMode == 1) {
           // Orientation Color-Wheel: map theta in [0, PI] smoothly to HSV hue (2*theta / 2*PI)
+          // Unmasked 3D relief (mask == 0) remains richly 3D-lit in sRGB alongside the vivid wheel
           float hue = fract(theta / 3.14159265);
-          vec3 wheel = hsv2rgb(vec3(hue, 0.82, 0.88)) * (0.72 + 0.28 * ndl);
+          vec3 wheel = hsv2rgb(vec3(hue, 0.82, 0.90)) * (0.68 + 0.30 * ndl + 0.10 * ndlFill);
           gl_FragColor = vec4(mix(isoColor, wheel, mask), 1.0);
           return;
         }
@@ -1733,21 +1841,22 @@ function buildAnisotropicCoinShaderMaterial(field, matCfg, coinRadius) {
 
         // Specular lobe peaks sharply when H is perpendicular to groove tangent T
         float sharpExp = mix(6.0, 44.0, clamp(uContrast * 0.42, 0.0, 1.0));
-        float broadExp = mix(2.0, 10.0, clamp(uContrast * 0.35, 0.0, 1.0));
-        float anisoSpec1 = pow(sinTH, sharpExp) * (0.45 + 0.75 * uContrast);
-        float anisoSpec2 = pow(sinTH, broadExp) * 0.38;
-        float anisoFill = pow(sinTH2, broadExp) * 0.16;
+        float broadExp = mix(2.2, 11.0, clamp(uContrast * 0.35, 0.0, 1.0));
+        float anisoSpec1 = pow(sinTH, sharpExp) * (0.75 + 1.25 * uContrast);
+        float anisoSpec2 = pow(sinTH, broadExp) * 0.30;
+        float anisoFill = pow(sinTH2, broadExp) * 0.10;
 
         // Subtle grazing Fresnel boost
-        float fresnel = pow(1.0 - ndv, 3.0) * 0.22;
+        float fresnel = pow(1.0 - ndv, 3.0) * 0.10;
 
-        // Modulate brushed-metal color with blank metal tint
-        vec3 brushedBase = uBaseColor * (0.16 + 0.28 * ndl + 0.08 * ndl2);
-        vec3 brushedSpec = mix(uBaseColor, vec3(1.0), 0.32) * (anisoSpec1 + anisoSpec2 + anisoFill) * (0.35 + 0.65 * ndl);
-        vec3 anisoColor = brushedBase + brushedSpec + uBaseColor * fresnel;
-
-        // Soft contrast curve around midtone for crisp readability
-        anisoColor = clamp((anisoColor - 0.5) * (0.85 + 0.25 * uContrast) + 0.5, 0.0, 1.35);
+        // Linear-space brushed metal shading with cavity AO & 3D slope fill so draped 3D relief
+        // stays sculpted while matching isoColor's ACES + sRGB metal palette seamlessly
+        vec3 anisoAlbedo = mix(uBaseColor, albedo, 0.65);
+        float aoMod = mix(1.0, cavityAO, 0.55);
+        vec3 brushedBase = anisoAlbedo * (0.04 + 0.14 * ndl + 0.03 * ndl2 + 0.04 * ndlFill);
+        vec3 brushedSpec = mix(anisoAlbedo, vec3(1.0), 0.28) * (anisoSpec1 + anisoSpec2 + anisoFill) * (0.35 + 0.65 * ndl) * aoMod;
+        vec3 anisoLinear = brushedBase + brushedSpec + anisoAlbedo * fresnel * aoMod;
+        vec3 anisoColor = linearToSrgb(acesToneMap(anisoLinear));
 
         gl_FragColor = vec4(mix(isoColor, anisoColor, mask), 1.0);
       }
@@ -1798,6 +1907,7 @@ async function runCoalescedAnisotropicFieldRefresh() {
     if (fieldData && (fieldData.theta_b64 || fieldData.theta_u8)) {
       state.anisoField = {
         ...fieldData,
+        requested_op_id: opId ?? null,
         theta_u8: fieldData.theta_u8 || decodeUint8B64(fieldData.theta_b64),
         mask_u8: fieldData.mask_u8 || decodeUint8B64(fieldData.mask_b64),
         luminance_u8: fieldData.luminance_u8 || decodeUint8B64(fieldData.luminance_b64),
@@ -3712,6 +3822,9 @@ function cloneOpsForSide(sourceOps, targetSide) {
     clonedOp.chamfer_rim_to_edge = clonedOp.chamfer_rim_to_edge ?? false;
     clonedOp.face_rim_mode = clonedOp.face_rim_mode || "single_ring";
     clonedOp.face_rim_stepover = clonedOp.face_rim_stepover ?? null;
+    clonedOp.face_final_stepover = clonedOp.face_final_stepover ?? null;
+    clonedOp.face_final_stepdown = clonedOp.face_final_stepdown ?? null;
+    clonedOp.face_final_feed_xy = clonedOp.face_final_feed_xy ?? null;
     normalizeOpAreaMaskFields(clonedOp);
     if (typeof normalizeParametricOpFields === "function") {
       normalizeParametricOpFields(clonedOp);
@@ -4017,6 +4130,9 @@ function syncRimEngraveOpForSide(sideName) {
       chamfer_rim_to_edge: false,
       face_rim_mode: "single_ring",
       face_rim_stepover: null,
+      face_final_stepover: null,
+      face_final_stepdown: null,
+      face_final_feed_xy: null,
     };
     normalizeOpAreaMaskFields(newOp);
     const chIdx = ops.findIndex((o) => o && o.strategy === "chamfer_rim");
@@ -4086,11 +4202,16 @@ function syncAnisoOverlayOpsForSide(sideName) {
       chamfer_rim_to_edge: false,
       face_rim_mode: "single_ring",
       face_rim_stepover: null,
+      face_final_stepover: null,
+      face_final_stepdown: null,
+      face_final_feed_xy: null,
       aniso_algorithm: "stripe_phasor",
       aniso_engrave_depth_mm: 0.03,
       aniso_depth_mod_mm: 0.0,
       aniso_region_mask: regionMask,
       aniso_field_threshold: 0.08,
+      aniso_skip_dark_bg: false,
+      aniso_dark_threshold: 0.12,
       aniso_clearance_mm: clearanceMm,
       aniso_source: "side_input",
       aniso_preset: "sunburst",
@@ -4209,6 +4330,9 @@ function ensureChamferOpForSide(sideName) {
       chamfer_rim_to_edge: false,
       face_rim_mode: "single_ring",
       face_rim_stepover: null,
+      face_final_stepover: null,
+      face_final_stepdown: null,
+      face_final_feed_xy: null,
       area_mask_enabled: false,
       area_mask_mode: "polar",
       area_mask_r_min: null,
@@ -4348,6 +4472,9 @@ function syncFacingPassForSide(sideName, faceDepthVal) {
         chamfer_rim_to_edge: false,
         face_rim_mode: "single_ring",
         face_rim_stepover: null,
+        face_final_stepover: null,
+        face_final_stepdown: null,
+        face_final_feed_xy: null,
         area_mask_enabled: false,
         area_mask_mode: "polar",
         area_mask_r_min: null,
@@ -4370,6 +4497,9 @@ function syncFacingPassForSide(sideName, faceDepthVal) {
       faceOp.enabled = true;
       faceOp.face_rim_mode = faceOp.face_rim_mode || "single_ring";
       faceOp.face_rim_stepover = faceOp.face_rim_stepover ?? null;
+      faceOp.face_final_stepover = faceOp.face_final_stepover ?? null;
+      faceOp.face_final_stepdown = faceOp.face_final_stepdown ?? null;
+      faceOp.face_final_feed_xy = faceOp.face_final_feed_xy ?? null;
     }
   } else if (faceOp) {
     faceOp.enabled = false;
@@ -4581,6 +4711,9 @@ function syncFormFromProject({ force = false } = {}) {
     op.chamfer_rim_to_edge = op.chamfer_rim_to_edge ?? false;
     op.face_rim_mode = op.face_rim_mode || "single_ring";
     op.face_rim_stepover = op.face_rim_stepover ?? null;
+    op.face_final_stepover = op.face_final_stepover ?? null;
+    op.face_final_stepdown = op.face_final_stepdown ?? null;
+    op.face_final_feed_xy = op.face_final_feed_xy ?? null;
     normalizeOpAreaMaskFields(op);
     normalizeOpAnisoFields(op);
     if (typeof normalizeParametricOpFields === "function") {
@@ -4779,6 +4912,16 @@ function syncAnisoSidePanelFromSetup(s, { force = false } = {}) {
     cellWrap.style.opacity = flipMode === "adaptive_interleaved" ? "1" : "0.45";
   }
 
+  // Per-Island Random Direction fields
+  const islandEnabled = Boolean(s.aniso_island_random_enabled);
+  setInputValueUnlessFocused("anisoIslandRandomEnabled", islandEnabled, { force });
+  const islandMode = s.aniso_island_mode === "flat" ? "flat" : "offset";
+  setInputValueUnlessFocused("anisoIslandMode", islandMode, { force });
+  setInputValueUnlessFocused("anisoIslandThreshold", s.aniso_island_threshold ?? 0.12, { force });
+  setInputValueUnlessFocused("anisoIslandSeed", s.aniso_island_seed ?? 42, { force });
+  const islandBox = document.getElementById("anisoIslandRandomBox");
+  if (islandBox) islandBox.style.display = islandEnabled ? "block" : "none";
+
   // 3D Model Relighting Shader sub-panel: auto-shown when source is mesh, toggleable for heightmap/function
   const relightBox = document.getElementById("anisoRelightBox");
   const relightBody = document.getElementById("anisoRelightBody");
@@ -4858,6 +5001,9 @@ function configureFlatAnisotropicOps() {
         chamfer_rim_to_edge: false,
         face_rim_mode: "single_ring",
         face_rim_stepover: null,
+        face_final_stepover: null,
+        face_final_stepdown: null,
+        face_final_feed_xy: null,
         rest_threshold: 0.02,
         raster_angle_deg: 0.0,
         spiral_outside_in: false,
@@ -4900,6 +5046,8 @@ function configureFlatAnisotropicOps() {
     aniso_depth_mod_mm: 0.0,
     aniso_region_mask: "all",
     aniso_field_threshold: 0.08,
+    aniso_skip_dark_bg: false,
+    aniso_dark_threshold: 0.12,
     aniso_clearance_mm: hasProudRim ? 0.25 : 0.0,
     aniso_source: "side_input",
     aniso_preset: "sunburst",
@@ -5951,6 +6099,30 @@ function readFormIntoProject({ commitFocused = false } = {}) {
     currentVal: s.aniso_flip_dark_thresh ?? 0.08,
     commitFocused,
   });
+
+  // Per-Island Random Direction fields
+  const islandEnEl = document.getElementById("anisoIslandRandomEnabled");
+  if (islandEnEl) s.aniso_island_random_enabled = Boolean(islandEnEl.checked);
+  const islandModeEl = document.getElementById("anisoIslandMode");
+  if (islandModeEl && ["offset", "flat"].includes(islandModeEl.value)) {
+    s.aniso_island_mode = islandModeEl.value;
+  }
+  s.aniso_island_threshold = readBoundedNum("anisoIslandThreshold", {
+    fallback: 0.12,
+    min: 0.0,
+    max: 1.0,
+    currentVal: s.aniso_island_threshold ?? 0.12,
+    commitFocused,
+  });
+  s.aniso_island_seed = Math.round(
+    readBoundedNum("anisoIslandSeed", {
+      fallback: 42,
+      min: 0,
+      max: 999999,
+      currentVal: s.aniso_island_seed ?? 42,
+      commitFocused,
+    })
+  );
   const anisoRelightEl = document.getElementById("anisoRelightEnabled");
   if (anisoRelightEl) s.aniso_relight_enabled = Boolean(anisoRelightEl.checked);
   s.aniso_relight_azimuth_deg = readBoundedNum("anisoRelightAzimuth", {
@@ -6274,6 +6446,29 @@ function renderOperationsList() {
       faceRimMode === "fine_stepover" ||
       (faceRimMode === "single_ring" && singleRingNeedsFallback);
 
+    let faceFinalStepHtml = "";
+    if (op.strategy === "face_top") {
+      const faceFinalStepVal = op.face_final_stepover != null ? op.face_final_stepover : "";
+      const faceFinalDepthVal = op.face_final_stepdown != null ? op.face_final_stepdown : "";
+      const faceFinalFeedVal = op.face_final_feed_xy != null ? op.face_final_feed_xy : "";
+      faceFinalStepHtml = `
+        <div class="grid-3" style="margin-top:6px;">
+          <label class="field" style="margin-bottom:0;">
+            <span>Final Z Stepover (mm) <span class="help-tip" data-tip="Optional finer stepover (mm) for the final facing Z pass only; leave blank to use Stepover">?</span></span>
+            <input type="number" class="op-face-final-stepover" min="0.005" max="15" step="0.01" placeholder="Same" value="${escapeHtml(faceFinalStepVal)}" />
+          </label>
+          <label class="field" style="margin-bottom:0;">
+            <span>Final Z Depth (mm) <span class="help-tip" data-tip="Optional depth (mm) reserved for the final facing Z pass; remaining roughing depth is split evenly by Max Stepdown. Leave blank for uniform stepdown.">?</span></span>
+            <input type="number" class="op-face-final-stepdown" min="0.005" max="10" step="0.01" placeholder="Auto" value="${escapeHtml(faceFinalDepthVal)}" />
+          </label>
+          <label class="field" style="margin-bottom:0;">
+            <span>Final Z Feed (mm/m) <span class="help-tip" data-tip="Optional XY feedrate (mm/min) for the final facing Z pass only; leave blank to use Feed XY">?</span></span>
+            <input type="number" class="op-face-final-feed" min="10" max="5000" step="10" placeholder="Same" value="${escapeHtml(faceFinalFeedVal)}" />
+          </label>
+        </div>
+      `;
+    }
+
     let faceRimHtml = "";
     if (op.strategy === "face_top" && hasCoinRim) {
       const rimStepVal = op.face_rim_stepover != null ? op.face_rim_stepover : "";
@@ -6382,6 +6577,20 @@ function renderOperationsList() {
               <input type="number" class="op-aniso-clearance" step="0.02" min="0" max="5.0" value="${parseNum(op.aniso_clearance_mm, 0.25)}" />
             </label>
           </div>
+          `
+              : ""
+          }
+          <label class="check-row small-check" style="margin-top:4px; margin-bottom:${op.aniso_skip_dark_bg ? "4px" : "6px"};">
+            <input type="checkbox" class="op-aniso-skip-dark" ${op.aniso_skip_dark_bg ? "checked" : ""} />
+            <span>Skip Dark Background (Overlay / Shape Only) <span class="help-tip" data-tip="Only engrave pixels where the active overlay or image scalar exceeds the Dark Threshold, leaving flat dark background areas completely unengraved.">?</span></span>
+          </label>
+          ${
+            op.aniso_skip_dark_bg
+              ? `
+          <label class="field" style="margin-bottom:6px;">
+            <span>Dark Background Threshold <span class="help-tip" data-tip="Minimum brightness/scalar (0.00–1.00) required to engrave. Pixels at or below this threshold stay smooth unengraved metal.">?</span></span>
+            <input type="number" class="op-aniso-dark-thresh" step="0.02" min="0" max="1" value="${parseNum(op.aniso_dark_threshold, 0.12)}" />
+          </label>
           `
               : ""
           }
@@ -6539,20 +6748,27 @@ function renderOperationsList() {
         </div>
 
         <div class="rest-box">
+          ${
+            op.strategy !== "face_top"
+              ? `
           <label class="check-row" style="margin-top:0;">
             <input type="checkbox" class="op-rest" ${op.rest_machining ? "checked" : ""} />
             <span><strong>Track Prior Virtual Stock</strong> (no air-cutting) <span class="help-tip" data-tip="Skips areas already cleared by prior tools and rapids down directly to remaining stock instead of air-cutting from Z=0.">?</span></span>
           </label>
+          `
+              : ""
+          }
           ${
             op.strategy === "face_top"
               ? `
-            <div class="muted-note" style="margin-top:4px;">
+            <div class="muted-note" style="margin-top:0;">
               ${
                 (state.project.blank.rim_margin || 0) <= 1e-4
                   ? `Faces <strong>full Ø${state.project.blank.diameter.toFixed(1)} mm</strong> coin top (including rim) flat to <code>Z = -${(getSideSetup().face_depth || 0).toFixed(2)} mm</code>.`
                   : `Stops inside Clamp Margin (<code>${state.project.blank.rim_margin.toFixed(2)} mm</code> inset). Set Clamp Margin = 0 to face outer rim too.`
               }
             </div>
+            ${faceFinalStepHtml}
             ${faceRimHtml}
           `
               : op.strategy !== "waterline_rough"
@@ -7004,6 +7220,9 @@ function renderOperationsList() {
         op.stock_to_leave_xy = 0;
         op.face_rim_mode = op.face_rim_mode || "single_ring";
         op.face_rim_stepover = op.face_rim_stepover ?? null;
+        op.face_final_stepover = op.face_final_stepover ?? null;
+        op.face_final_stepdown = op.face_final_stepdown ?? null;
+        op.face_final_feed_xy = op.face_final_feed_xy ?? null;
         const s = getSideSetup();
         if (op.enabled && (s.face_depth || 0) <= 1e-4) {
           state.savedCommonBeforeLink = null;
@@ -7215,6 +7434,66 @@ function renderOperationsList() {
             : null;
         }
         e.target.value = op.face_rim_stepover != null ? String(op.face_rim_stepover) : "";
+        syncActiveOpsToOppositeIfLinked();
+        invalidateActiveAndSyncedOpsFrom(idx);
+        renderOperationsList();
+        scheduleSyncProjectToServer();
+      });
+    }
+    const faceFinalStepEl = card.querySelector(".op-face-final-stepover");
+    if (faceFinalStepEl) {
+      faceFinalStepEl.addEventListener("change", (e) => {
+        const raw = String(e.target.value ?? "").trim();
+        if (raw === "") {
+          op.face_final_stepover = null;
+        } else {
+          const parsed = parseFloat(raw);
+          op.face_final_stepover =
+            Number.isFinite(parsed) && parsed > 0
+              ? Math.max(0.005, Math.min(15, parsed))
+              : null;
+        }
+        e.target.value = op.face_final_stepover != null ? String(op.face_final_stepover) : "";
+        syncActiveOpsToOppositeIfLinked();
+        invalidateActiveAndSyncedOpsFrom(idx);
+        renderOperationsList();
+        scheduleSyncProjectToServer();
+      });
+    }
+    const faceFinalStepdownEl = card.querySelector(".op-face-final-stepdown");
+    if (faceFinalStepdownEl) {
+      faceFinalStepdownEl.addEventListener("change", (e) => {
+        const raw = String(e.target.value ?? "").trim();
+        if (raw === "") {
+          op.face_final_stepdown = null;
+        } else {
+          const parsed = parseFloat(raw);
+          op.face_final_stepdown =
+            Number.isFinite(parsed) && parsed > 0
+              ? Math.max(0.005, Math.min(10, parsed))
+              : null;
+        }
+        e.target.value = op.face_final_stepdown != null ? String(op.face_final_stepdown) : "";
+        syncActiveOpsToOppositeIfLinked();
+        invalidateActiveAndSyncedOpsFrom(idx);
+        renderOperationsList();
+        scheduleSyncProjectToServer();
+      });
+    }
+    const faceFinalFeedEl = card.querySelector(".op-face-final-feed");
+    if (faceFinalFeedEl) {
+      faceFinalFeedEl.addEventListener("change", (e) => {
+        const raw = String(e.target.value ?? "").trim();
+        if (raw === "") {
+          op.face_final_feed_xy = null;
+        } else {
+          const parsed = parseFloat(raw);
+          op.face_final_feed_xy =
+            Number.isFinite(parsed) && parsed > 0
+              ? Math.max(10, Math.min(5000, parsed))
+              : null;
+        }
+        e.target.value = op.face_final_feed_xy != null ? String(op.face_final_feed_xy) : "";
         syncActiveOpsToOppositeIfLinked();
         invalidateActiveAndSyncedOpsFrom(idx);
         renderOperationsList();
@@ -7501,6 +7780,21 @@ function renderOperationsList() {
         }
       );
 
+      bindAnisoField(".op-aniso-skip-dark", (e) => {
+        op.aniso_skip_dark_bg = Boolean(e.target.checked);
+      }, { rerender: true, refreshField: true });
+
+      bindAnisoLiveNumber(
+        ".op-aniso-dark-thresh",
+        (val) => {
+          op.aniso_dark_threshold = clampNum(val, 0.0, 1.0);
+        },
+        (e) => {
+          op.aniso_dark_threshold = clampNum(parseNum(e.target.value, 0.12), 0.0, 1.0);
+          e.target.value = op.aniso_dark_threshold;
+        }
+      );
+
       bindAnisoField(".op-aniso-drape", (e) => {
         op.aniso_drape_on_relief = Boolean(e.target.checked);
       }, { rerender: false, refreshField: false });
@@ -7656,6 +7950,9 @@ function renderOperationsList() {
       copy.chamfer_rim_to_edge = copy.chamfer_rim_to_edge ?? false;
       copy.face_rim_mode = copy.face_rim_mode || "single_ring";
       copy.face_rim_stepover = copy.face_rim_stepover ?? null;
+      copy.face_final_stepover = copy.face_final_stepover ?? null;
+      copy.face_final_stepdown = copy.face_final_stepdown ?? null;
+      copy.face_final_feed_xy = copy.face_final_feed_xy ?? null;
       normalizeOpAreaMaskFields(copy);
       const allOps = [
         ...(state.project.operations_obverse || []),
@@ -8385,6 +8682,12 @@ function renderStagePills() {
       state.activeStage = st.id;
       renderStagePills();
       rebuildCoinMesh();
+      if (shouldShowAnisoViewport()) {
+        const desiredOpId = getActiveAnisoPreviewOpId() ?? null;
+        if (!state.anisoField || (state.anisoField.requested_op_id ?? null) !== desiredOpId) {
+          scheduleAnisotropicFieldRefresh(20);
+        }
+      }
       if (state.timelineEntries && state.timelineEntries.length > 0) {
         if (st.id === "target") {
           setTimelineFraction(1.0, { syncStage: false, skipStockRebuild: true });
@@ -8559,7 +8862,7 @@ function formatProbingModalSummary(rawSummary) {
 function updateAutoLevelSubpanels() {
   const activeBackend = typeof getActiveBackend === "function" ? getActiveBackend() : null;
   const hasLiveMachine = !activeBackend || activeBackend.capabilities().hasLiveMachine !== false;
-  let mode = state.project?.autolevel?.mode || "inscribed_g32";
+  let mode = state.project?.autolevel?.mode || "none";
   if (!hasLiveMachine && mode === "live_z1_probe") {
     mode = "offline_circular";
   }
@@ -8623,10 +8926,15 @@ async function runCoalescedReliefPreview() {
       if (shouldShowAnisoViewport()) {
         scheduleAnisotropicFieldRefresh(40);
       }
+      if (previewData.func_warning) {
+        showToast(`⚠ Shader preview unavailable: ${previewData.func_warning}`, "warning");
+      }
     }
   } catch (err) {
     if (err?.code === "WASM_NOT_BUILT") {
       showToast(`⚠ ${err.message}`, "error");
+    } else if (err?.message) {
+      showToast(`⚠ Preview error: ${err.message}`, "error");
     }
   } finally {
     state.previewInFlight = false;
@@ -10478,7 +10786,8 @@ function bindEvents() {
         await syncProjectToServer();
         await refreshReliefPreview();
         rebuildToolpathLines();
-        if (nextMode === "anisotropic") {
+        updateAnisoViewportBarUI();
+        if (shouldShowAnisoViewport()) {
           scheduleAnisotropicFieldRefresh(30);
         }
       });
@@ -10575,6 +10884,38 @@ function bindEvents() {
   document.getElementById("anisoRelightEnabled")?.addEventListener("change", () =>
     onAnisoSideParamChanged({ syncPanel: true })
   );
+
+  // Per-Island Random Direction controls
+  const onAnisoIslandChanged = ({ syncPanel = false } = {}) => {
+    readFormIntoProject();
+    const s = getSideSetup();
+    if (syncPanel && s) {
+      syncAnisoSidePanelFromSetup(s, { force: false });
+    }
+    clearSideCamData(state.activeSide);
+    scheduleSyncProjectToServer(140);
+    scheduleAnisotropicFieldRefresh(60);
+  };
+  document.getElementById("anisoIslandRandomEnabled")?.addEventListener("change", () =>
+    onAnisoIslandChanged({ syncPanel: true })
+  );
+  document.getElementById("anisoIslandMode")?.addEventListener("change", () =>
+    onAnisoIslandChanged()
+  );
+  ["anisoIslandThreshold", "anisoIslandSeed"].forEach((id) => {
+    document.getElementById(id)?.addEventListener("input", () => onAnisoIslandChanged());
+    document.getElementById(id)?.addEventListener("change", () => onAnisoIslandChanged());
+  });
+  document.getElementById("btnAnisoIslandReroll")?.addEventListener("click", () => {
+    const newSeed = 1 + Math.floor(Math.random() * 99999);
+    const seedEl = document.getElementById("anisoIslandSeed");
+    if (seedEl) seedEl.value = String(newSeed);
+    const s = getSideSetup();
+    if (s) s.aniso_island_seed = newSeed;
+    clearSideCamData(state.activeSide);
+    scheduleSyncProjectToServer(140);
+    scheduleAnisotropicFieldRefresh(60);
+  });
   document.getElementById("btnToggleAnisoRelight")?.addEventListener("click", () => {
     state.anisoRelightExpanded = !state.anisoRelightExpanded;
     syncAnisoSidePanelFromSetup(getSideSetup(), { force: false });
@@ -11011,6 +11352,11 @@ function bindEvents() {
       const subsetModal = document.getElementById("exportSubsetModal");
       if (subsetModal && subsetModal.style.display !== "none") {
         subsetModal.style.display = "none";
+      }
+      const zCalModal = document.getElementById("zCalModal");
+      if (zCalModal && zCalModal.style.display !== "none") {
+        zCalModal.style.display = "none";
+        return;
       }
       const z1Modal = document.getElementById("z1SendModal");
       if (z1Modal && z1Modal.style.display !== "none") {
@@ -11770,6 +12116,9 @@ function bindEvents() {
         chamfer_rim_to_edge: false,
         face_rim_mode: "single_ring",
         face_rim_stepover: null,
+        face_final_stepover: null,
+        face_final_stepdown: null,
+        face_final_feed_xy: null,
         area_mask_enabled: false,
         area_mask_mode: "polar",
         area_mask_r_min: null,
@@ -11830,6 +12179,9 @@ function bindEvents() {
       chamfer_rim_to_edge: false,
       face_rim_mode: "single_ring",
       face_rim_stepover: null,
+      face_final_stepover: null,
+      face_final_stepdown: null,
+      face_final_feed_xy: null,
       area_mask_enabled: false,
       area_mask_mode: "polar",
       area_mask_r_min: null,
@@ -12244,6 +12596,27 @@ function bindEvents() {
     syncZ1ProbeInputs();
   });
 
+  document.getElementById("subsetSkipToolChange")?.addEventListener("change", (e) => {
+    state.exportSkipToolChange = Boolean(e.target.checked);
+    syncZeroAtPostFacingRimControls();
+  });
+  document.getElementById("modalSkipToolChange")?.addEventListener("change", async (e) => {
+    state.exportSkipToolChange = Boolean(e.target.checked);
+    syncZeroAtPostFacingRimControls();
+    if (state.project) {
+      await refreshExportGcodeModal({ openModal: false, preserveActiveTab: true, freshCapture: false });
+    }
+  });
+  document.getElementById("z1SkipToolChange")?.addEventListener("change", async (e) => {
+    state.exportSkipToolChange = Boolean(e.target.checked);
+    syncZeroAtPostFacingRimControls();
+    renderZ1ExportScopeSummary();
+    const gm = document.getElementById("gcodeModal");
+    if (state.project && gm && gm.style.display !== "none") {
+      await refreshExportGcodeModal({ openModal: false, preserveActiveTab: true, freshCapture: false });
+    }
+  });
+
   const parseExportZOffsetInput = (el) => {
     const raw = String(el?.value ?? "").trim();
     if (raw === "" || raw === "-" || raw === "." || raw === "-.") return null;
@@ -12275,12 +12648,31 @@ function bindEvents() {
     }
   });
 
+  document.getElementById("z1ExportZOffset")?.addEventListener("input", (e) => {
+    const parsed = parseExportZOffsetInput(e.target);
+    if (parsed !== null) {
+      state.exportZOffsetMm = parsed;
+      renderZ1ExportScopeSummary();
+    }
+  });
+  document.getElementById("z1ExportZOffset")?.addEventListener("change", async (e) => {
+    const parsed = parseExportZOffsetInput(e.target);
+    state.exportZOffsetMm = parsed ?? 0.0;
+    syncZeroAtPostFacingRimControls();
+    renderZ1ExportScopeSummary();
+    const gm = document.getElementById("gcodeModal");
+    if (state.project && gm && gm.style.display !== "none") {
+      await refreshExportGcodeModal({ openModal: false, preserveActiveTab: true, freshCapture: false });
+    }
+  });
+
   const exportAllComputedAction = async () => {
     if (exportDropdown) exportDropdown.style.display = "none";
     state.activeExportFilter = null;
     state.lastExportThumbnailB64 = null;
     state.exportZeroAtPostFacingRim = false;
     state.exportZOffsetMm = 0.0;
+    state.exportSkipToolChange = false;
     await refreshExportGcodeModal({ openModal: true, preserveActiveTab: false, freshCapture: true });
   };
 
@@ -12290,6 +12682,45 @@ function bindEvents() {
     if (exportDropdown) exportDropdown.style.display = "none";
     openExportSubsetModal();
   });
+
+  document.getElementById("btnOpenZCalModal")?.addEventListener("click", () => {
+    if (exportDropdown) exportDropdown.style.display = "none";
+    openZCalModal();
+  });
+  document.getElementById("btnZ1OpenZCal")?.addEventListener("click", () => {
+    closeZ1SendModal();
+    openZCalModal();
+  });
+  const zCalModalEl = document.getElementById("zCalModal");
+  if (zCalModalEl) {
+    zCalModalEl.addEventListener("click", (e) => {
+      if (e.target === zCalModalEl) closeZCalModal();
+    });
+  }
+  document.getElementById("btnCloseZCalModal")?.addEventListener("click", () => closeZCalModal());
+  document.getElementById("btnCloseZCalModal2")?.addEventListener("click", () => closeZCalModal());
+  for (const id of [
+    "zCalToolId",
+    "zCalRefSurface",
+    "zCalPatchX",
+    "zCalPatchY",
+    "zCalPatchDiameter",
+    "zCalStartOffset",
+    "zCalEndOffset",
+    "zCalStepMm",
+    "zCalPauseMode",
+    "zCalZeroAtPostFacingRim",
+    "zCalSkipToolChange",
+  ]) {
+    const el = document.getElementById(id);
+    if (el) {
+      el.addEventListener("input", () => updateZCalStepReadout());
+      el.addEventListener("change", () => updateZCalStepReadout());
+    }
+  }
+  document.getElementById("btnZCalPreview")?.addEventListener("click", () => generateZCalAction({ download: false }));
+  document.getElementById("btnZCalDownload")?.addEventListener("click", () => generateZCalAction({ download: true }));
+  document.getElementById("btnZCalSendToZ1")?.addEventListener("click", () => sendZCalToZ1Action());
 
   const btnImportNc = document.getElementById("btnImportNc");
   const ncImportInput = document.getElementById("ncImportInput");
@@ -12457,6 +12888,7 @@ function bindEvents() {
         zero_at_post_facing_rim: Boolean(state.exportZeroAtPostFacingRim),
         z_offset_mm: Number(state.exportZOffsetMm) || 0.0,
         include_coincam_tags: state.project.post.include_coincam_tags !== false,
+        skip_tool_change: Boolean(state.exportSkipToolChange),
       };
       if (activeFilter) {
         payload.selected_op_ids = activeFilter.selectedOpIds;
@@ -12952,11 +13384,16 @@ function syncZeroAtPostFacingRimControls() {
     const hint = document.getElementById(hintId);
     if (hint) hint.textContent = hintText;
   }
-  for (const offId of ["subsetExportZOffset", "modalExportZOffset"]) {
+  for (const offId of ["subsetExportZOffset", "modalExportZOffset", "z1ExportZOffset"]) {
     const inp = document.getElementById(offId);
     if (inp && (typeof document === "undefined" || document.activeElement !== inp)) {
       inp.value = String(zOffset);
     }
+  }
+  const skipM6 = Boolean(state.exportSkipToolChange);
+  for (const skipId of ["subsetSkipToolChange", "modalSkipToolChange", "z1SkipToolChange"]) {
+    const chk = document.getElementById(skipId);
+    if (chk) chk.checked = skipM6;
   }
 }
 
@@ -13004,6 +13441,7 @@ async function refreshExportGcodeModal({
       zero_at_post_facing_rim: Boolean(state.exportZeroAtPostFacingRim),
       z_offset_mm: Number(state.exportZOffsetMm) || 0.0,
       include_coincam_tags: includeCoincamTags,
+      skip_tool_change: Boolean(state.exportSkipToolChange),
     };
     if (activeFilter) {
       payload.selected_op_ids = activeFilter.selectedOpIds;
@@ -13332,7 +13770,7 @@ function renderZ1ExportScopeSummary() {
   const zOffPart =
     Math.abs(zOffset) > 1e-6
       ? ` · Export Z Offset: <strong>${zOffset > 0 ? "+" : ""}${zOffset.toFixed(2)} mm</strong>`
-      : "";
+      : " · Export Z Offset: 0.00 mm";
 
   el.innerHTML =
     `<div><strong>Export Scope (${escapeHtml(sideUpper)}):</strong> ${escapeHtml(scopeLabel)}${filePart}</div>` +
@@ -13679,6 +14117,228 @@ function closeZ1SendModal() {
   if (modal) modal.style.display = "none";
 }
 
+function setZCalFeedback(message, level = "info") {
+  const el = document.getElementById("zCalFeedback");
+  if (!el) return;
+  if (!message) {
+    el.style.display = "none";
+    el.textContent = "";
+    el.className = "z1-send-feedback";
+    return;
+  }
+  el.textContent = message;
+  el.className = `z1-send-feedback is-${level}`;
+  el.style.display = "block";
+}
+
+function populateZCalToolSelect() {
+  const sel = document.getElementById("zCalToolId");
+  if (!sel || !state.project) return;
+  const prevVal = sel.value;
+  const tools = Array.isArray(state.project.tools) ? state.project.tools : [];
+  sel.innerHTML = "";
+  for (const t of tools) {
+    const opt = document.createElement("option");
+    opt.value = t.id;
+    opt.textContent = `T${t.tool_number} — ${t.name} (D=${t.diameter}mm)`;
+    sel.appendChild(opt);
+  }
+  if (prevVal && tools.some((t) => t.id === prevVal)) {
+    sel.value = prevVal;
+    return;
+  }
+  // Default: first enabled finish/face op's tool, or first enabled op's tool
+  const sideOps = getSideOps();
+  const finishOp = sideOps.find(
+    (o) => o && o.enabled && /finish|face|skim/i.test(String(o.strategy || ""))
+  );
+  const fallbackOp = finishOp || sideOps.find((o) => o && o.enabled);
+  if (fallbackOp && tools.some((t) => t.id === fallbackOp.tool_id)) {
+    sel.value = fallbackOp.tool_id;
+  }
+}
+
+function readZCalParams() {
+  const toolId = document.getElementById("zCalToolId")?.value || null;
+  const refSurface = document.getElementById("zCalRefSurface")?.value === "rim" ? "rim" : "flat_field";
+  const patchX = Number(document.getElementById("zCalPatchX")?.value ?? 0) || 0;
+  const patchY = Number(document.getElementById("zCalPatchY")?.value ?? 0) || 0;
+  const patchDiam = Math.max(1.0, Math.min(15.0, Number(document.getElementById("zCalPatchDiameter")?.value ?? 4.0) || 4.0));
+  const startOff = Math.max(-1.0, Math.min(2.0, Number(document.getElementById("zCalStartOffset")?.value ?? 0.05)));
+  const endOff = Math.max(-1.0, Math.min(2.0, Number(document.getElementById("zCalEndOffset")?.value ?? -0.05)));
+  const stepMm = Math.max(0.001, Math.min(0.5, Number(document.getElementById("zCalStepMm")?.value ?? 0.01) || 0.01));
+  const pauseMode = document.getElementById("zCalPauseMode")?.value === "dwell" ? "dwell" : "m0";
+  const zeroAtRim = Boolean(document.getElementById("zCalZeroAtPostFacingRim")?.checked);
+  const skipM6 = Boolean(document.getElementById("zCalSkipToolChange")?.checked);
+  return {
+    tool_id: toolId,
+    ref_surface: refSurface,
+    patch_x_mm: patchX,
+    patch_y_mm: patchY,
+    patch_diameter_mm: patchDiam,
+    start_offset_mm: Number.isFinite(startOff) ? startOff : 0.05,
+    end_offset_mm: Number.isFinite(endOff) ? endOff : -0.05,
+    step_mm: Number.isFinite(stepMm) ? stepMm : 0.01,
+    pause_mode: pauseMode,
+    zero_at_post_facing_rim: zeroAtRim,
+    skip_tool_change: skipM6,
+  };
+}
+
+function updateZCalStepReadout() {
+  const readout = document.getElementById("zCalStepReadout");
+  if (!readout) return;
+  const p = readZCalParams();
+  const sideSetup = getSideSetup() || {};
+  const faceDepth = Number(sideSetup.face_depth) || 0;
+  const topOffset = Number(sideSetup.top_offset) || 0;
+  const isProudRim = Boolean(sideSetup.add_coin_rim) && (Number(sideSetup.rim_width) || 0) > 0 && topOffset > 0;
+  const refZNom = p.ref_surface === "rim" ? -faceDepth : isProudRim ? -(faceDepth + topOffset) : -faceDepth;
+  const rimShift = p.zero_at_post_facing_rim && faceDepth > 0 ? faceDepth : 0;
+  const refZ = refZNom + rimShift;
+
+  const span = Math.abs(p.start_offset_mm - p.end_offset_mm);
+  const nIntervals = Math.floor(span / p.step_mm + 1e-9);
+  const dir = p.start_offset_mm >= p.end_offset_mm ? -1 : 1;
+  const lastVal = p.start_offset_mm + dir * nIntervals * p.step_mm;
+  const extraEnd = Math.abs(lastVal - p.end_offset_mm) > 1e-6 ? 1 : 0;
+  const count = nIntervals + 1 + extraEnd;
+  const fmtS = (v) => `${v >= 0 ? "+" : ""}${v.toFixed(3)}`;
+  if (count > 501) {
+    readout.classList.add("is-warn");
+    readout.textContent = `⚠ ${count} steps exceeds max 501 — narrow offset range or increase step size`;
+  } else {
+    readout.classList.remove("is-warn");
+    readout.textContent =
+      `${count} step${count === 1 ? "" : "s"}: ${fmtS(p.start_offset_mm)} → ${fmtS(p.end_offset_mm)} mm by ${p.step_mm.toFixed(3)} mm ` +
+      `(Ref Z = ${refZ.toFixed(3)} mm, cut Z = ${(refZ + p.start_offset_mm).toFixed(3)} → ${(refZ + p.end_offset_mm).toFixed(3)} mm)`;
+  }
+}
+
+function openZCalModal() {
+  if (typeof document === "undefined") return;
+  const modal = document.getElementById("zCalModal");
+  if (!modal) return;
+  readFormIntoProject({ commitFocused: true });
+  populateZCalToolSelect();
+  const rimChk = document.getElementById("zCalZeroAtPostFacingRim");
+  if (rimChk) rimChk.checked = Boolean(state.exportZeroAtPostFacingRim);
+  const skipChk = document.getElementById("zCalSkipToolChange");
+  if (skipChk) skipChk.checked = false;
+  const previewBox = document.getElementById("zCalPreviewBox");
+  if (previewBox) {
+    previewBox.style.display = "none";
+    previewBox.textContent = "";
+  }
+  setZCalFeedback("");
+  const sendBtn = document.getElementById("btnZCalSendToZ1");
+  const activeBackend = typeof getActiveBackend === "function" ? getActiveBackend() : null;
+  if (sendBtn && activeBackend && activeBackend.mode === "web") {
+    sendBtn.style.display = "none";
+  } else if (sendBtn) {
+    sendBtn.style.display = "";
+  }
+  updateZCalStepReadout();
+  modal.style.display = "flex";
+}
+
+function closeZCalModal() {
+  if (typeof document === "undefined") return;
+  const modal = document.getElementById("zCalModal");
+  if (modal) modal.style.display = "none";
+}
+
+async function generateZCalAction({ download = false } = {}) {
+  if (!state.project) return;
+  readFormIntoProject({ commitFocused: true });
+  const p = readZCalParams();
+  const payload = {
+    project: state.project,
+    side: state.activeSide,
+    ...p,
+  };
+  setZCalFeedback("Generating Z-Skim Calibration G-code…", "info");
+  try {
+    const activeBackend = typeof getActiveBackend === "function" ? getActiveBackend() : null;
+    let data;
+    if (activeBackend && typeof activeBackend.generateZCalibration === "function") {
+      data = await activeBackend.generateZCalibration(payload);
+    } else {
+      const res = await fetch("/api/z-calibration/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Z-calibration generation failed");
+    }
+    const previewBox = document.getElementById("zCalPreviewBox");
+    if (previewBox) {
+      previewBox.textContent = data.content || "";
+      previewBox.style.display = "block";
+    }
+    setZCalFeedback(
+      `Generated ${data.filename} (${data.line_count} lines, ${data.step_count} steps).`,
+      "success"
+    );
+    if (download && data.content) {
+      const blob = new Blob([data.content], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = data.filename || `coincam_${state.activeSide}_z_cal.nc`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    }
+  } catch (err) {
+    setZCalFeedback(err?.message || "Failed to generate Z-Skim Calibration G-code.", "error");
+  }
+}
+
+async function sendZCalToZ1Action() {
+  if (!state.project) return;
+  readFormIntoProject({ commitFocused: true });
+  const p = readZCalParams();
+  const monitorUrl = getSavedZ1MonitorUrl();
+  const payload = {
+    project: state.project,
+    side: state.activeSide,
+    ...p,
+    z1_monitor_url: monitorUrl,
+    auto_z_probe: false,
+    auto_blow: Boolean(document.getElementById("z1AutoBlow")?.checked ?? true),
+    start: false,
+  };
+  setZCalFeedback("Uploading Z-Skim Calibration .NC to Makera Z1 (auto_z_probe=OFF)…", "info");
+  try {
+    const activeBackend = typeof getActiveBackend === "function" ? getActiveBackend() : null;
+    let res;
+    if (activeBackend && typeof activeBackend.sendZCalibrationToZ1 === "function") {
+      res = await activeBackend.sendZCalibrationToZ1(payload);
+    } else {
+      const httpRes = await fetch("/api/z-calibration/send-z1", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      res = await httpRes.json();
+      if (!httpRes.ok) throw new Error(res.detail || res.error || "Send to Z1 failed");
+    }
+    if (res && res.ok) {
+      setZCalFeedback(
+        `Uploaded ${res.filename} (${res.bytes_sent} bytes) to Makera Z1 SD card (active G54 preserved).`,
+        "success"
+      );
+    } else {
+      setZCalFeedback(res?.error || "Z1 upload returned not-ok status.", "error");
+    }
+  } catch (err) {
+    setZCalFeedback(err?.message || "Failed to upload Z-Skim Calibration to Z1.", "error");
+  }
+}
+
 async function cancelActiveZ1Upload() {
   const jobId = state.z1ActiveJobId;
   if (!state.z1Sending || !jobId || state.z1CancelRequested) return;
@@ -13742,6 +14402,19 @@ async function submitZ1Job({ start = false } = {}) {
   const displayX = document.getElementById("z1ProbeX")?.value || "0.00";
   const displayY = document.getElementById("z1ProbeY")?.value || "0.00";
 
+  const zOffInputEl = document.getElementById("z1ExportZOffset");
+  if (zOffInputEl) {
+    const rawZOff = String(zOffInputEl.value ?? "").trim();
+    const parsedZOff = rawZOff === "" ? 0.0 : Number(rawZOff);
+    if (!Number.isFinite(parsedZOff) || parsedZOff < -10 || parsedZOff > 10) {
+      setZ1SendFeedback("Enter a valid numeric Z Offset between -10 and +10 mm.", "error");
+      return;
+    }
+    state.exportZOffsetMm = parsedZOff;
+    syncZeroAtPostFacingRimControls();
+    renderZ1ExportScopeSummary();
+  }
+
   const fromGcodeModal = state.z1ModalSource === "gcodeModal";
   const activeFilter =
     fromGcodeModal &&
@@ -13750,13 +14423,22 @@ async function submitZ1Job({ start = false } = {}) {
       ? state.activeExportFilter
       : null;
 
+  const faceDepth = Number(getSideSetup()?.face_depth) || 0;
+  const zeroAtRim = Boolean(state.exportZeroAtPostFacingRim);
+  const zOffset = Number(state.exportZOffsetMm) || 0.0;
+  const rimShiftMm = zeroAtRim && faceDepth > 0 ? faceDepth : 0.0;
+  const totalZShiftMm = rimShiftMm + zOffset;
+  const fmtSignedMm = (v) => `${v > 0 ? "+" : ""}${v.toFixed(2)} mm`;
+
   if (start) {
     const sideUpper = String(state.activeSide || "obverse").toUpperCase();
-    const faceDepth = Number(getSideSetup()?.face_depth) || 0;
-    const zeroAtRim = Boolean(state.exportZeroAtPostFacingRim);
     const rimLine = zeroAtRim
       ? `ON${faceDepth > 0 ? ` (+${faceDepth.toFixed(2)} mm)` : ""}`
       : "OFF";
+    const zOffsetLine =
+      Math.abs(zOffset) > 1e-6
+        ? `${fmtSignedMm(zOffset)}${rimShiftMm > 0 ? ` (total Z shift: ${fmtSignedMm(totalZShiftMm)})` : ""}`
+        : "0.00 mm";
     let opsLine = "All enabled cached operations";
     if (activeFilter && Array.isArray(activeFilter.selectedOpIds)) {
       const sideOps = getSideOps();
@@ -13772,7 +14454,9 @@ async function submitZ1Job({ start = false } = {}) {
       `Operations: ${opsLine}\n` +
       `Auto Z-Probe: ${autoZProbe ? `ON (${probeMode} @ X=${displayX}, Y=${displayY} mm)` : "OFF (active G54 work zero; soft-limit check runs)"}\n` +
       `Auto-Blow: ${autoBlow ? "ON" : "OFF"}\n` +
-      `Zero at Post-Facing Rim: ${rimLine}\n\n` +
+      `Zero at Post-Facing Rim: ${rimLine}\n` +
+      `Export Z Offset: ${zOffsetLine}\n` +
+      `Skip Tool Change (M6): ${state.exportSkipToolChange ? "ON (single-tool only — tool already loaded & calibrated)" : "OFF"}\n\n` +
       `Confirm blank is clamped, correct tool is loaded, and enclosure is clear.`;
     if (typeof window !== "undefined" && typeof window.confirm === "function") {
       if (!window.confirm(confirmMsg)) {
@@ -13794,6 +14478,7 @@ async function submitZ1Job({ start = false } = {}) {
     zero_at_post_facing_rim: Boolean(state.exportZeroAtPostFacingRim),
     z_offset_mm: Number(state.exportZOffsetMm) || 0.0,
     include_coincam_tags: state.project?.post?.include_coincam_tags !== false,
+    skip_tool_change: Boolean(state.exportSkipToolChange),
     file_index: fromGcodeModal ? Number(state.activeExportFileIdx) || 0 : 0,
     z1_monitor_url: monitorUrl,
     auto_z_probe: autoZProbe,
@@ -14044,8 +14729,12 @@ async function submitZ1Job({ start = false } = {}) {
       ? "▶ Playback started on Makera Z1."
       : "⏸ Uploaded only (playback not started).";
     const probeLine = `Probe (${res.probe_mode}): target (${Number(res.probe_x).toFixed(2)}, ${Number(res.probe_y).toFixed(2)} mm) · bbox min (${Number(res.xmin).toFixed(2)}, ${Number(res.ymin).toFixed(2)}) · offsets (${Number(res.z_probe_offset_x).toFixed(2)}, ${Number(res.z_probe_offset_y).toFixed(2)} mm)`;
+    const zShiftNote =
+      Math.abs(totalZShiftMm) > 1e-6
+        ? `\nZ Shift Applied: ${fmtSignedMm(totalZShiftMm)} (Rim: ${zeroAtRim ? `+${rimShiftMm.toFixed(2)} mm` : "OFF"}, Z Offset: ${fmtSignedMm(zOffset)})`
+        : "";
 
-    setZ1SendFeedback(`${uploadLine}\n${runLine}\n${probeLine}`, "success");
+    setZ1SendFeedback(`${uploadLine}\n${runLine}\n${probeLine}${zShiftNote}`, "success");
     if (typeof showToast === "function") {
       showToast(
         res.started
@@ -14268,7 +14957,7 @@ async function init() {
         scheduleSyncProjectToServer(150);
         scheduleLiveReliefRefresh();
       },
-      onOverlayChange: ({ refreshRelief = true } = {}) => {
+      onOverlayChange: ({ refreshRelief = true, anisoOnly = false } = {}) => {
         const rimOpChanged = syncRimEngraveOpForSide(state.activeSide);
         const anisoOpChanged = syncAnisoOverlayOpsForSide(state.activeSide);
         const opsChanged = rimOpChanged || anisoOpChanged;
@@ -14276,16 +14965,16 @@ async function init() {
           renderOperationsList();
           updateHudSummary();
         }
-        if (refreshRelief || opsChanged) {
+        if (refreshRelief || opsChanged || anisoOnly) {
           clearSideCamData(state.activeSide);
           state.activeStage = "target";
         }
         updateAnisoViewportBarUI();
-        scheduleSyncProjectToServer(150);
-        if (refreshRelief) {
+        scheduleSyncProjectToServer(140);
+        if (refreshRelief && !anisoOnly) {
           scheduleLiveReliefRefresh();
         }
-        scheduleAnisotropicFieldRefresh(120);
+        scheduleAnisotropicFieldRefresh(anisoOnly ? 60 : 120);
       },
     });
   }

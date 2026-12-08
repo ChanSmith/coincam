@@ -88,6 +88,7 @@ class CutChain:
     priority: int = 0
     pass_group: int = 0
     exempt_stock_prune: bool = False
+    feed_override: Optional[float] = None
 
 
 @dataclass
@@ -2814,6 +2815,7 @@ def _order_chains_nearest_neighbor(chains: List[CutChain]) -> List[CutChain]:
                 priority=ch.priority,
                 pass_group=ch.pass_group,
                 exempt_stock_prune=ch.exempt_stock_prune,
+                feed_override=ch.feed_override,
             )
         ordered.append(ch)
     return ordered
@@ -3784,6 +3786,7 @@ def _clip_chains_to_polar_area_mask(
                         priority=ch.priority,
                         pass_group=ch.pass_group,
                         exempt_stock_prune=ch.exempt_stock_prune,
+                        feed_override=ch.feed_override,
                     )
                 )
             current_pts.clear()
@@ -3834,6 +3837,7 @@ def _clip_chains_to_polar_area_mask(
                     priority=ch_out[0].priority,
                     pass_group=ch_out[0].pass_group,
                     exempt_stock_prune=ch_out[0].exempt_stock_prune,
+                    feed_override=ch_out[0].feed_override,
                 )
                 ch_out.pop()
         out_chains.extend(ch_out)
@@ -3850,10 +3854,10 @@ def _link_chains_into_moves_soa(
     op: OperationParams,
     z_cl_interior: Optional[np.ndarray] = None,
     rim_spec: Optional[AnalyticalRimSpec] = None,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]:
     """
     Smart Stock-Aware Gouge-Free Linker (SoA NumPy output):
-    Returns `(move_xyz: (N, 3) float32, move_kind: (N,) uint8, move_role: (N,) uint8)`
+    Returns `(move_xyz: (N, 3) float32, move_kind: (N,) uint8, move_role: (N,) uint8, move_feed: Optional[(N,) float32])`
     without allocating millions of Python `ToolpathMove` objects.
     """
     if not chains:
@@ -3861,6 +3865,7 @@ def _link_chains_into_moves_soa(
             np.zeros((0, 3), dtype=np.float32),
             np.zeros((0,), dtype=np.uint8),
             np.zeros((0,), dtype=np.uint8),
+            None,
         )
 
     safe_z = float(blank.safe_z)
@@ -3900,24 +3905,30 @@ def _link_chains_into_moves_soa(
     xyz_chunks: List[np.ndarray] = []
     kind_chunks: List[np.ndarray] = []
     role_chunks: List[np.ndarray] = []
+    feed_chunks: List[np.ndarray] = []
+    has_feed_override = False
 
     t_xyz: List[Tuple[float, float, float]] = []
     t_kind: List[int] = []
     t_role: List[int] = []
+    t_feed: List[float] = []
 
     def _flush_transitions() -> None:
         if t_xyz:
             xyz_chunks.append(np.array(t_xyz, dtype=np.float32))
             kind_chunks.append(np.array(t_kind, dtype=np.uint8))
             role_chunks.append(np.array(t_role, dtype=np.uint8))
+            feed_chunks.append(np.array(t_feed, dtype=np.float32))
             t_xyz.clear()
             t_kind.clear()
             t_role.clear()
+            t_feed.clear()
 
-    def _push_t(kind_code: int, x: float, y: float, z: float, role_code: int) -> None:
+    def _push_t(kind_code: int, x: float, y: float, z: float, role_code: int, feed_val: float = 0.0) -> None:
         t_xyz.append((x, y, z))
         t_kind.append(kind_code)
         t_role.append(role_code)
+        t_feed.append(feed_val)
 
     prev_end: Optional[np.ndarray] = None
     prev_role: Optional[ChainRole] = None
@@ -3928,6 +3939,9 @@ def _link_chains_into_moves_soa(
             continue
         sx, sy, sz = float(pts[0, 0]), float(pts[0, 1]), float(pts[0, 2])
         r_code = _CHAIN_ROLE_TO_CODE[ch.role]
+        ch_feed = float(ch.feed_override) if (ch.feed_override is not None and float(ch.feed_override) > 0.0) else 0.0
+        if ch_feed > 0.0:
+            has_feed_override = True
 
         if prev_end is None:
             _push_t(MOVE_KIND_RAPID, sx, sy, safe_z, r_code)
@@ -3969,12 +3983,12 @@ def _link_chains_into_moves_soa(
                     _push_t(MOVE_KIND_PLUNGE, sx, sy, sz, r_code)
             elif can_stay_down:
                 if dist_xy > 1e-4 or abs(sz - pz) > 1e-4:
-                    _push_t(MOVE_KIND_CUT, sx, sy, sz, r_code)
+                    _push_t(MOVE_KIND_CUT, sx, sy, sz, r_code, ch_feed)
             elif use_low_bridge:
                 if z_bridge > pz + 1e-5:
-                    _push_t(MOVE_KIND_CUT, px, py, z_bridge, r_code)
+                    _push_t(MOVE_KIND_CUT, px, py, z_bridge, r_code, ch_feed)
                 if dist_xy > 1e-4:
-                    _push_t(MOVE_KIND_CUT, sx, sy, z_bridge, r_code)
+                    _push_t(MOVE_KIND_CUT, sx, sy, z_bridge, r_code, ch_feed)
                 if abs(z_bridge - sz) > 1e-5:
                     _push_t(MOVE_KIND_PLUNGE, sx, sy, sz, r_code)
             else:
@@ -4012,6 +4026,7 @@ def _link_chains_into_moves_soa(
             xyz_chunks.append(body)
             kind_chunks.append(np.full(n_body, MOVE_KIND_CUT, dtype=np.uint8))
             role_chunks.append(np.full(n_body, r_code, dtype=np.uint8))
+            feed_chunks.append(np.full(n_body, ch_feed, dtype=np.float32))
 
         prev_end = pts[-1]
         prev_role = ch.role
@@ -4025,12 +4040,18 @@ def _link_chains_into_moves_soa(
             np.zeros((0, 3), dtype=np.float32),
             np.zeros((0,), dtype=np.uint8),
             np.zeros((0,), dtype=np.uint8),
+            None,
         )
 
     move_xyz = np.ascontiguousarray(np.vstack(xyz_chunks), dtype=np.float32)
     move_kind = np.ascontiguousarray(np.concatenate(kind_chunks), dtype=np.uint8)
     move_role = np.ascontiguousarray(np.concatenate(role_chunks), dtype=np.uint8)
-    return move_xyz, move_kind, move_role
+    move_feed = (
+        np.ascontiguousarray(np.concatenate(feed_chunks), dtype=np.float32)
+        if has_feed_override
+        else None
+    )
+    return move_xyz, move_kind, move_role, move_feed
 
 
 def _link_chains_into_moves(
@@ -4051,7 +4072,7 @@ def _link_chains_into_moves(
       for local hops instead of full safe_z retracts.
     - Rapids down to `actual_stock_contact + 0.35mm` before feeding at plunge rate.
     """
-    move_xyz, move_kind, move_role = _link_chains_into_moves_soa(
+    move_xyz, move_kind, move_role, move_feed = _link_chains_into_moves_soa(
         chains=chains,
         contact_z_before_op=contact_z_before_op,
         z_cl=z_cl,
@@ -4061,7 +4082,7 @@ def _link_chains_into_moves(
         z_cl_interior=z_cl_interior,
         rim_spec=rim_spec,
     )
-    return _materialize_moves_from_soa(move_xyz, move_kind, move_role)
+    return _materialize_moves_from_soa(move_xyz, move_kind, move_role, move_feed)
 
 
 @numba.njit(cache=True)
@@ -4603,7 +4624,6 @@ def plan_operation(
             and ((r_rim_mid - r_tool) <= r_rim_inner - 0.02)
             and ((r_rim_mid + r_tool) >= r_cut - 1e-4)
         )
-        eff_step = max(0.01, min(float(op.stepover), max(0.05, 0.95 * float(tool.diameter))))
 
         r_rim_contact = r_rim_mid if (face_rim_mode == "single_ring" and can_single_ring) else r_face_ring
         contact_initial = compute_surface_contact_z(
@@ -4611,9 +4631,19 @@ def plan_operation(
         )
 
         if z_face_target < -1e-4:
-            levels = list(np.arange(-float(op.max_stepdown), z_face_target - 1e-5, -float(op.max_stepdown)))
-            if not levels or abs(levels[-1] - z_face_target) > 0.005:
-                levels.append(z_face_target)
+            total_depth = -float(z_face_target)
+            sd = max(float(op.max_stepdown), 0.005)
+            if (
+                op.face_final_stepdown is not None
+                and 0.0 < float(op.face_final_stepdown) < (total_depth - 1e-6)
+            ):
+                rough_depth = total_depth - float(op.face_final_stepdown)
+                n_rough = max(1, int(math.ceil(rough_depth / sd - 1e-9)))
+                levels = [-(k + 1) * (rough_depth / n_rough) for k in range(n_rough)] + [float(z_face_target)]
+            else:
+                levels = list(np.arange(-sd, z_face_target - 1e-5, -sd))
+                if not levels or abs(levels[-1] - z_face_target) > 0.005:
+                    levels.append(z_face_target)
 
             face_mask = grid.radius_map <= (r_face_limit + 0.5 * dx)
             for lvl_idx, z_lvl in enumerate(levels):
@@ -4625,6 +4655,22 @@ def plan_operation(
                 need_cut = face_mask & ((contact_now - z_flat_lvl) > 0.005)
                 if not np.any(need_cut):
                     continue
+
+                is_final_level = lvl_idx == (len(levels) - 1)
+                raw_level_step = (
+                    float(op.face_final_stepover)
+                    if (is_final_level and op.face_final_stepover is not None and float(op.face_final_stepover) > 0.0)
+                    else float(op.stepover)
+                )
+                level_step = max(
+                    0.002,
+                    min(raw_level_step, max(0.05, 0.95 * float(tool.diameter))),
+                )
+                level_feed = (
+                    float(op.face_final_feed_xy)
+                    if (is_final_level and op.face_final_feed_xy is not None and float(op.face_final_feed_xy) > 0.0)
+                    else None
+                )
 
                 base_pg = lvl_idx * 4
                 lvl_chains: List[CutChain] = []
@@ -4640,7 +4686,7 @@ def plan_operation(
                         int_chain = _build_flat_spiral_chain(
                             r_start=0.0,
                             r_end=r_spiral_outer,
-                            stepover=eff_step,
+                            stepover=level_step,
                             z_val=z_eff,
                             grid=grid,
                             outside_in=outside_in,
@@ -4679,13 +4725,13 @@ def plan_operation(
                             lvl_chains.append(rim_chain)
 
                 elif (face_rim_mode == "fine_stepover" or (face_rim_mode == "single_ring" and not can_single_ring)) and has_rim:
-                    # Case B: Interior spiral at op.stepover + finer circular spiral across rim zone + closing ring
+                    # Case B: Interior spiral at level_step + finer circular spiral across rim zone + closing ring
                     raw_rim_step = (
                         float(op.face_rim_stepover)
                         if op.face_rim_stepover is not None
-                        else max(0.05, round(0.35 * float(op.stepover), 3))
+                        else max(0.05, round(0.35 * raw_level_step, 3))
                     )
-                    eff_rim_step = max(0.01, min(eff_step, raw_rim_step))
+                    eff_rim_step = max(0.002, min(level_step, raw_rim_step))
                     r_inner_zone = min(r_face_ring, max(0.0, r_rim_inner - r_tool))
                     pg_int = (base_pg + 1) if outside_in else base_pg
                     pg_rim = base_pg if outside_in else (base_pg + 1)
@@ -4695,7 +4741,7 @@ def plan_operation(
                         int_chain = _build_flat_spiral_chain(
                             r_start=0.0,
                             r_end=r_inner_zone,
-                            stepover=eff_step,
+                            stepover=level_step,
                             z_val=z_eff,
                             grid=grid,
                             outside_in=outside_in,
@@ -4743,7 +4789,7 @@ def plan_operation(
                     sp_chain = _build_flat_spiral_chain(
                         r_start=0.0,
                         r_end=r_face_ring,
-                        stepover=eff_step,
+                        stepover=level_step,
                         z_val=z_eff,
                         grid=grid,
                         outside_in=outside_in,
@@ -4755,6 +4801,9 @@ def plan_operation(
                         lvl_chains.append(sp_chain)
 
                 if lvl_chains:
+                    if level_feed is not None:
+                        for c in lvl_chains:
+                            c.feed_override = level_feed
                     segs_lvl = _chains_to_segments_array(lvl_chains)
                     if segs_lvl.shape[0] > 0:
                         stamp_toolpath_into_stock(planning_stock, segs_lvl, x0, y0, dx, tool=tool)
@@ -6180,7 +6229,7 @@ def plan_operation(
                     chains[idx] = replace(chains[idx], points=new_pts)
 
     # Link kept chains using initial stock contact for safe skim & rapid plunge heights
-    move_xyz, move_kind, move_role = _link_chains_into_moves_soa(
+    move_xyz, move_kind, move_role, move_feed = _link_chains_into_moves_soa(
         chains=chains,
         contact_z_before_op=contact_initial,
         z_cl=z_cl,
@@ -6211,8 +6260,19 @@ def plan_operation(
         plunge_dist = 0.0
         rapid_dist = 0.0
 
+    if move_feed is not None and move_xyz.shape[0] >= 2:
+        dxyz = np.diff(move_xyz.astype(np.float64), axis=0)
+        seg_d = np.sqrt(np.sum(dxyz * dxyz, axis=1))
+        k_seg = move_kind[1:]
+        f_seg = move_feed[1:].astype(np.float64)
+        cut_mask_s = k_seg == MOVE_KIND_CUT
+        eff_cut_f = np.where(f_seg > 1.0, f_seg, max(float(op.feed_xy), 1.0))
+        cut_time_min = float(np.sum(seg_d[cut_mask_s] / eff_cut_f[cut_mask_s]))
+    else:
+        cut_time_min = cut_dist / max(op.feed_xy, 1.0)
+
     est_minutes = (
-        (cut_dist / max(op.feed_xy, 1.0))
+        cut_time_min
         + (plunge_dist / max(op.feed_z, 1.0))
         + (rapid_dist / rapid_feed)
     )
@@ -6283,6 +6343,7 @@ def plan_operation(
         move_xyz=move_xyz,
         move_kind=move_kind,
         move_role=move_role,
+        move_feed=move_feed,
         opt_plan=opt_plan,
     )
 
@@ -6618,6 +6679,7 @@ def compute_anisotropic_field(
     aniso_overlay_scalar: Optional[np.ndarray] = None,
     aniso_overlay_mask: Optional[np.ndarray] = None,
     use_overlay_mask_directly: bool = False,
+    island_random_override: Optional[Tuple[bool, str, float, int]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Compute `(theta_f32, mask_u8, luminance_f32)` on `grid`:
@@ -6662,6 +6724,14 @@ def compute_anisotropic_field(
         raw_scalar = np.ascontiguousarray(norm_relief, dtype=np.float32)
         apply_relight = (source == "side_input") and bool(side_setup.aniso_relight_enabled)
 
+    if op is not None and bool(op.aniso_skip_dark_bg) and source != "preset":
+        dark_thresh = np.float32(float(op.aniso_dark_threshold))
+        mask_u8 = np.where(
+            (mask_u8 > 0) & np.isfinite(raw_scalar) & (raw_scalar > dark_thresh),
+            np.uint8(1),
+            np.uint8(0),
+        ).astype(np.uint8)
+
     rs = _get_coincam_rs()
 
     if mapping_mode == "two_image_flip" and source != "preset":
@@ -6704,6 +6774,17 @@ def compute_anisotropic_field(
                 _logger.debug("compute_two_image_flip_field_rs fallback: %s", exc)
 
         return _compute_two_image_flip_field_py(img_a, img_b, mask_u8, grid, side_setup)
+    if island_random_override is not None:
+        eff_island_enabled = bool(island_random_override[0])
+        eff_island_mode = str(island_random_override[1] or "offset")
+        eff_island_threshold = float(island_random_override[2])
+        eff_island_seed = int(island_random_override[3])
+    else:
+        eff_island_enabled = bool(side_setup.aniso_island_random_enabled)
+        eff_island_mode = str(side_setup.aniso_island_mode or "offset")
+        eff_island_threshold = float(side_setup.aniso_island_threshold)
+        eff_island_seed = int(side_setup.aniso_island_seed)
+
     if rs is not None and hasattr(rs, "compute_anisotropic_field_rs"):
         try:
             cfg_json = json.dumps(
@@ -6725,6 +6806,10 @@ def compute_anisotropic_field(
                     "relight_shininess": float(side_setup.aniso_relight_shininess),
                     "relight_contrast": float(side_setup.aniso_relight_contrast),
                     "radius_mm": float(grid.cut_radius),
+                    "island_random_enabled": eff_island_enabled,
+                    "island_mode": eff_island_mode,
+                    "island_threshold": eff_island_threshold,
+                    "island_seed": eff_island_seed,
                 }
             )
             theta_rs, lum_rs = rs.compute_anisotropic_field_rs(
@@ -6763,7 +6848,134 @@ def compute_anisotropic_field(
         float(side_setup.aniso_angle_max_deg),
         bool(side_setup.aniso_contour_perpendicular),
     )
+    if eff_island_enabled:
+        theta = _apply_island_random_orientation_py(
+            theta,
+            lum,
+            mask_u8,
+            float(grid.dx),
+            eff_island_threshold,
+            eff_island_seed,
+            eff_island_mode,
+        )
     return theta, mask_u8, lum
+
+
+def compute_anisotropic_overlay_layers_field(
+    norm_relief: np.ndarray,
+    grid: CoinGrid,
+    side_setup: SideReliefSetup,
+    ov_layers: List[Tuple[Any, np.ndarray, np.ndarray]],
+    op: Optional[OperationParams] = None,
+    aniso_image_b_norm: Optional[np.ndarray] = None,
+    use_overlay_mask_directly: bool = False,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Evaluate each `blend == 'anisotropic'` overlay layer with its own per-island
+    random orientation settings and composite `(theta, mask_u8, lum)` bottom-to-top.
+    """
+    theta = np.zeros(grid.shape, dtype=np.float32)
+    mask_u8 = np.zeros(grid.shape, dtype=np.uint8)
+    lum = np.zeros(grid.shape, dtype=np.float32)
+    has_any = False
+    for layer, ov_scalar, ov_mask in ov_layers:
+        island_ov = (
+            bool(getattr(layer, "aniso_island_random_enabled", False)),
+            str(getattr(layer, "aniso_island_mode", "offset") or "offset"),
+            float(getattr(layer, "aniso_island_threshold", 0.12)),
+            int(getattr(layer, "aniso_island_seed", 42)),
+        )
+        l_theta, l_mask, l_lum = compute_anisotropic_field(
+            norm_relief,
+            grid,
+            side_setup,
+            op=op,
+            aniso_image_b_norm=aniso_image_b_norm,
+            aniso_overlay_scalar=ov_scalar,
+            aniso_overlay_mask=ov_mask,
+            use_overlay_mask_directly=use_overlay_mask_directly,
+            island_random_override=island_ov,
+        )
+        l_active = np.asarray(l_mask, dtype=np.uint8) > 0
+        l_mask_01 = np.where(l_active, np.uint8(1), np.uint8(0)).astype(np.uint8)
+        if not has_any:
+            theta = np.asarray(l_theta, dtype=np.float32).copy()
+            mask_u8 = l_mask_01
+            lum = np.asarray(l_lum, dtype=np.float32).copy()
+            has_any = True
+        else:
+            theta = np.where(l_active, np.asarray(l_theta, dtype=np.float32), theta)
+            lum = np.where(l_active, np.asarray(l_lum, dtype=np.float32), lum)
+            mask_u8 = np.maximum(mask_u8, l_mask_01)
+    return theta, mask_u8, lum
+
+
+_U64_MASK = 0xFFFFFFFFFFFFFFFF
+
+
+def _splitmix64_py(z: int) -> int:
+    z = (z + 0x9E3779B97F4A7C15) & _U64_MASK
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _U64_MASK
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _U64_MASK
+    return (z ^ (z >> 31)) & _U64_MASK
+
+
+def _round_half_away_from_zero(x: float) -> int:
+    return int(math.floor(x + 0.5)) if x >= 0.0 else int(math.ceil(x - 0.5))
+
+
+def _hash_island_angle_py(seed: int, qx: int, qy: int) -> float:
+    h = _splitmix64_py(int(seed) & 0xFFFFFFFF)
+    h = _splitmix64_py(h ^ (((int(qx) & 0xFFFFFFFF) * 0x9E3779B185EBCA87) & _U64_MASK))
+    h = _splitmix64_py(h ^ (((int(qy) & 0xFFFFFFFF) * 0xC2B2AE3D27D4EB4F) & _U64_MASK))
+    u = (h >> 11) * (1.0 / float(1 << 53))
+    return float((u * math.pi) % math.pi)
+
+
+def _apply_island_random_orientation_py(
+    theta: np.ndarray,
+    scalar: np.ndarray,
+    mask_u8: np.ndarray,
+    res_mm: float,
+    threshold: float,
+    seed: int,
+    mode: str = "offset",
+) -> np.ndarray:
+    """Pure-Python/NumPy fallback matching Rust `apply_island_random_orientation`."""
+    out = np.asarray(theta, dtype=np.float32).copy()
+    h, w = out.shape
+    if h == 0 or w == 0:
+        return out
+    dx = max(float(res_mm), 1e-6)
+    half_w = 0.5 * float(max(w - 1, 0))
+    half_h = 0.5 * float(max(h - 1, 0))
+    is_flat = str(mode) == "flat"
+    fg = (np.asarray(mask_u8, dtype=np.uint8) != 0) & np.isfinite(scalar) & (scalar > float(threshold))
+    if not np.any(fg):
+        return out
+
+    from scipy.ndimage import label as _nd_label
+
+    labels, n_comp = _nd_label(fg, structure=np.ones((3, 3), dtype=np.int8))
+    if n_comp <= 0:
+        return out
+
+    for cid in range(1, int(n_comp) + 1):
+        ys, xs = np.nonzero(labels == cid)
+        if ys.size == 0:
+            continue
+        mean_col = float(xs.mean())
+        mean_row = float(ys.mean())
+        cx_mm = (mean_col - half_w) * dx
+        cy_mm = (half_h - mean_row) * dx
+        qx = _round_half_away_from_zero(cx_mm * 2.0)
+        qy = _round_half_away_from_zero(cy_mm * 2.0)
+        delta_theta = _hash_island_angle_py(seed, qx, qy)
+        if is_flat:
+            out[ys, xs] = np.float32(delta_theta)
+        else:
+            out[ys, xs] = np.mod(out[ys, xs].astype(np.float64) + delta_theta, math.pi).astype(np.float32)
+    return out
 
 
 def _generate_anisotropic_paths_py(
@@ -6894,12 +7106,11 @@ def _generate_anisotropic_engrave(
         norm_arr = np.asarray(norm_relief, dtype=np.float32)
 
     is_rim_only = str(op.aniso_region_mask) == "rim_only"
-    aniso_ov_scalar: Optional[np.ndarray] = None
-    aniso_ov_mask: Optional[np.ndarray] = None
+    aniso_ov_layers: List[Tuple[Any, np.ndarray, np.ndarray]] = []
     if str(op.aniso_source) == "side_input" and setup.has_active_anisotropic_overlays():
         from . import function_relief as fn_relief
 
-        ov_res = fn_relief.evaluate_anisotropic_overlay_field(
+        aniso_ov_layers = fn_relief.evaluate_anisotropic_overlay_layers(
             norm_arr,
             grid,
             setup,
@@ -6907,11 +7118,9 @@ def _generate_anisotropic_engrave(
             overlay_images=overlay_images,
             clearance_mm=float(op.aniso_clearance_mm),
         )
-        if ov_res is not None:
-            aniso_ov_scalar, aniso_ov_mask = ov_res
 
     if (
-        aniso_ov_scalar is None
+        not aniso_ov_layers
         and is_rim_only
         and str(op.aniso_source) == "side_input"
         and setup.add_coin_rim
@@ -6931,16 +7140,25 @@ def _generate_anisotropic_engrave(
                     1.0,
                 ).astype(np.float32)
 
-    theta, mask_u8, lum = compute_anisotropic_field(
-        norm_arr,
-        grid,
-        setup,
-        op=op,
-        aniso_image_norm=aniso_image_norm,
-        aniso_image_b_norm=aniso_image_b_norm,
-        aniso_overlay_scalar=aniso_ov_scalar,
-        aniso_overlay_mask=aniso_ov_mask,
-    )
+    if aniso_ov_layers:
+        theta, mask_u8, lum = compute_anisotropic_overlay_layers_field(
+            norm_arr,
+            grid,
+            setup,
+            aniso_ov_layers,
+            op=op,
+            aniso_image_b_norm=aniso_image_b_norm,
+            use_overlay_mask_directly=False,
+        )
+    else:
+        theta, mask_u8, lum = compute_anisotropic_field(
+            norm_arr,
+            grid,
+            setup,
+            op=op,
+            aniso_image_norm=aniso_image_norm,
+            aniso_image_b_norm=aniso_image_b_norm,
+        )
 
     polylines: List[np.ndarray] = []
     rs = _get_coincam_rs()

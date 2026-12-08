@@ -1237,3 +1237,196 @@ def test_compute_gcode_xyz_bbox_and_z1_send_forwards_bbox_and_subset_disabled_op
     assert not any("G38.2" in ln for ln in exec_sent)
     assert not any(ln.startswith("G32") for ln in exec_sent)
     assert "G90 G21 G54" in exec_sent
+
+
+def test_skip_tool_change_single_tool_and_multi_tool_safety(mock_z1: MockZ1Monitor) -> None:
+    """
+    1. skip_tool_change=True on single-tool export suppresses T<n> M6 while preserving
+       G53 G0 Z-1.0000 before initial G0 X Y and adding a clear safety comment.
+    2. skip_tool_change=True on multi-tool export is ignored for safety so multi-tool jobs
+       never cut with the wrong tool.
+    3. /api/export-gcode, /api/download-gcode, and /api/z1/send-job forward skip_tool_change.
+    """
+    from coincam.gcode import export_side_gcode
+
+    project = _seed_cached_obverse_op()
+    cached_res = server_mod.SESSION.cached_results["obverse"]
+    assert len(cached_res) == 1
+
+    # Single-tool export with skip_tool_change=True
+    files_skip = export_side_gcode(project, "obverse", cached_res, skip_tool_change=True)
+    assert len(files_skip) == 1
+    nc_skip = files_skip[0].content
+    exec_lines = [ln.strip() for ln in nc_skip.splitlines() if ln.strip() and not ln.strip().startswith(";")]
+    assert not any("M6" in ln for ln in exec_lines), f"Unexpected M6 in single-tool skip_tool_change: {exec_lines}"
+    assert "; M6 SKIPPED (Tool already loaded & Z-calibrated)" in nc_skip
+    idx_g53 = next(i for i, ln in enumerate(exec_lines) if ln.startswith("G53 G0 Z-1.0000"))
+    idx_xy = next(i for i, ln in enumerate(exec_lines) if ln.startswith("G0 X"))
+    assert idx_g53 < idx_xy, "G53 G0 Z-1.0000 must precede initial G0 X Y rapid"
+
+    # Multi-tool export with skip_tool_change=True must NOT suppress M6
+    op1 = project.operations_obverse[0]
+    op2 = next(o for o in project.operations_obverse if o.id != op1.id and o.tool_id != op1.tool_id)
+    op1.enabled = True
+    op2.enabled = True
+    res2 = OperationResult(
+        op_id=op2.id,
+        moves=list(cached_res[0].moves),
+        chains=cached_res[0].chains,
+        stats=cached_res[0].stats,
+        stock_after=cached_res[0].stock_after,
+        rest_thickness=cached_res[0].rest_thickness,
+    )
+    files_multi = export_side_gcode(project, "obverse", [cached_res[0], res2], skip_tool_change=True)
+    assert len(files_multi) == 1
+    nc_multi = files_multi[0].content
+    exec_multi = [ln.strip() for ln in nc_multi.splitlines() if ln.strip() and not ln.strip().startswith(";")]
+    m6_lines = [ln for ln in exec_multi if "M6" in ln]
+    assert len(m6_lines) >= 2, f"Multi-tool export must retain M6 tool changes, got: {m6_lines}"
+    assert "skip_tool_change ignored" in nc_multi
+
+    # Restore single-op enabled for API tests
+    for o in project.operations_obverse:
+        o.enabled = (o.id == cached_res[0].op_id)
+    proj_dict = project.model_dump()
+    client = TestClient(app)
+
+    r_exp = client.post(
+        "/api/export-gcode",
+        json={"project": proj_dict, "side": "obverse", "only_cached": True, "skip_tool_change": True},
+    )
+    assert r_exp.status_code == 200
+    exp_nc = r_exp.json()["files"][0]["content"]
+    assert "; M6 SKIPPED (Tool already loaded & Z-calibrated)" in exp_nc
+    assert not any("M6" in ln for ln in exp_nc.splitlines() if ln.strip() and not ln.strip().startswith(";"))
+
+    r_dl = client.post(
+        "/api/download-gcode",
+        json={"project": proj_dict, "side": "obverse", "only_cached": True, "skip_tool_change": True},
+    )
+    assert r_dl.status_code == 200
+    assert "; M6 SKIPPED (Tool already loaded & Z-calibrated)" in r_dl.text
+
+    r_send = client.post(
+        "/api/z1/send-job",
+        json={
+            "project": proj_dict,
+            "side": "obverse",
+            "only_cached": True,
+            "z1_monitor_url": mock_z1.base_url,
+            "auto_z_probe": False,
+            "skip_tool_change": True,
+            "start": False,
+        },
+    )
+    assert r_send.status_code == 200
+    assert r_send.json()["ok"] is True
+    sent_nc = (mock_z1.received_jobs[-1]["file_bytes"] or b"").decode("utf-8")
+    assert "; M6 SKIPPED (Tool already loaded & Z-calibrated)" in sent_nc
+    assert not any("M6" in ln for ln in sent_nc.splitlines() if ln.strip() and not ln.strip().startswith(";"))
+
+
+def test_z_calibration_gcode_ultra_fine_steps_and_rim_zero(mock_z1: MockZ1Monitor) -> None:
+    """
+    generate_z_calibration_gcode with step_mm=0.005 emits exact expected step Z values,
+    M0 pauses, G53 safe entry, zero_at_post_facing_rim shift, and works via API + Send-to-Z1.
+    """
+    from coincam.gcode import generate_z_calibration_gcode
+
+    project = build_default_project()
+    project.obverse.face_depth = 0.20
+    project.obverse.top_offset = 0.10
+    project.obverse.add_coin_rim = True
+    project.obverse.rim_width = 1.3
+
+    # Nominal flat_field ref Z = -(0.20 + 0.10) = -0.3000 mm
+    g_nom = generate_z_calibration_gcode(
+        project=project,
+        side="obverse",
+        patch_x_mm=1.5,
+        patch_y_mm=-0.5,
+        patch_diameter_mm=4.0,
+        ref_surface="flat_field",
+        start_offset_mm=0.01,
+        end_offset_mm=-0.01,
+        step_mm=0.005,
+        pause_mode="m0",
+        zero_at_post_facing_rim=False,
+        skip_tool_change=False,
+    )
+    nc = g_nom.content
+    exec_lines = [ln.strip() for ln in nc.splitlines() if ln.strip() and not ln.strip().startswith(";")]
+    assert "G90 G21 G54" in exec_lines
+    assert any("M6" in ln for ln in exec_lines), "Default calibration pass should emit 1x T<n> M6"
+    idx_g53 = next(i for i, ln in enumerate(exec_lines) if ln.startswith("G53 G0 Z-1.0000"))
+    idx_xy = next(i for i, ln in enumerate(exec_lines) if ln.startswith("G0 X1.5000 Y-0.5000"))
+    assert idx_g53 < idx_xy
+
+    expected_z_nom = ["-0.2900", "-0.2950", "-0.3000", "-0.3050", "-0.3100"]
+    for ez in expected_z_nom:
+        assert any(ln.startswith(f"G1 Z{ez}") for ln in exec_lines), f"Missing expected plunge G1 Z{ez}"
+    m0_lines = [ln for ln in exec_lines if ln == "M0" or ln.startswith("M0 ")]
+    assert len(m0_lines) == 5
+
+    # With zero_at_post_facing_rim=True, ref Z shifts by +0.20 -> -0.1000 mm
+    g_rim = generate_z_calibration_gcode(
+        project=project,
+        side="obverse",
+        patch_x_mm=0.0,
+        patch_y_mm=0.0,
+        patch_diameter_mm=4.0,
+        ref_surface="flat_field",
+        start_offset_mm=0.01,
+        end_offset_mm=-0.01,
+        step_mm=0.005,
+        pause_mode="m0",
+        zero_at_post_facing_rim=True,
+        skip_tool_change=True,
+    )
+    exec_rim = [ln.strip() for ln in g_rim.content.splitlines() if ln.strip() and not ln.strip().startswith(";")]
+    assert not any("M6" in ln for ln in exec_rim)
+    assert "; M6 SKIPPED (Tool already loaded & Z-calibrated)" in g_rim.content
+    for ez in ["-0.0900", "-0.0950", "-0.1000", "-0.1050", "-0.1100"]:
+        assert any(ln.startswith(f"G1 Z{ez}") for ln in exec_rim), f"Missing shifted plunge G1 Z{ez}"
+
+    # API /api/z-calibration/generate + /api/z-calibration/send-z1
+    client = TestClient(app)
+    proj_dict = project.model_dump()
+    r_gen = client.post(
+        "/api/z-calibration/generate",
+        json={
+            "project": proj_dict,
+            "side": "obverse",
+            "patch_x_mm": 0.0,
+            "patch_y_mm": 0.0,
+            "patch_diameter_mm": 4.0,
+            "ref_surface": "flat_field",
+            "start_offset_mm": 0.01,
+            "end_offset_mm": -0.01,
+            "step_mm": 0.005,
+            "pause_mode": "m0",
+            "zero_at_post_facing_rim": True,
+        },
+    )
+    assert r_gen.status_code == 200
+    gen_data = r_gen.json()
+    assert gen_data["ok"] is True
+    assert gen_data["step_count"] == 5
+    assert gen_data["ref_z_mm"] == pytest.approx(-0.1, abs=1e-6)
+
+    r_z1 = client.post(
+        "/api/z-calibration/send-z1",
+        json={
+            "project": proj_dict,
+            "side": "obverse",
+            "step_mm": 0.005,
+            "start_offset_mm": 0.01,
+            "end_offset_mm": -0.01,
+            "z1_monitor_url": mock_z1.base_url,
+        },
+    )
+    assert r_z1.status_code == 200
+    z1_data = r_z1.json()
+    assert z1_data["ok"] is True
+    assert z1_data["auto_z_probe"] is False
+    assert mock_z1.received_jobs[-1]["fields"].get("auto_z_probe") == "false"

@@ -6,6 +6,7 @@ export const clear_aniso_image_b: (a: number, b: number) => void;
 export const clear_func_raster: () => void;
 export const clear_overlay_image: (a: number, b: number) => void;
 export const clear_overlay_image_for_layer: (a: number, b: number, c: number, d: number) => void;
+export const clear_relief_asset: (a: number, b: number) => void;
 export const compute_anisotropic_field_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
 export const compute_anisotropic_field_wasm: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
 export const compute_engine: () => [number, number];

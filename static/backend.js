@@ -296,6 +296,10 @@ function buildFallbackDefaultSideSetup() {
     aniso_image_b_offset_y: 0.0,
     aniso_image_b_rotate_deg: 0.0,
     aniso_image_b_invert: false,
+    aniso_island_random_enabled: false,
+    aniso_island_mode: "offset",
+    aniso_island_threshold: 0.12,
+    aniso_island_seed: 42,
     face_depth: 0.175,
     top_offset: 0.125,
     relief_depth: 0.9,
@@ -342,6 +346,11 @@ function buildFallbackDefaultOps(prefix) {
       skip_finished_areas: false,
       finish_unreachable_regions: true,
       chamfer_rim_to_edge: false,
+      face_rim_mode: "single_ring",
+      face_rim_stepover: null,
+      face_final_stepover: null,
+      face_final_stepdown: null,
+      face_final_feed_xy: null,
       area_mask_enabled: false,
       area_mask_r_min: null,
       area_mask_r_max: null,
@@ -371,6 +380,11 @@ function buildFallbackDefaultOps(prefix) {
       skip_finished_areas: false,
       finish_unreachable_regions: true,
       chamfer_rim_to_edge: false,
+      face_rim_mode: "single_ring",
+      face_rim_stepover: null,
+      face_final_stepover: null,
+      face_final_stepdown: null,
+      face_final_feed_xy: null,
       area_mask_enabled: false,
       area_mask_r_min: null,
       area_mask_r_max: null,
@@ -400,6 +414,11 @@ function buildFallbackDefaultOps(prefix) {
       skip_finished_areas: false,
       finish_unreachable_regions: true,
       chamfer_rim_to_edge: false,
+      face_rim_mode: "single_ring",
+      face_rim_stepover: null,
+      face_final_stepover: null,
+      face_final_stepdown: null,
+      face_final_feed_xy: null,
       area_mask_enabled: false,
       area_mask_r_min: null,
       area_mask_r_max: null,
@@ -429,6 +448,11 @@ function buildFallbackDefaultOps(prefix) {
       skip_finished_areas: true,
       finish_unreachable_regions: true,
       chamfer_rim_to_edge: false,
+      face_rim_mode: "single_ring",
+      face_rim_stepover: null,
+      face_final_stepover: null,
+      face_final_stepdown: null,
+      face_final_feed_xy: null,
       area_mask_enabled: false,
       area_mask_r_min: null,
       area_mask_r_max: null,
@@ -503,7 +527,7 @@ function buildFallbackDefaultProject() {
     operations_obverse: buildFallbackDefaultOps("obv"),
     operations_reverse: buildFallbackDefaultOps("rev"),
     autolevel: {
-      mode: "inscribed_g32",
+      mode: "none",
       edge_margin: 1.5,
       clearance_z: 3.0,
       g32_points: 5,
@@ -1343,6 +1367,46 @@ export class HttpCamBackend {
     return data;
   }
 
+  async generateZCalibration(payload) {
+    const res = await fetch(this._url("/api/z-calibration/generate"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (_) {
+      data = null;
+    }
+    if (!res.ok) {
+      const detail =
+        (data && (data.detail || data.error)) || `Z-calibration generation failed (HTTP ${res.status})`;
+      throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    }
+    return data;
+  }
+
+  async sendZCalibrationToZ1(payload) {
+    const res = await fetch(this._url("/api/z-calibration/send-z1"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (_) {
+      data = null;
+    }
+    if (!res.ok) {
+      const detail =
+        (data && (data.detail || data.error)) || `Send Z-calibration to Z1 failed (HTTP ${res.status})`;
+      throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    }
+    return data;
+  }
+
   async getZ1JobStatus(jobId, monitorUrl = null) {
     const cleanUrl = monitorUrl ? String(monitorUrl).trim() : "";
     const qs = cleanUrl ? `?url=${encodeURIComponent(cleanUrl)}` : "";
@@ -1624,12 +1688,25 @@ export class WasmCamBackend {
         entry.reject(err);
       }
     };
-    this._worker.onerror = (ev) => {
-      const err = new Error(ev?.message || "CoinCAM worker crashed");
+    const resetCrashedWorker = (errMsg) => {
+      const err = new Error(errMsg || "CoinCAM worker crashed");
+      try {
+        this._worker?.terminate?.();
+      } catch (_) {
+        // ignore
+      }
+      this._worker = null;
+      this._assetsHydrated = false;
       for (const [, entry] of this._pending.entries()) {
         entry.reject(err);
       }
       this._pending.clear();
+    };
+    this._worker.onerror = (ev) => {
+      resetCrashedWorker(ev?.message || "CoinCAM worker crashed");
+    };
+    this._worker.onmessageerror = () => {
+      resetCrashedWorker("CoinCAM worker message serialization failed");
     };
     return this._worker;
   }
@@ -2135,7 +2212,7 @@ export class WasmCamBackend {
       if (resolved && entries[resolved] && entries[resolved].byteLength > 0) {
         const fname = origName || resolved.split("/").pop() || `${side}.stl`;
         const ext = this._extFromFilename(fname, "stl");
-        const isImg = ["png", "tif", "tiff", "jpg", "jpeg", "webp"].includes(ext);
+        const isImg = ["png", "tif", "tiff", "jpg", "jpeg", "webp", "bmp"].includes(ext);
         reliefAssets[side] = {
           bytes: entries[resolved],
           filename: fname,
@@ -3385,7 +3462,7 @@ export class WasmCamBackend {
     const bytes = new Uint8Array(await file.arrayBuffer());
     const filename = file?.name || "model.stl";
     const ext = filename.split(".").pop()?.toLowerCase() || "";
-    const isImg = ["png", "tif", "tiff", "jpg", "jpeg", "webp"].includes(ext);
+    const isImg = ["png", "tif", "tiff", "jpg", "jpeg", "webp", "bmp"].includes(ext);
     const sourceType = isImg ? "heightmap" : "mesh";
 
     if (side === "both") {
@@ -3824,6 +3901,235 @@ export class WasmCamBackend {
       "Sending jobs to Makera Z1 requires the local CoinCAM Python server (Server Offload mode)."
     );
   }
+
+  async generateZCalibration(payload) {
+    return generateZCalibrationGcodeClient(payload);
+  }
+
+  async sendZCalibrationToZ1(_payload) {
+    throw new Error(
+      "Sending jobs to Makera Z1 requires the local CoinCAM Python server (Server Offload mode)."
+    );
+  }
+}
+
+export function generateZCalibrationGcodeClient(req) {
+  const project = req?.project || {};
+  const side = req?.side === "reverse" ? "reverse" : "obverse";
+  const sideSetup = side === "reverse" ? project.reverse || {} : project.obverse || {};
+  const blank = project.blank || { diameter: 38.0, thickness: 3.0, safe_z: 3.0 };
+  const post = project.post || { use_air_assist: false, spindle_warmup_sec: 0, return_g28_at_end: true };
+  const al = project.autolevel || { mode: "none" };
+  const opsCfg = side === "reverse" ? project.operations_reverse || [] : project.operations_obverse || [];
+  const tools = Array.isArray(project.tools) ? project.tools : [];
+  if (tools.length === 0) {
+    throw new Error("Project has no tools defined.");
+  }
+
+  const toolMap = new Map(tools.map((t) => [t.id, t]));
+  let tool = req?.tool_id ? toolMap.get(req.tool_id) : null;
+  let matchedOp = null;
+  if (tool) {
+    matchedOp = opsCfg.find((o) => o && o.tool_id === tool.id) || null;
+  } else {
+    for (const op of opsCfg) {
+      if (op && op.enabled && toolMap.has(op.tool_id)) {
+        const strat = String(op.strategy || "").toLowerCase();
+        if (strat.includes("finish") || strat.includes("face") || strat.includes("skim")) {
+          tool = toolMap.get(op.tool_id);
+          matchedOp = op;
+          break;
+        }
+      }
+    }
+    if (!tool) {
+      const firstOp = opsCfg.find((o) => o && o.enabled && toolMap.has(o.tool_id));
+      if (firstOp) {
+        tool = toolMap.get(firstOp.tool_id);
+        matchedOp = firstOp;
+      } else {
+        tool = tools[0];
+      }
+    }
+  }
+
+  const faceDepth = Number(sideSetup.face_depth) || 0.0;
+  const topOffset = Number(sideSetup.top_offset) || 0.0;
+  const isProudRim = Boolean(sideSetup.add_coin_rim) && (Number(sideSetup.rim_width) || 0) > 0 && topOffset > 0;
+  const refSurface = req?.ref_surface === "rim" ? "rim" : "flat_field";
+  const refZNominal = refSurface === "rim" ? -faceDepth : isProudRim ? -(faceDepth + topOffset) : -faceDepth;
+  const zeroAtRim = Boolean(req?.zero_at_post_facing_rim);
+  const rimZShift = zeroAtRim && faceDepth > 0 ? faceDepth : 0.0;
+  const refZ = Number((refZNominal + rimZShift).toFixed(6));
+
+  const startOff = Math.max(-1.0, Math.min(2.0, Number(req?.start_offset_mm ?? 0.05)));
+  const endOff = Math.max(-1.0, Math.min(2.0, Number(req?.end_offset_mm ?? -0.05)));
+  const step = Math.max(0.001, Math.min(0.5, Number(req?.step_mm ?? 0.01)));
+  const span = Math.abs(startOff - endOff);
+  const nIntervals = Math.floor(span / step + 1e-9);
+  if (nIntervals > 500) {
+    throw new Error(
+      `Z-Skim Calibration step count (${nIntervals + 1}) exceeds maximum of 501 steps. Narrow the offset range or increase step_mm.`
+    );
+  }
+  const dir = startOff >= endOff ? -1.0 : 1.0;
+  const offsets = [];
+  for (let i = 0; i <= nIntervals; i++) {
+    offsets.push(Number((startOff + dir * i * step).toFixed(6)));
+  }
+  if (Math.abs(offsets[offsets.length - 1] - endOff) > 1e-6) {
+    offsets.push(Number(endOff.toFixed(6)));
+  }
+  const steps = offsets.map((off, idx) => ({
+    index: idx + 1,
+    offset_mm: off,
+    z_mm: Number((refZ + off).toFixed(6)),
+  }));
+
+  const patchX = Number(req?.patch_x_mm) || 0.0;
+  const patchY = Number(req?.patch_y_mm) || 0.0;
+  const patchDiam = Math.max(1.0, Math.min(15.0, Number(req?.patch_diameter_mm ?? 4.0)));
+  const patchR = 0.5 * patchDiam;
+  const pauseMode = req?.pause_mode === "dwell" ? "dwell" : "m0";
+  const skipM6 = Boolean(req?.skip_tool_change);
+
+  const ttype = String(tool.tool_type || "").toLowerCase();
+  const isDiamondDrag = ttype === "diamond_drag";
+  const rpm = isDiamondDrag ? 0 : Math.max(0, Math.round(Number(matchedOp?.rpm ?? tool.default_rpm ?? 16000)));
+  const feedXY = Number(matchedOp?.feed_xy ?? tool.default_feed_xy ?? 240.0) || 240.0;
+  const feedZ = Number(matchedOp?.feed_z ?? tool.default_feed_z ?? 80.0) || 80.0;
+  const effToolD = Math.max(
+    0.05,
+    (ttype === "v_engrave" || ttype === "tapered_ball" || isDiamondDrag) && Number(tool.tip_diameter) > 0
+      ? Number(tool.tip_diameter)
+      : Number(tool.diameter) || 1.0
+  );
+  const stepover =
+    matchedOp && Number(matchedOp.stepover) > 0
+      ? Math.min(Number(matchedOp.stepover), Math.max(0.05, 0.5 * effToolD))
+      : Math.max(0.05, Math.min(0.45 * effToolD, 0.5));
+
+  const maxCenterR = Math.max(0.0, patchR - 0.5 * effToolD);
+  const effectiveSafeZ = Math.max(0.5, (Number(blank.safe_z) || 3.0) + rimZShift);
+
+  const spiralPts = [];
+  if (maxCenterR < 0.05) {
+    const tinyR = Math.min(0.05, 0.25 * patchR);
+    const segs = 16;
+    for (let k = 0; k <= segs; k++) {
+      const ang = (2.0 * Math.PI * k) / segs;
+      spiralPts.push([patchX + tinyR * Math.cos(ang), patchY + tinyR * Math.sin(ang)]);
+    }
+  } else {
+    const nTurns = Math.max(1.0, maxCenterR / Math.max(0.02, stepover));
+    const thetaEnd = 2.0 * Math.PI * nTurns;
+    const totalSegs = Math.max(24, Math.ceil(nTurns * 24));
+    for (let k = 1; k <= totalSegs; k++) {
+      const t = k / totalSegs;
+      const theta = t * thetaEnd;
+      const r = t * maxCenterR;
+      spiralPts.push([patchX + r * Math.cos(theta), patchY + r * Math.sin(theta)]);
+    }
+    const ringSegs = 32;
+    for (let k = 1; k <= ringSegs; k++) {
+      const ang = thetaEnd + (2.0 * Math.PI * k) / ringSegs;
+      spiralPts.push([patchX + maxCenterR * Math.cos(ang), patchY + maxCenterR * Math.sin(ang)]);
+    }
+  }
+
+  const fmtSigned = (v, d = 4) => `${v >= 0 ? "+" : ""}${v.toFixed(d)}`;
+  const tNum = Number(tool.tool_number) || 1;
+  const cleanToolName = String(tool.name || `T${tNum}`).replace(/[\r\n|]/g, " ").trim();
+  const projName = String(project.name || "CoinCAM").replace(/[\r\n]/g, " ").trim();
+  const slug = projName.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "coin_job";
+
+  const lines = [
+    `; Program  : ${projName} - ${side.toUpperCase()} Z-Skim Calibration`,
+    "; Generator: CoinCAM for Makera Z1 - Z-Skim Calibration Pass (Web Mode)",
+    `; Blank    : Circular D=${(Number(blank.diameter) || 38).toFixed(2)}mm, Thickness=${(Number(blank.thickness) || 3).toFixed(2)}mm`,
+    `; Tool Req : T${tNum}: ${cleanToolName} (D=${tool.diameter}mm)`,
+    `; Patch    : Center=(${patchX.toFixed(3)}, ${patchY.toFixed(3)})mm, D=${patchDiam.toFixed(2)}mm, Ref=${refSurface} (Z=${refZ.toFixed(4)}mm)`,
+    `; Steps    : ${steps.length} steps (${fmtSigned(steps[0].offset_mm)} -> ${fmtSigned(steps[steps.length - 1].offset_mm)}mm by ${step.toFixed(4)}mm), Pause=${pauseMode.toUpperCase()}`,
+    "",
+    "G90 G21 G54",
+  ];
+  if (String(al.mode || "none").toLowerCase() === "none") {
+    lines.push("M370 ; Clear active bed-leveling mesh");
+  }
+  lines.push(";@MKR|TOOLPATH_START|toolpath_number=1");
+  lines.push("");
+  lines.push(`; T${tNum}-${cleanToolName}`);
+  lines.push("; Operation: Z-Skim Calibration");
+  lines.push("");
+  if (skipM6) {
+    lines.push("; M6 SKIPPED (Tool already loaded & Z-calibrated)");
+  } else {
+    lines.push(`T${tNum} M6`);
+  }
+  if (post.use_air_assist) {
+    lines.push("M7");
+  }
+  lines.push("G53 G0 Z-1.0000");
+  lines.push(`G0 X${patchX.toFixed(4)} Y${patchY.toFixed(4)}`);
+  if (isDiamondDrag || rpm <= 0) {
+    lines.push("M5 ; Spindle OFF (Diamond Drag Bit)");
+  } else {
+    lines.push(`S${rpm} M3`);
+    if (Number(post.spindle_warmup_sec) > 0.05) {
+      lines.push(`G4 P${Number(post.spindle_warmup_sec).toFixed(1)}`);
+    }
+  }
+  const highZ = Math.max(15.0, effectiveSafeZ);
+  if (highZ > effectiveSafeZ + 1e-4) {
+    lines.push(`G0 Z${highZ.toFixed(4)}`);
+  }
+  lines.push(`G0 Z${effectiveSafeZ.toFixed(4)}`);
+
+  for (const st of steps) {
+    lines.push("");
+    lines.push(
+      `; === CALIBRATION STEP ${st.index}/${steps.length}: offset = ${fmtSigned(st.offset_mm)} mm (Z = ${st.z_mm.toFixed(4)} mm) ===`
+    );
+    lines.push(`G0 X${patchX.toFixed(4)} Y${patchY.toFixed(4)}`);
+    lines.push(`G1 Z${st.z_mm.toFixed(4)} F${feedZ.toFixed(1)}`);
+    spiralPts.forEach(([sx, sy], idx) => {
+      lines.push(
+        idx === 0
+          ? `G1 X${sx.toFixed(4)} Y${sy.toFixed(4)} F${feedXY.toFixed(1)}`
+          : `G1 X${sx.toFixed(4)} Y${sy.toFixed(4)}`
+      );
+    });
+    lines.push(`G0 Z${effectiveSafeZ.toFixed(4)}`);
+    if (pauseMode === "dwell") {
+      lines.push(`G4 P5 ; Dwell 5s to inspect patch (offset ${fmtSigned(st.offset_mm)}mm)`);
+    } else {
+      lines.push(`M0 ; Inspect patch (offset ${fmtSigned(st.offset_mm)}mm) — Resume for next step or Stop`);
+    }
+  }
+
+  lines.push("");
+  if (post.use_air_assist) lines.push("M9");
+  lines.push("M05");
+  if (post.return_g28_at_end !== false) lines.push("G28");
+  lines.push("M02");
+
+  const content = lines.join("\n") + "\n";
+  const filename = `${slug}_${side}_z_cal_T${tNum}.nc`;
+  let summary = `Z-Skim Calibration (${steps.length} steps: ${fmtSigned(steps[0].offset_mm)} → ${fmtSigned(steps[steps.length - 1].offset_mm)} mm by ${step.toFixed(4)} mm, ref=${refSurface} @ Z=${refZ.toFixed(4)} mm)`;
+  if (skipM6) summary = `M6 Skipped · ${summary}`;
+  return {
+    ok: true,
+    side,
+    filename,
+    content,
+    line_count: lines.length,
+    summary,
+    ref_surface: refSurface,
+    ref_z_mm: refZ,
+    rim_z_shift_mm: rimZShift,
+    step_count: steps.length,
+    steps,
+  };
 }
 
 // ============================================================================

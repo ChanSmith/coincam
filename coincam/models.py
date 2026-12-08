@@ -67,6 +67,11 @@ class OverlayLayer(BaseModel):
     text_bold: bool = False
     text_italic: bool = False
     text_bevel_mm: float = Field(default=0.15, ge=0.0, le=5.0)
+    # Per-Island Random Orientation (active when blend == "anisotropic")
+    aniso_island_random_enabled: bool = False
+    aniso_island_mode: Literal["offset", "flat"] = "offset"
+    aniso_island_threshold: float = Field(default=0.12, ge=0.0, le=1.0)
+    aniso_island_seed: int = Field(default=42, ge=0, le=999999)
 
 
 
@@ -405,6 +410,11 @@ class SideReliefSetup(BaseModel):
     aniso_image_b_offset_y: float = Field(default=0.0, ge=-150.0, le=150.0)
     aniso_image_b_rotate_deg: float = Field(default=0.0, ge=-360.0, le=360.0)
     aniso_image_b_invert: bool = False
+    # Per-Island Random Orientation fields
+    aniso_island_random_enabled: bool = False
+    aniso_island_mode: Literal["offset", "flat"] = "offset"
+    aniso_island_threshold: float = Field(default=0.12, ge=0.0, le=1.0)
+    aniso_island_seed: int = Field(default=42, ge=0, le=999999)
 
     def effective_overlay_layers(self) -> List[OverlayLayer]:
         """Return enabled overlay layers; synthesizes a legacy layer if func_overlays is empty and func_overlay_enabled is True."""
@@ -443,6 +453,10 @@ class SideReliefSetup(BaseModel):
                     tile_input=bool(self.func_overlay_tile_input),
                     tile_mirror=bool(self.func_overlay_tile_mirror),
                     supersample=self.func_overlay_supersample,
+                    aniso_island_random_enabled=bool(self.aniso_island_random_enabled),
+                    aniso_island_mode=self.aniso_island_mode,
+                    aniso_island_threshold=float(self.aniso_island_threshold),
+                    aniso_island_seed=int(self.aniso_island_seed),
                 )
             ]
         return []
@@ -563,6 +577,24 @@ class OperationParams(BaseModel):
         le=10.0,
         description="Optional finer radial stepover (mm) across the remaining rim zone during facing (defaults to ~35% of op.stepover when unset).",
     )
+    face_final_stepover: Optional[float] = Field(
+        default=None,
+        gt=0.002,
+        le=15.0,
+        description="Optional finer stepover (mm) used only on the final Z pass of Face Top (None = same as stepover)",
+    )
+    face_final_stepdown: Optional[float] = Field(
+        default=None,
+        gt=0.002,
+        le=10.0,
+        description="Optional final Z pass depth (mm) for Face Top; remaining roughing depth is split evenly by max_stepdown (None = uniform stepdown)",
+    )
+    face_final_feed_xy: Optional[float] = Field(
+        default=None,
+        gt=1.0,
+        le=5000.0,
+        description="Optional XY feedrate (mm/min) used only on the final Z pass of Face Top (None = same as feed_xy)",
+    )
     area_mask_enabled: bool = Field(
         default=False,
         description="Limit this operation's toolpaths to a polar radius/angle or Cartesian X/Y subset",
@@ -653,6 +685,8 @@ class OperationParams(BaseModel):
     aniso_depth_mod_mm: float = Field(default=0.0, ge=0.0, le=0.5)
     aniso_region_mask: Literal["all", "field_only", "model_only", "rim_only"] = "all"
     aniso_field_threshold: float = Field(default=0.08, ge=0.0, le=1.0)
+    aniso_skip_dark_bg: bool = False
+    aniso_dark_threshold: float = Field(default=0.12, ge=0.0, le=1.0)
     aniso_clearance_mm: float = Field(default=0.25, ge=0.0, le=5.0)
     aniso_source: Literal["side_input", "preset", "image"] = "side_input"
     aniso_preset: Literal["sunburst", "concentric", "swirl", "wave", "checker", "guilloche"] = "sunburst"
@@ -698,7 +732,7 @@ class ProbePointMeasurement(BaseModel):
 
 
 class AutoLevelConfig(BaseModel):
-    mode: AutoLevelMode = AutoLevelMode.INSCRIBED_G32
+    mode: AutoLevelMode = AutoLevelMode.NONE
     edge_margin: float = Field(
         default=1.5,
         ge=0.2,

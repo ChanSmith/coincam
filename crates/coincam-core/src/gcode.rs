@@ -334,6 +334,8 @@ fn emit_operation_block(
 
     if need_swap {
         lines.push(format!("T{} M6", tool.tool_number));
+    } else if !emit_tool_change && is_first_op_in_file {
+        lines.push("; M6 SKIPPED (Tool already loaded & Z-calibrated)".to_string());
     }
 
     if post.use_air_assist && is_initial_entry {
@@ -483,6 +485,7 @@ pub fn export_side_gcode(
     selected_op_ids: Option<&[String]>,
     zero_at_post_facing_rim: bool,
     z_offset_mm: f64,
+    skip_tool_change: bool,
 ) -> Vec<GeneratedGcodeFile> {
     let selected_set: Option<HashSet<&str>> =
         selected_op_ids.map(|ids| ids.iter().map(|s| s.as_str()).collect());
@@ -659,6 +662,21 @@ pub fn export_side_gcode(
         });
     }
 
+    let distinct_tool_nums: HashSet<i32> = prepared_blocks
+        .iter()
+        .map(|b| b.tool.tool_number)
+        .collect();
+    let effective_skip_m6 = skip_tool_change && distinct_tool_nums.len() == 1;
+    let skip_m6_ignored_multi_tool = skip_tool_change && distinct_tool_nums.len() > 1;
+    if effective_skip_m6 {
+        combined_summary = format!("M6 Skipped (Tool already loaded) · {combined_summary}");
+    } else if skip_m6_ignored_multi_tool {
+        combined_summary = format!(
+            "M6 Skip ignored (multi-tool export: {} tools) · {combined_summary}",
+            distinct_tool_nums.len()
+        );
+    }
+
     let thumbnail_lines = if !prepared_blocks.is_empty() {
         build_thumbnail_gcode_lines(&project.post, thumbnail_png_b64)
     } else {
@@ -718,12 +736,17 @@ pub fn export_side_gcode(
 
         if include_probing {
             if let Some(t) = first_tool_for_probing {
-                hdr.push(format!(
-                    "; Initial tool calibration before probing: T{}",
-                    t.tool_number
-                ));
-                hdr.push(format!("T{} M6", t.tool_number));
-                hdr.push("G53 G0 Z-1.0000".to_string());
+                if effective_skip_m6 {
+                    hdr.push("; M6 SKIPPED (Tool already loaded & Z-calibrated)".to_string());
+                    hdr.push("G53 G0 Z-1.0000".to_string());
+                } else {
+                    hdr.push(format!(
+                        "; Initial tool calibration before probing: T{}",
+                        t.tool_number
+                    ));
+                    hdr.push(format!("T{} M6", t.tool_number));
+                    hdr.push("G53 G0 Z-1.0000".to_string());
+                }
             }
             if al.z_probe_enabled {
                 hdr.extend(z_probe_lines.iter().cloned());
@@ -738,6 +761,12 @@ pub fn export_side_gcode(
             } else {
                 hdr.push("; Retaining active G32 leveling mesh from Operation 1".to_string());
             }
+        }
+        if skip_m6_ignored_multi_tool {
+            hdr.push(format!(
+                "; WARNING: skip_tool_change ignored because {} distinct tools are exported",
+                distinct_tool_nums.len()
+            ));
         }
         hdr
     };
@@ -799,7 +828,7 @@ pub fn export_side_gcode(
                 &blk.moves,
                 &project.blank,
                 &project.post,
-                true,
+                !effective_skip_m6,
                 curr_t,
                 op_idx == 0,
                 if op_idx > 0 {
@@ -853,7 +882,7 @@ pub fn export_side_gcode(
                 &blk.moves,
                 &project.blank,
                 &project.post,
-                true,
+                !effective_skip_m6,
                 initial_curr_t,
                 true,
                 None,
@@ -935,7 +964,7 @@ mod tests {
             grid_nx: 0,
             grid_ny: 0,
         };
-        let files = export_side_gcode(&proj, "obverse", &[res], None, None, false, 0.0);
+        let files = export_side_gcode(&proj, "obverse", &[res], None, None, false, 0.0, false);
         assert_eq!(files.len(), 1);
         let content = &files[0].content;
         assert!(
@@ -968,7 +997,7 @@ mod tests {
             grid_nx: 0,
             grid_ny: 0,
         };
-        let files = export_side_gcode(&proj, "obverse", &[res], None, None, false, 0.0);
+        let files = export_side_gcode(&proj, "obverse", &[res], None, None, false, 0.0, false);
         assert_eq!(files.len(), 1);
         let content = &files[0].content;
         assert!(
@@ -1015,7 +1044,7 @@ mod tests {
             grid_nx: 0,
             grid_ny: 0,
         };
-        let files = export_side_gcode(&proj, "obverse", &[res], None, None, false, 0.0);
+        let files = export_side_gcode(&proj, "obverse", &[res], None, None, false, 0.0, false);
         assert_eq!(files.len(), 1);
         let content = &files[0].content;
         let m6_pos = content.find("M6").expect("expected pre-probe T<n> M6");

@@ -288,7 +288,8 @@ function buildStoredZip(entries) {
 // Function-based heightmaps (Simple → Rust CPU evaluator in WASM; WGSL/GLSL → WebGPU)
 // ---------------------------------------------------------------------------
 const FUNC_COORDS_FIELDS = ["x", "y", "r", "theta", "x_mm", "y_mm", "r_mm", "R_mm", "tile_ix", "tile_iy", "z", "z_mm"];
-const FUNC_RASTER_DEFAULT = 4096;
+const FUNC_RASTER_DEFAULT = 2048;
+const FUNC_RASTER_PREVIEW = 512;
 const funcRasterSig = { obverse: null, reverse: null, obverse_overlay: null, reverse_overlay: null };
 
 function funcParamArrays(params) {
@@ -403,8 +404,9 @@ async function funcRenderRaster(mod, req) {
   return { width: N, height: N, data: out.data, min: out.min, max: out.max, nan_count: out.nan_count };
 }
 
-function funcRasterSignature(project, setup) {
+function funcRasterSignature(project, setup, size = FUNC_RASTER_PREVIEW) {
   return JSON.stringify([
+    size,
     setup.func_mode,
     setup.func_code,
     (setup.func_params || []).map((p) => [p.name, p.value]),
@@ -504,8 +506,9 @@ function funcOverlayAffine(project, setup, layer = null) {
   return { R, affine: [a, b, -(a * ox + b * oy), d, e, -(d * ox + e * oy)] };
 }
 
-function funcOverlayLayerRasterSignature(project, setup, layer) {
+function funcOverlayLayerRasterSignature(project, setup, layer, size = FUNC_RASTER_PREVIEW) {
   return JSON.stringify([
+    size,
     layer.mode,
     layer.code,
     (layer.params || []).map((p) => [p.name, p.value]),
@@ -529,19 +532,20 @@ function funcOverlayLayerRasterKey(mod, layer, side) {
 
 // Web-Only: the sync Rust relief pipeline can't await WebGPU, so WGSL/GLSL sides (and all active overlay layers)
 // are rendered here and registered via set_func_raster(key, w, h, data) before preview / toolpath generation.
-async function ensureFuncRasters(mod, project) {
+async function ensureFuncRasters(mod, project, { rasterSize = FUNC_RASTER_PREVIEW } = {}) {
   if (!project || typeof mod.set_func_raster !== "function") return;
+  const size = Math.max(128, Math.min(FUNC_RASTER_DEFAULT, Math.round(Number(rasterSize) || FUNC_RASTER_PREVIEW)));
   for (const side of ["obverse", "reverse"]) {
     const setup = project[side];
     if (!setup) continue;
     if (setup.source_type === "function" && setup.func_mode && setup.func_mode !== "simple") {
-      const sig = funcRasterSignature(project, setup);
+      const sig = funcRasterSignature(project, setup, size);
       if (funcRasterSig[side] !== sig) {
         const ras = await funcRenderRaster(mod, {
           mode: setup.func_mode,
           code: setup.func_code,
           params: setup.func_params,
-          size: FUNC_RASTER_DEFAULT,
+          size,
           R_mm: funcDesignRadius(project, setup),
           aspect: setup.aspect_ratio_x ?? 1,
           supersample: setup.func_supersample || 1,
@@ -555,13 +559,13 @@ async function ensureFuncRasters(mod, project) {
       if ((layer.source_type || "function") !== "function") continue;
       if (!layer.mode || layer.mode === "simple") continue;
       const ovSlot = `${side}_overlay_${layer.id || "legacy"}`;
-      const ovSig = funcOverlayLayerRasterSignature(project, setup, layer);
+      const ovSig = funcOverlayLayerRasterSignature(project, setup, layer, size);
       if (funcRasterSig[ovSlot] !== ovSig) {
         const ras = await funcRenderRaster(mod, {
           mode: layer.mode,
           code: layer.code,
           params: layer.params,
-          size: FUNC_RASTER_DEFAULT,
+          size,
           R_mm: funcOverlayDesignRadius(project, setup, layer),
           aspect: 1,
           supersample: layer.supersample || 1,
@@ -1128,7 +1132,11 @@ async function handleRequest(id, type, payload) {
       const project = payload?.project || {};
       const projectJson = JSON.stringify(project);
       const entry = side === "reverse" ? assetStore.reverse : assetStore.obverse;
-      await ensureFuncRasters(mod, project);
+      try {
+        await ensureFuncRasters(mod, project, { rasterSize: FUNC_RASTER_PREVIEW });
+      } catch (_) {
+        // Non-fatal in preview if WebGPU is unavailable; continue with available relief/overlays
+      }
       const fn =
         typeof mod.compute_anisotropic_field_json === "function"
           ? mod.compute_anisotropic_field_json
@@ -1179,6 +1187,8 @@ async function handleRequest(id, type, payload) {
       const items = payload?.assets || {};
       if (payload?.clearOverlays) {
         overlayImageStore.clear();
+        anisoImageStore.clear();
+        anisoImageBStore.clear();
         if (wasmModule && typeof wasmModule.clear_overlay_image === "function") {
           for (const side of ["obverse", "reverse"]) {
             try {
@@ -1186,6 +1196,13 @@ async function handleRequest(id, type, payload) {
             } catch (_) {
               // ignore
             }
+          }
+        }
+        if (wasmModule && typeof wasmModule.clear_aniso_image_b === "function") {
+          try {
+            wasmModule.clear_aniso_image_b("all");
+          } catch (_) {
+            // ignore
           }
         }
       }
@@ -1235,7 +1252,12 @@ async function handleRequest(id, type, payload) {
       const side = payload?.side === "reverse" ? "reverse" : "obverse";
       const projectJson = JSON.stringify(payload?.project || {});
       const entry = side === "reverse" ? assetStore.reverse : assetStore.obverse;
-      await ensureFuncRasters(mod, payload?.project);
+      let funcWarning = null;
+      try {
+        await ensureFuncRasters(mod, payload?.project, { rasterSize: FUNC_RASTER_PREVIEW });
+      } catch (err) {
+        funcWarning = err?.message || String(err);
+      }
       const out = mod.preview_relief_json(
         projectJson,
         side,
@@ -1245,6 +1267,9 @@ async function handleRequest(id, type, payload) {
       const parsed = parseMaybeJson(out);
       if (parsed && !parsed.asset_status) {
         parsed.asset_status = buildAssetStatusSummary(payload?.project);
+      }
+      if (parsed && funcWarning) {
+        parsed.func_warning = funcWarning;
       }
       return parsed;
     }
@@ -1297,7 +1322,7 @@ async function handleRequest(id, type, payload) {
       cancelledRequests.delete(id);
       const mod = await ensureWasmLoaded();
       const reqJson = JSON.stringify(payload || {});
-      await ensureFuncRasters(mod, payload?.project);
+      await ensureFuncRasters(mod, payload?.project, { rasterSize: FUNC_RASTER_DEFAULT });
 
       const emitEvent = (rawEvt) => {
         if (cancelledRequests.has(id)) {
@@ -1429,7 +1454,11 @@ async function handleRequest(id, type, payload) {
   }
 }
 
-self.onmessage = async (ev) => {
+// Serialize async WASM/WebGPU requests inside the worker so concurrent
+// func-preview + preview-relief calls never collide on WebGPU error scopes or WASM state.
+let workerRequestChain = Promise.resolve();
+
+self.onmessage = (ev) => {
   const msg = ev.data || {};
   const { id, type, payload } = msg;
 
@@ -1442,33 +1471,35 @@ self.onmessage = async (ev) => {
     return;
   }
 
-  try {
-    const result = await handleRequest(id, type, payload);
-    const transfer = [];
-    if (result && result.bytes instanceof Uint8Array && result.bytes.buffer instanceof ArrayBuffer) {
-      transfer.push(result.bytes.buffer);
-    }
-    if (
-      result &&
-      result.data instanceof Float32Array &&
-      result.data.buffer instanceof ArrayBuffer &&
-      result.data.byteOffset === 0 &&
-      result.data.buffer.byteLength === result.data.byteLength
-    ) {
-      transfer.push(result.data.buffer);
-    }
-    if (result && result.thumbnail_rgba instanceof Uint8ClampedArray && result.thumbnail_rgba.buffer instanceof ArrayBuffer) {
-      transfer.push(result.thumbnail_rgba.buffer);
-    }
-    self.postMessage({ id, ok: true, result }, transfer);
-  } catch (err) {
-    self.postMessage({
-      id,
-      ok: false,
-      error: {
-        message: err?.message || String(err),
-        code: err?.code || "WORKER_ERROR",
-      },
+  workerRequestChain = workerRequestChain
+    .then(async () => {
+      const result = await handleRequest(id, type, payload);
+      const transfer = [];
+      if (result && result.bytes instanceof Uint8Array && result.bytes.buffer instanceof ArrayBuffer) {
+        transfer.push(result.bytes.buffer);
+      }
+      if (
+        result &&
+        result.data instanceof Float32Array &&
+        result.data.buffer instanceof ArrayBuffer &&
+        result.data.byteOffset === 0 &&
+        result.data.buffer.byteLength === result.data.byteLength
+      ) {
+        transfer.push(result.data.buffer);
+      }
+      if (result && result.thumbnail_rgba instanceof Uint8ClampedArray && result.thumbnail_rgba.buffer instanceof ArrayBuffer) {
+        transfer.push(result.thumbnail_rgba.buffer);
+      }
+      self.postMessage({ id, ok: true, result }, transfer);
+    })
+    .catch((err) => {
+      self.postMessage({
+        id,
+        ok: false,
+        error: {
+          message: err?.message || String(err),
+          code: err?.code || "WORKER_ERROR",
+        },
+      });
     });
-  }
 };
