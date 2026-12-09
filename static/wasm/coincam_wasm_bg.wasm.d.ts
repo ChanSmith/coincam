@@ -12,6 +12,7 @@ export const compute_anisotropic_field_wasm: (a: number, b: number, c: number, d
 export const compute_engine: () => [number, number];
 export const default_project_json: () => [number, number];
 export const default_tools_json: () => [number, number];
+export const export_anisotropic_svg_json: (a: number, b: number) => [number, number, number, number];
 export const export_gcode_json: (a: number, b: number) => [number, number, number, number];
 export const func_cancel: () => void;
 export const func_check: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];

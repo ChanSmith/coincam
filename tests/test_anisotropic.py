@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 import coincam.server as server_mod
-from coincam.gcode import export_side_gcode
+from coincam.gcode import export_anisotropic_svg, export_side_gcode
 from coincam.geometry import build_target_surface_z, create_coin_grid
 from coincam.models import (
     BlankSetup,
@@ -1968,6 +1968,257 @@ def test_aniso_skip_dark_bg_three_zone_toolpath_and_preview(
     sig_thresh = _compute_op_calc_sig(op_bg_shapes.model_copy(update={"aniso_dark_threshold": 0.25}), tool)
     assert sig_on != sig_off
     assert sig_on != sig_thresh
+
+
+def _dummy_aniso_stats(op: OperationParams):
+    from coincam.toolpath import OperationStats
+
+    return OperationStats(
+        operation_id=op.id,
+        operation_name=op.name,
+        strategy="anisotropic_engrave",
+        tool_name="Diamond Drag",
+        cut_distance_mm=10.0,
+        rapid_distance_mm=5.0,
+        plunge_distance_mm=1.0,
+        estimated_time_sec=2.0,
+        pre_relief_passes=0,
+        pre_relief_cut_mm=0.0,
+        main_cut_mm=10.0,
+        air_cut_saved_pct=0.0,
+        volume_removed_mm3=0.0,
+        remaining_uncut_area_pct=0.0,
+    )
+
+
+def test_export_anisotropic_svg_helper_xml_y_flip_and_polylines():
+    """Verify export_anisotropic_svg produces valid 1:1 mm XML with Y-flipped continuous <path> polylines."""
+    import xml.etree.ElementTree as ET
+    from coincam.toolpath import (
+        MOVE_KIND_CUT,
+        MOVE_KIND_PLUNGE,
+        MOVE_KIND_RAPID,
+        OperationResult,
+        ToolpathMove,
+    )
+
+    blank = BlankSetup(diameter=40.0, thickness=3.0, rim_margin=0.0, grid_resolution=0.25)
+    setup = SideReliefSetup(
+        surface_mode="anisotropic",
+        add_coin_rim=True,
+        rim_width=1.5,
+        face_depth=0.05,
+        top_offset=0.05,
+    )
+    op1 = OperationParams(
+        id="op_aniso_main",
+        name="Field & Glow",
+        enabled=True,
+        tool_id="diamond_drag_rigid",
+        strategy=StrategyType.ANISOTROPIC_ENGRAVE,
+    )
+    op2 = OperationParams(
+        id="op_aniso_rim",
+        name="Rim Shimmer",
+        enabled=True,
+        tool_id="diamond_drag_rigid",
+        strategy=StrategyType.ANISOTROPIC_ENGRAVE,
+    )
+    proj = CoinProject(
+        name="SVG Test Coin",
+        blank=blank,
+        obverse=setup,
+        tools=build_default_tools(),
+        operations_obverse=[op1, op2],
+    )
+
+    empty_grid = np.zeros((2, 2), dtype=np.float32)
+    # Op 1 uses materialized moves with a 3-point polyline + a 2-point polyline
+    res1 = OperationResult(
+        op_id=op1.id,
+        moves=[
+            ToolpathMove(kind="rapid", x=-2.0, y=3.0, z=5.0),
+            ToolpathMove(kind="plunge", x=-2.0, y=3.0, z=-0.03),
+            ToolpathMove(kind="cut", x=0.0, y=4.0, z=-0.03),
+            ToolpathMove(kind="cut", x=2.0, y=-1.0, z=-0.03),
+            ToolpathMove(kind="rapid", x=2.0, y=-1.0, z=5.0),
+            ToolpathMove(kind="rapid", x=5.0, y=5.0, z=5.0),
+            ToolpathMove(kind="plunge", x=5.0, y=5.0, z=-0.03),
+            ToolpathMove(kind="cut", x=6.0, y=5.0, z=-0.03),
+            ToolpathMove(kind="rapid", x=6.0, y=5.0, z=5.0),
+        ],
+        chains=[],
+        stats=_dummy_aniso_stats(op1),
+        stock_after=empty_grid,
+        rest_thickness=empty_grid,
+    )
+
+    # Op 2 uses un-materialized SoA arrays (move_xyz + move_kind) directly
+    soa_xyz = np.array(
+        [
+            [10.0, 0.0, 5.0],
+            [10.0, 0.0, -0.03],
+            [10.0, 2.0, -0.03],
+            [12.0, 2.0, -0.03],
+            [12.0, 2.0, 5.0],
+        ],
+        dtype=np.float32,
+    )
+    soa_kind = np.array(
+        [MOVE_KIND_RAPID, MOVE_KIND_PLUNGE, MOVE_KIND_CUT, MOVE_KIND_CUT, MOVE_KIND_RAPID],
+        dtype=np.uint8,
+    )
+    res2 = OperationResult(
+        op_id=op2.id,
+        moves=None,  # type: ignore[arg-type]
+        chains=[],
+        stats=_dummy_aniso_stats(op2),
+        stock_after=empty_grid,
+        rest_thickness=empty_grid,
+        move_xyz=soa_xyz,
+        move_kind=soa_kind,
+        move_role=np.zeros(5, dtype=np.uint8),
+    )
+
+    out = export_anisotropic_svg(proj, "obverse", [res1, res2], op_id=None, include_outline=True)
+    assert out["ok"] is True
+    assert out["op_count"] == 2
+    assert out["polyline_count"] == 3
+    assert out["segment_count"] == 5
+    assert out["filename"] == "svg_test_coin_obverse_anisotropic.svg"
+
+    root = ET.fromstring(out["svg"])
+    assert root.attrib["width"] == "40.000mm"
+    assert root.attrib["height"] == "40.000mm"
+    assert root.attrib["viewBox"] == "0 0 40.000 40.000"
+
+    ns = {"svg": "http://www.w3.org/2000/svg"}
+    groups = {g.attrib["id"]: g for g in root.findall("svg:g", ns)}
+    assert "coin_outline" in groups
+    circles = groups["coin_outline"].findall("svg:circle", ns)
+    assert len(circles) == 2
+    assert circles[0].attrib == {"cx": "20.000", "cy": "20.000", "r": "20.000"}
+    assert circles[1].attrib == {"cx": "20.000", "cy": "20.000", "r": "18.500"}
+
+    g1 = groups["op_op_aniso_main"]
+    assert g1.attrib["data-op-name"] == "Field & Glow"
+    paths1 = [p.attrib["d"] for p in g1.findall("svg:path", ns)]
+    # Y flipped: (-2, 3) -> (18, 17); (0, 4) -> (20, 16); (2, -1) -> (22, 21)
+    assert paths1[0] == "M 18.000,17.000 L 20.000,16.000 L 22.000,21.000"
+    assert paths1[1] == "M 25.000,15.000 L 26.000,15.000"
+
+    g2 = groups["op_op_aniso_rim"]
+    assert g2.attrib["data-op-name"] == "Rim Shimmer"
+    paths2 = [p.attrib["d"] for p in g2.findall("svg:path", ns)]
+    # (10, 0) -> (30, 20); (10, 2) -> (30, 18); (12, 2) -> (32, 18)
+    assert paths2 == ["M 30.000,20.000 L 30.000,18.000 L 32.000,18.000"]
+
+    # include_outline=False omits coin_outline group
+    out_no_outline = export_anisotropic_svg(proj, "obverse", [res1, res2], op_id=None, include_outline=False)
+    root_no = ET.fromstring(out_no_outline["svg"])
+    groups_no = {g.attrib["id"]: g for g in root_no.findall("svg:g", ns)}
+    assert "coin_outline" not in groups_no
+
+
+def test_export_anisotropic_svg_endpoint_single_and_all_ops():
+    """Verify POST /api/export-anisotropic-svg/obverse for ungenerated, single-op (even disabled), and all-ops."""
+    import xml.etree.ElementTree as ET
+    from coincam.toolpath import OperationResult, ToolpathMove
+
+    client = TestClient(app)
+    blank = BlankSetup(diameter=40.0, thickness=3.0, rim_margin=0.0, grid_resolution=0.25)
+    setup = SideReliefSetup(
+        surface_mode="anisotropic",
+        add_coin_rim=False,
+        face_depth=0.05,
+        top_offset=0.05,
+    )
+    op_a = OperationParams(
+        id="op_aniso_a",
+        name="Primary Aniso",
+        enabled=True,
+        tool_id="diamond_drag_rigid",
+        strategy=StrategyType.ANISOTROPIC_ENGRAVE,
+    )
+    op_b = OperationParams(
+        id="op_aniso_b",
+        name="Secondary Aniso",
+        enabled=False,
+        tool_id="diamond_drag_rigid",
+        strategy=StrategyType.ANISOTROPIC_ENGRAVE,
+    )
+
+    with server_mod.SESSION._lock:
+        server_mod.SESSION.project.name = "Endpoint Coin"
+        server_mod.SESSION.project.blank = blank
+        server_mod.SESSION.project.obverse = setup
+        server_mod.SESSION.project.operations_obverse = [op_a, op_b]
+        server_mod.SESSION.cached_results.clear()
+
+    # 1. Before generation -> HTTP 400
+    resp_empty = client.post("/api/export-anisotropic-svg/obverse", json={})
+    assert resp_empty.status_code == 400
+    assert "Generate toolpaths first" in resp_empty.json()["detail"]
+
+    # Populate cached results for both ops
+    empty_grid = np.zeros((2, 2), dtype=np.float32)
+    res_a = OperationResult(
+        op_id=op_a.id,
+        moves=[
+            ToolpathMove(kind="rapid", x=-1.0, y=1.0, z=5.0),
+            ToolpathMove(kind="plunge", x=-1.0, y=1.0, z=-0.03),
+            ToolpathMove(kind="cut", x=1.0, y=1.0, z=-0.03),
+            ToolpathMove(kind="cut", x=1.0, y=-1.0, z=-0.03),
+        ],
+        chains=[],
+        stats=_dummy_aniso_stats(op_a),
+        stock_after=empty_grid,
+        rest_thickness=empty_grid,
+    )
+    res_b = OperationResult(
+        op_id=op_b.id,
+        moves=[
+            ToolpathMove(kind="rapid", x=0.0, y=0.0, z=5.0),
+            ToolpathMove(kind="plunge", x=0.0, y=0.0, z=-0.03),
+            ToolpathMove(kind="cut", x=4.0, y=3.0, z=-0.03),
+        ],
+        chains=[],
+        stats=_dummy_aniso_stats(op_b),
+        stock_after=empty_grid,
+        rest_thickness=empty_grid,
+    )
+    with server_mod.SESSION._lock:
+        server_mod.SESSION.cached_results["obverse"] = [res_a, res_b]
+
+    # 2. All-ops export (op_id=None) -> exports only enabled op_a
+    resp_all = client.post("/api/export-anisotropic-svg/obverse", json={"op_id": None, "include_outline": True})
+    assert resp_all.status_code == 200
+    data_all = resp_all.json()
+    assert data_all["ok"] is True
+    assert data_all["op_count"] == 1
+    assert data_all["polyline_count"] == 1
+    assert data_all["segment_count"] == 2
+    assert data_all["filename"] == "endpoint_coin_obverse_anisotropic.svg"
+    root_all = ET.fromstring(data_all["svg"])
+    assert root_all.attrib["width"] == "40.000mm"
+    assert root_all.attrib["viewBox"] == "0 0 40.000 40.000"
+    assert 'id="op_op_aniso_a"' in data_all["svg"]
+    assert 'id="op_op_aniso_b"' not in data_all["svg"]
+
+    # 3. Single-op export (op_id=op_b, even though op_b is disabled!)
+    resp_one = client.post(
+        "/api/export-anisotropic-svg/obverse",
+        json={"op_id": op_b.id, "include_outline": True},
+    )
+    assert resp_one.status_code == 200
+    data_one = resp_one.json()
+    assert data_one["ok"] is True
+    assert data_one["op_count"] == 1
+    assert data_one["polyline_count"] == 1
+    assert data_one["segment_count"] == 1
+    assert data_one["filename"] == "endpoint_coin_obverse_secondary_aniso.svg"
+    assert 'id="op_op_aniso_b"' in data_one["svg"]
+    assert "M 20.000,20.000 L 24.000,17.000" in data_one["svg"]
 
 
 

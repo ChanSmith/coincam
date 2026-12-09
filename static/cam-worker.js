@@ -1364,6 +1364,15 @@ async function handleRequest(id, type, payload) {
       return parseMaybeJson(out);
     }
 
+    case "export-anisotropic-svg": {
+      const mod = await ensureWasmLoaded();
+      if (typeof mod.export_anisotropic_svg_json !== "function") {
+        throw new Error("WASM engine is missing export_anisotropic_svg_json()");
+      }
+      const out = mod.export_anisotropic_svg_json(JSON.stringify(payload || {}));
+      return parseMaybeJson(out);
+    }
+
     case "download-gcode": {
       const mod = await ensureWasmLoaded();
       const exp = parseMaybeJson(mod.export_gcode_json(JSON.stringify(payload || {})));

@@ -1249,6 +1249,25 @@ export class HttpCamBackend {
     return data;
   }
 
+  async exportAnisotropicSvg(side, { opId = null, includeOutline = true, project = null } = {}) {
+    const sideKey = side === "reverse" ? "reverse" : "obverse";
+    const body = {
+      op_id: opId || null,
+      include_outline: includeOutline !== false,
+    };
+    if (project) body.project = project;
+    const res = await fetch(this._url(`/api/export-anisotropic-svg/${sideKey}`), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data?.detail || "Anisotropic SVG export failed");
+    }
+    return data;
+  }
+
   async downloadGcode(req) {
     const res = await fetch(this._url("/api/download-gcode"), {
       method: "POST",
@@ -3775,6 +3794,18 @@ export class WasmCamBackend {
   async exportGcode(req) {
     if (req?.project) this._cachedProject = req.project;
     return this._callWorker("export-gcode", req);
+  }
+
+  async exportAnisotropicSvg(side, { opId = null, includeOutline = true, project = null } = {}) {
+    const sideKey = side === "reverse" ? "reverse" : "obverse";
+    const proj = project || this._cachedProject || (await this.getProject());
+    if (proj) this._cachedProject = proj;
+    return this._callWorker("export-anisotropic-svg", {
+      project: proj,
+      side: sideKey,
+      op_id: opId || null,
+      include_outline: includeOutline !== false,
+    });
   }
 
   async downloadGcode(req) {

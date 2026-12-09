@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple
 
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -36,6 +36,7 @@ from .gcode import (
     ParsedNcFile,
     ParsedNcOp,
     compute_z_calibration_steps,
+    export_anisotropic_svg,
     export_side_gcode,
     generate_z_calibration_gcode,
     parse_coincam_nc_file,
@@ -6013,6 +6014,12 @@ class ExportGcodeRequest(BaseModel):
     skip_tool_change: bool = False
 
 
+class ExportAnisotropicSvgRequest(BaseModel):
+    op_id: Optional[str] = None
+    include_outline: bool = True
+    project: Optional[CoinProject] = None
+
+
 def _ensure_results_for_side(project: CoinProject, side: Literal["obverse", "reverse"]) -> List[OperationResult]:
     generate_toolpaths(
         GenerateToolpathsRequest(
@@ -6142,6 +6149,33 @@ def export_gcode_endpoint(req: ExportGcodeRequest) -> Dict:
             for f in files
         ],
     }
+
+
+@app.post("/api/export-anisotropic-svg/{side}")
+def export_anisotropic_svg_endpoint(
+    side: Literal["obverse", "reverse"],
+    req: Optional[ExportAnisotropicSvgRequest] = Body(default=None),
+) -> Dict:
+    op_id = req.op_id if req is not None else None
+    include_outline = bool(req.include_outline) if req is not None else True
+    with SESSION._lock:
+        project = req.project if (req is not None and req.project is not None) else SESSION.project
+        cached_results = list(SESSION.cached_results.get(side, []))
+    if not cached_results:
+        raise HTTPException(
+            status_code=400,
+            detail="Generate toolpaths first before exporting SVG.",
+        )
+    try:
+        return export_anisotropic_svg(
+            project=project,
+            side=side,
+            op_results=cached_results,
+            op_id=op_id,
+            include_outline=include_outline,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.post("/api/download-gcode")

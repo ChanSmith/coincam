@@ -1544,7 +1544,66 @@ function getActiveAnisoPreviewOpId() {
   return null;
 }
 
+function updateAnisoExportButtonVisibility() {
+  const btn = document.getElementById("btnExportAnisoSvg");
+  if (!btn) return;
+  const ops = state.project ? getSideOps() : [];
+  const hasEnabledAniso = ops.some(
+    (o) => o && o.enabled && o.strategy === "anisotropic_engrave"
+  );
+  btn.style.display = hasEnabledAniso ? "" : "none";
+}
+
+async function exportAnisotropicSvgAction({ opId = null, includeOutline = true } = {}) {
+  if (!state.project) return;
+  const side = state.activeSide;
+  const camSide = state.camData?.[side];
+  const hasCachedOps = Boolean(
+    camSide && Array.isArray(camSide.operations) && camSide.operations.length > 0
+  );
+  if (!hasCachedOps) {
+    showToast("Generate toolpaths first before exporting SVG.", "warn");
+    return;
+  }
+  if (opId) {
+    const hasOp = camSide.operations.some((o) => o && o.op_id === opId);
+    if (!hasOp) {
+      showToast("Generate toolpaths for this operation first before exporting SVG.", "warn");
+      return;
+    }
+  }
+  try {
+    const res = await backend.exportAnisotropicSvg(side, {
+      opId,
+      includeOutline,
+      project: state.project,
+    });
+    const svgText = String(res?.svg || "");
+    if (!svgText) {
+      showToast("No anisotropic SVG paths were generated.", "warn");
+      return;
+    }
+    const filename = res?.filename || `coincam_${side}_anisotropic.svg`;
+    const blob = new Blob([svgText], { type: "image/svg+xml;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    const polyCount = Number(res?.polyline_count || 0).toLocaleString();
+    const opCount = Number(res?.op_count || 1);
+    const opLabel = opCount === 1 ? "1 op" : `${opCount} ops`;
+    showToast(`Exported ${filename} (${polyCount} polylines, ${opLabel})`, "success");
+  } catch (err) {
+    showToast(err?.message || "Anisotropic SVG export failed.", "error");
+  }
+}
+
 function updateAnisoViewportBarUI() {
+  updateAnisoExportButtonVisibility();
   const bar = document.getElementById("anisoViewportBar");
   if (!bar) return;
   const visible = shouldShowAnisoViewport();
@@ -6338,6 +6397,7 @@ function renderOperationsList() {
   if (typeof destroyParametricEditors === "function") {
     destroyParametricEditors();
   }
+  updateAnisoExportButtonVisibility();
   const wrap = document.getElementById("operationsList");
   wrap.innerHTML = "";
   const ops = getSideOps();
@@ -6990,6 +7050,7 @@ function renderOperationsList() {
         </div>
         ${cacheBadgeHtml}
         <div class="op-actions">
+          ${isAniso ? `<button type="button" class="btn btn-ghost btn-xs op-export-aniso-svg" title="Export 1:1 mm continuous-polyline SVG for this anisotropic operation">⬇ SVG</button>` : ""}
           <button type="button" class="btn btn-ghost btn-xs icon-action-btn op-regen" title="Regenerate this pass (and any uncomputed passes above it)">↻</button>
           <button type="button" class="btn btn-ghost btn-xs icon-action-btn op-dup" title="Duplicate operation">⧉</button>
           <button type="button" class="btn btn-ghost btn-xs icon-action-btn op-up" title="Move Up" ${idx === 0 ? "disabled" : ""}>↑</button>
@@ -7087,6 +7148,13 @@ function renderOperationsList() {
     const collapsedSummaryBtn = card.querySelector(".op-collapsed-summary");
     if (collapsedSummaryBtn) {
       collapsedSummaryBtn.addEventListener("click", toggleCollapse);
+    }
+    const anisoSvgBtn = card.querySelector(".op-export-aniso-svg");
+    if (anisoSvgBtn) {
+      anisoSvgBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        await exportAnisotropicSvgAction({ opId: op.id, includeOutline: true });
+      });
     }
 
     card.querySelector(".op-enable").addEventListener("change", async (e) => {
@@ -12738,6 +12806,10 @@ function bindEvents() {
   document.getElementById("btnExportSubsetDialog").addEventListener("click", () => {
     if (exportDropdown) exportDropdown.style.display = "none";
     openExportSubsetModal();
+  });
+  document.getElementById("btnExportAnisoSvg")?.addEventListener("click", async () => {
+    if (exportDropdown) exportDropdown.style.display = "none";
+    await exportAnisotropicSvgAction({ opId: null, includeOutline: true });
   });
 
   document.getElementById("btnOpenZCalModal")?.addEventListener("click", () => {

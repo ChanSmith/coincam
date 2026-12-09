@@ -3,7 +3,7 @@ use crate::autolevel::{
 };
 use crate::models::{
     AutoLevelMode, BlankSetup, CoinProject, MoveKind, OperationParams, OperationResult,
-    PostProcessorConfig, ToolCategory, ToolDefinition, ToolType, ToolpathMove,
+    PostProcessorConfig, StrategyType, ToolCategory, ToolDefinition, ToolType, ToolpathMove,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -911,6 +911,268 @@ pub fn export_side_gcode(
     out_files
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AnisotropicSvgExport {
+    pub ok: bool,
+    pub filename: String,
+    pub svg: String,
+    pub polyline_count: usize,
+    pub segment_count: usize,
+    pub op_count: usize,
+}
+
+fn escape_xml_attr(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn sanitize_svg_id(text: &str) -> String {
+    let mut s = String::with_capacity(text.len());
+    let mut last_us = false;
+    for ch in text.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            s.push(ch);
+            last_us = false;
+        } else if !last_us {
+            s.push('_');
+            last_us = true;
+        }
+    }
+    let trimmed = s.trim_matches('_');
+    if trimmed.is_empty() {
+        "aniso".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn fmt_svg_coord(val: f64) -> String {
+    let v = if val.abs() < 0.0005 { 0.0 } else { val };
+    format!("{v:.3}")
+}
+
+fn extract_cut_polylines_xy(moves: &[ToolpathMove]) -> Vec<Vec<(f64, f64)>> {
+    let mut polylines: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut cur: Vec<(f64, f64)> = Vec::new();
+    let mut prev_x = 0.0_f64;
+    let mut prev_y = 0.0_f64;
+    let mut has_prev = false;
+
+    for m in moves {
+        let x = m.x;
+        let y = m.y;
+        if m.kind == MoveKind::Cut {
+            if cur.is_empty() {
+                if has_prev {
+                    cur.push((prev_x, prev_y));
+                }
+                let push_pt = match cur.last() {
+                    Some(&(lx, ly)) => (x - lx).abs() > 1e-6 || (y - ly).abs() > 1e-6,
+                    None => true,
+                };
+                if push_pt {
+                    cur.push((x, y));
+                }
+            } else if let Some(&(lx, ly)) = cur.last() {
+                if (x - lx).abs() > 1e-6 || (y - ly).abs() > 1e-6 {
+                    cur.push((x, y));
+                }
+            }
+        } else {
+            if cur.len() >= 2 {
+                polylines.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        }
+        prev_x = x;
+        prev_y = y;
+        has_prev = true;
+    }
+    if cur.len() >= 2 {
+        polylines.push(cur);
+    }
+    polylines
+}
+
+pub fn export_anisotropic_svg(
+    project: &CoinProject,
+    side: &str,
+    op_results: &[OperationResult],
+    op_id: Option<&str>,
+    include_outline: bool,
+) -> Result<AnisotropicSvgExport, String> {
+    let side_key = if side == "reverse" {
+        "reverse"
+    } else {
+        "obverse"
+    };
+    let side_setup = if side_key == "reverse" {
+        &project.reverse
+    } else {
+        &project.obverse
+    };
+    let side_ops = if side_key == "reverse" {
+        &project.operations_reverse
+    } else {
+        &project.operations_obverse
+    };
+
+    let results_by_id: HashMap<&str, &OperationResult> = op_results
+        .iter()
+        .map(|r| (r.op_id.as_str(), r))
+        .collect();
+
+    let mut selected_pairs: Vec<(&OperationParams, &OperationResult)> = Vec::new();
+    let mut target_op_for_slug: Option<&OperationParams> = None;
+
+    if let Some(req_id_raw) = op_id {
+        let req_id = req_id_raw.trim();
+        if !req_id.is_empty() {
+            let op_match = side_ops
+                .iter()
+                .find(|o| o.id == req_id)
+                .ok_or_else(|| format!("Operation '{req_id}' not found on {side_key} side."))?;
+            if op_match.strategy != StrategyType::AnisotropicEngrave {
+                return Err(format!(
+                    "Operation '{}' is not an anisotropic_engrave operation.",
+                    op_match.name
+                ));
+            }
+            let res_match = results_by_id
+                .get(req_id)
+                .copied()
+                .ok_or_else(|| "Generate toolpaths first before exporting SVG.".to_string())?;
+            selected_pairs.push((op_match, res_match));
+            target_op_for_slug = Some(op_match);
+        }
+    }
+
+    if selected_pairs.is_empty() {
+        let enabled_aniso: Vec<&OperationParams> = side_ops
+            .iter()
+            .filter(|o| o.enabled && o.strategy == StrategyType::AnisotropicEngrave)
+            .collect();
+        if enabled_aniso.is_empty() {
+            return Err("No enabled anisotropic engrave operations on this side.".to_string());
+        }
+        for o in enabled_aniso {
+            if let Some(r) = results_by_id.get(o.id.as_str()).copied() {
+                selected_pairs.push((o, r));
+            }
+        }
+        if selected_pairs.is_empty() {
+            return Err("Generate toolpaths first before exporting SVG.".to_string());
+        }
+    }
+
+    let diameter = project.blank.diameter.max(1.0);
+    let half_d = 0.5 * diameter;
+    let d_str = fmt_svg_coord(diameter);
+    let half_d_str = fmt_svg_coord(half_d);
+
+    let mut lines: Vec<String> = Vec::with_capacity(64);
+    lines.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>".to_string());
+    lines.push(format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{d_str}mm\" height=\"{d_str}mm\" viewBox=\"0 0 {d_str} {d_str}\">"
+    ));
+
+    if include_outline {
+        lines.push("  <g id=\"coin_outline\" fill=\"none\" stroke=\"#999999\" stroke-width=\"0.1\">".to_string());
+        lines.push(format!(
+            "    <circle cx=\"{half_d_str}\" cy=\"{half_d_str}\" r=\"{half_d_str}\"/>"
+        ));
+        if side_setup.add_coin_rim && side_setup.rim_width > 0.0 {
+            let r_cut = (half_d - project.blank.rim_margin).max(0.5);
+            let r_inner = (r_cut - side_setup.rim_width).max(0.0);
+            if r_inner > 0.0 {
+                let r_in_str = fmt_svg_coord(r_inner);
+                lines.push(format!(
+                    "    <circle cx=\"{half_d_str}\" cy=\"{half_d_str}\" r=\"{r_in_str}\"/>"
+                ));
+            }
+        }
+        lines.push("  </g>".to_string());
+    }
+
+    let mut total_polylines: usize = 0;
+    let mut total_segments: usize = 0;
+
+    for (op, res) in &selected_pairs {
+        let sanitized_id = sanitize_svg_id(&op.id);
+        let op_name_raw = if op.name.is_empty() {
+            op.id.as_str()
+        } else {
+            op.name.as_str()
+        };
+        let escaped_name = escape_xml_attr(op_name_raw);
+        lines.push(format!(
+            "  <g id=\"op_{sanitized_id}\" data-op-name=\"{escaped_name}\" fill=\"none\" stroke=\"#000000\" stroke-width=\"0.05\" stroke-linecap=\"round\" stroke-linejoin=\"round\">"
+        ));
+        let polylines = extract_cut_polylines_xy(&res.moves);
+        for poly in polylines {
+            if poly.len() < 2 {
+                continue;
+            }
+            total_polylines += 1;
+            total_segments += poly.len() - 1;
+            let mut d_attr = String::with_capacity(poly.len() * 16);
+            for (idx, (x_mm, y_mm)) in poly.iter().enumerate() {
+                if idx > 0 {
+                    d_attr.push(' ');
+                }
+                let sx = fmt_svg_coord(half_d + x_mm);
+                let sy = fmt_svg_coord(half_d - y_mm);
+                if idx == 0 {
+                    d_attr.push_str("M ");
+                } else {
+                    d_attr.push_str("L ");
+                }
+                d_attr.push_str(&sx);
+                d_attr.push(',');
+                d_attr.push_str(&sy);
+            }
+            lines.push(format!("    <path d=\"{d_attr}\"/>"));
+        }
+        lines.push("  </g>".to_string());
+    }
+
+    lines.push("</svg>".to_string());
+    let mut svg = lines.join("\n");
+    svg.push('\n');
+
+    let project_slug = slugify(&project.name);
+    let filename = if let Some(target_op) = target_op_for_slug {
+        let name_src = if target_op.name.is_empty() {
+            target_op.id.as_str()
+        } else {
+            target_op.name.as_str()
+        };
+        format!("{project_slug}_{side_key}_{}.svg", slugify(name_src))
+    } else {
+        format!("{project_slug}_{side_key}_anisotropic.svg")
+    };
+
+    Ok(AnisotropicSvgExport {
+        ok: true,
+        filename,
+        svg,
+        polyline_count: total_polylines,
+        segment_count: total_segments,
+        op_count: selected_pairs.len(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1058,5 +1320,53 @@ mod tests {
             m6_pos < g53_pos && g53_pos < probe_xy_pos,
             "Expected pre-probe M6 -> G53 G0 Z-1.0000 -> G0 X Y:\n{content}"
         );
+    }
+
+    #[test]
+    fn test_export_anisotropic_svg_format_and_y_flip() {
+        let mut proj = default_coin_project();
+        proj.name = "Aniso Coin".to_string();
+        proj.blank.diameter = 40.0;
+        proj.blank.rim_margin = 0.0;
+        proj.obverse.add_coin_rim = true;
+        proj.obverse.rim_width = 1.5;
+
+        let op = OperationParams {
+            id: "op_aniso_1".to_string(),
+            name: "Aniso & Glow".to_string(),
+            enabled: true,
+            strategy: StrategyType::AnisotropicEngrave,
+            ..OperationParams::default()
+        };
+        proj.operations_obverse = vec![op];
+        let res = OperationResult {
+            op_id: "op_aniso_1".to_string(),
+            moves: vec![
+                ToolpathMove::new(MoveKind::Rapid, -2.0, 3.0, 5.0, ChainRole::Finish),
+                ToolpathMove::new(MoveKind::Plunge, -2.0, 3.0, -0.05, ChainRole::Finish),
+                ToolpathMove::new(MoveKind::Cut, 0.0, 4.0, -0.05, ChainRole::Finish),
+                ToolpathMove::new(MoveKind::Cut, 2.0, -1.0, -0.05, ChainRole::Finish),
+                ToolpathMove::new(MoveKind::Rapid, 2.0, -1.0, 5.0, ChainRole::Finish),
+            ],
+            stats: OperationStats::default(),
+            stock_after: Vec::new(),
+            rest_thickness: Vec::new(),
+            grid_nx: 0,
+            grid_ny: 0,
+        };
+
+        let out = export_anisotropic_svg(&proj, "obverse", &[res], None, true).unwrap();
+        assert!(out.ok);
+        assert_eq!(out.op_count, 1);
+        assert_eq!(out.polyline_count, 1);
+        assert_eq!(out.segment_count, 2);
+        assert_eq!(out.filename, "aniso_coin_obverse_anisotropic.svg");
+        assert!(out.svg.contains("width=\"40.000mm\" height=\"40.000mm\" viewBox=\"0 0 40.000 40.000\""));
+        assert!(out.svg.contains("<g id=\"coin_outline\""));
+        assert!(out.svg.contains("<circle cx=\"20.000\" cy=\"20.000\" r=\"20.000\"/>"));
+        assert!(out.svg.contains("<circle cx=\"20.000\" cy=\"20.000\" r=\"18.500\"/>"));
+        assert!(out.svg.contains("<g id=\"op_op_aniso_1\" data-op-name=\"Aniso &amp; Glow\""));
+        // (-2, 3) -> (18, 17); (0, 4) -> (20, 16); (2, -1) -> (22, 21)
+        assert!(out.svg.contains("<path d=\"M 18.000,17.000 L 20.000,16.000 L 22.000,21.000\"/>"));
     }
 }

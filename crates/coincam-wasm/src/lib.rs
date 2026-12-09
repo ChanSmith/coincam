@@ -15,7 +15,7 @@ use coincam_core::autolevel::{
     generate_circular_probe_xy, parse_probe_log_text, ThinPlateSplineSurface,
 };
 use coincam_core::funcexpr::{self, CancelToken, FuncMode, GridSpec};
-use coincam_core::gcode::export_side_gcode;
+use coincam_core::gcode::{export_anisotropic_svg, export_side_gcode};
 use coincam_core::geometry::{
     apply_rim_only_overlay_to_z, build_target_surface_z, compute_effective_grid_resolution,
     create_coin_grid, encode_grid_f32_b64, evaluate_anisotropic_overlay_layers,
@@ -2027,6 +2027,57 @@ pub fn export_gcode_json(req_json: &str) -> Result<String, JsValue> {
     });
 
     serde_json::to_string(&resp).map_err(|e| js_err(format!("Serialization error: {e}")))
+}
+
+fn default_true_svg() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct ExportAnisotropicSvgRequest {
+    project: CoinProject,
+    #[serde(default = "default_obverse")]
+    side: String,
+    #[serde(default)]
+    op_id: Option<String>,
+    #[serde(default = "default_true_svg")]
+    include_outline: bool,
+}
+
+#[wasm_bindgen]
+pub fn export_anisotropic_svg_json(req_json: &str) -> Result<String, JsValue> {
+    let req: ExportAnisotropicSvgRequest = serde_json::from_str(req_json)
+        .map_err(|e| js_err(format!("Invalid export-anisotropic-svg request JSON: {e}")))?;
+
+    let side_key = if req.side == "reverse" {
+        "reverse"
+    } else {
+        "obverse"
+    };
+
+    let op_results: Vec<OperationResult> = SESSION.with(|cell| {
+        let state = cell.borrow();
+        if side_key == "reverse" {
+            state.cached_results_reverse.clone()
+        } else {
+            state.cached_results_obverse.clone()
+        }
+    });
+
+    if op_results.is_empty() {
+        return Err(js_err("Generate toolpaths first before exporting SVG."));
+    }
+
+    let exported = export_anisotropic_svg(
+        &req.project,
+        side_key,
+        &op_results,
+        req.op_id.as_deref(),
+        req.include_outline,
+    )
+    .map_err(js_err)?;
+
+    serde_json::to_string(&exported).map_err(|e| js_err(format!("Serialization error: {e}")))
 }
 
 // ============================================================================

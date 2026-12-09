@@ -23,6 +23,7 @@ from .models import (
     CoinProject,
     OperationParams,
     PostProcessorConfig,
+    StrategyType,
     ToolCategory,
     ToolDefinition,
     ToolType,
@@ -1861,3 +1862,211 @@ def generate_z_calibration_gcode(
         auto_level_summary=summary,
         tag_bytes_delta=0,
     )
+
+
+def _escape_xml_attr(text: str) -> str:
+    return (
+        str(text or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&apos;")
+    )
+
+
+def _sanitize_svg_id(text: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", str(text or "").strip()).strip("_")
+    return cleaned or "aniso"
+
+
+def _fmt_svg_coord(val: float) -> str:
+    v = float(val)
+    if abs(v) < 0.0005:
+        v = 0.0
+    return f"{v:.3f}"
+
+
+def _extract_cut_polylines_xy(res: OperationResult) -> List[List[Tuple[float, float]]]:
+    """Reconstruct continuous XY polylines from consecutive Cut moves without decimation."""
+    polylines: List[List[Tuple[float, float]]] = []
+    cur: List[Tuple[float, float]] = []
+
+    m_xyz = object.__getattribute__(res, "move_xyz")
+    m_kind = object.__getattribute__(res, "move_kind")
+    if m_xyz is not None and m_kind is not None:
+        n = int(m_xyz.shape[0])
+        if n == 0:
+            return polylines
+        xs = m_xyz[:, 0].tolist()
+        ys = m_xyz[:, 1].tolist()
+        kinds = m_kind.tolist()
+        prev_x = 0.0
+        prev_y = 0.0
+        has_prev = False
+        for i in range(n):
+            x = float(xs[i])
+            y = float(ys[i])
+            if kinds[i] == MOVE_KIND_CUT:
+                if not cur:
+                    if has_prev:
+                        cur.append((prev_x, prev_y))
+                    if not cur or abs(x - cur[-1][0]) > 1e-6 or abs(y - cur[-1][1]) > 1e-6:
+                        cur.append((x, y))
+                else:
+                    if abs(x - cur[-1][0]) > 1e-6 or abs(y - cur[-1][1]) > 1e-6:
+                        cur.append((x, y))
+            else:
+                if len(cur) >= 2:
+                    polylines.append(cur)
+                cur = []
+            prev_x = x
+            prev_y = y
+            has_prev = True
+        if len(cur) >= 2:
+            polylines.append(cur)
+        return polylines
+
+    moves = res.moves
+    prev_x = 0.0
+    prev_y = 0.0
+    has_prev = False
+    for m in moves:
+        x = float(m.x)
+        y = float(m.y)
+        if m.kind == "cut":
+            if not cur:
+                if has_prev:
+                    cur.append((prev_x, prev_y))
+                if not cur or abs(x - cur[-1][0]) > 1e-6 or abs(y - cur[-1][1]) > 1e-6:
+                    cur.append((x, y))
+            else:
+                if abs(x - cur[-1][0]) > 1e-6 or abs(y - cur[-1][1]) > 1e-6:
+                    cur.append((x, y))
+        else:
+            if len(cur) >= 2:
+                polylines.append(cur)
+            cur = []
+        prev_x = x
+        prev_y = y
+        has_prev = True
+    if len(cur) >= 2:
+        polylines.append(cur)
+    return polylines
+
+
+def export_anisotropic_svg(
+    project: CoinProject,
+    side: Literal["obverse", "reverse"],
+    op_results: List[OperationResult],
+    op_id: Optional[str] = None,
+    include_outline: bool = True,
+) -> Dict[str, Any]:
+    """
+    Export full-resolution 1:1 physical millimeter SVG of anisotropic_engrave toolpaths.
+    Coordinate transform: svg_x = half_d + x_mm, svg_y = half_d - y_mm (Y flipped to match 3D viewport).
+    """
+    side_key = "reverse" if side == "reverse" else "obverse"
+    side_setup = project.reverse if side_key == "reverse" else project.obverse
+    side_ops = project.operations_reverse if side_key == "reverse" else project.operations_obverse
+    results_by_id: Dict[str, OperationResult] = {r.op_id: r for r in op_results}
+
+    selected_pairs: List[Tuple[OperationParams, OperationResult]] = []
+    target_op_for_slug: Optional[OperationParams] = None
+
+    if op_id is not None and str(op_id).strip() != "":
+        req_id = str(op_id).strip()
+        op_match = next((o for o in side_ops if o.id == req_id), None)
+        if op_match is None:
+            raise ValueError(f"Operation '{req_id}' not found on {side_key} side.")
+        if op_match.strategy != StrategyType.ANISOTROPIC_ENGRAVE:
+            raise ValueError(f"Operation '{op_match.name}' is not an anisotropic_engrave operation.")
+        res_match = results_by_id.get(req_id)
+        if res_match is None:
+            raise ValueError("Generate toolpaths first before exporting SVG.")
+        selected_pairs.append((op_match, res_match))
+        target_op_for_slug = op_match
+    else:
+        enabled_aniso = [
+            o for o in side_ops if o.enabled and o.strategy == StrategyType.ANISOTROPIC_ENGRAVE
+        ]
+        if not enabled_aniso:
+            raise ValueError("No enabled anisotropic engrave operations on this side.")
+        for o in enabled_aniso:
+            r = results_by_id.get(o.id)
+            if r is not None:
+                selected_pairs.append((o, r))
+        if not selected_pairs:
+            raise ValueError("Generate toolpaths first before exporting SVG.")
+
+    diameter = max(1.0, float(project.blank.diameter))
+    half_d = 0.5 * diameter
+    d_str = _fmt_svg_coord(diameter)
+    half_d_str = _fmt_svg_coord(half_d)
+
+    lines: List[str] = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        (
+            f'<svg xmlns="http://www.w3.org/2000/svg" '
+            f'width="{d_str}mm" height="{d_str}mm" '
+            f'viewBox="0 0 {d_str} {d_str}">'
+        ),
+    ]
+
+    if include_outline:
+        lines.append('  <g id="coin_outline" fill="none" stroke="#999999" stroke-width="0.1">')
+        lines.append(f'    <circle cx="{half_d_str}" cy="{half_d_str}" r="{half_d_str}"/>')
+        if side_setup.add_coin_rim and float(side_setup.rim_width) > 0.0:
+            r_cut = max(0.5, half_d - float(project.blank.rim_margin))
+            r_inner = max(0.0, r_cut - float(side_setup.rim_width))
+            if r_inner > 0.0:
+                lines.append(
+                    f'    <circle cx="{half_d_str}" cy="{half_d_str}" r="{_fmt_svg_coord(r_inner)}"/>'
+                )
+        lines.append("  </g>")
+
+    total_polylines = 0
+    total_segments = 0
+
+    for op, res in selected_pairs:
+        sanitized_id = _sanitize_svg_id(op.id)
+        escaped_name = _escape_xml_attr(op.name or op.id)
+        lines.append(
+            f'  <g id="op_{sanitized_id}" data-op-name="{escaped_name}" '
+            f'fill="none" stroke="#000000" stroke-width="0.05" '
+            f'stroke-linecap="round" stroke-linejoin="round">'
+        )
+        polylines = _extract_cut_polylines_xy(res)
+        for poly in polylines:
+            if len(poly) < 2:
+                continue
+            total_polylines += 1
+            total_segments += len(poly) - 1
+            parts: List[str] = []
+            for idx, (x_mm, y_mm) in enumerate(poly):
+                sx = _fmt_svg_coord(half_d + x_mm)
+                sy = _fmt_svg_coord(half_d - y_mm)
+                prefix = "M " if idx == 0 else "L "
+                parts.append(f"{prefix}{sx},{sy}")
+            d_attr = " ".join(parts)
+            lines.append(f'    <path d="{d_attr}"/>')
+        lines.append("  </g>")
+
+    lines.append("</svg>")
+    svg_str = "\n".join(lines) + "\n"
+
+    project_slug = _slugify(project.name)
+    if target_op_for_slug is not None:
+        op_slug = _slugify(target_op_for_slug.name or target_op_for_slug.id)
+        filename = f"{project_slug}_{side_key}_{op_slug}.svg"
+    else:
+        filename = f"{project_slug}_{side_key}_anisotropic.svg"
+
+    return {
+        "ok": True,
+        "filename": filename,
+        "svg": svg_str,
+        "polyline_count": total_polylines,
+        "segment_count": total_segments,
+        "op_count": len(selected_pairs),
+    }

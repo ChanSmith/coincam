@@ -26,6 +26,8 @@ export function default_project_json(): string;
 
 export function default_tools_json(): string;
 
+export function export_anisotropic_svg_json(req_json: string): string;
+
 export function export_gcode_json(req_json: string): string;
 
 export function func_cancel(): void;
@@ -98,6 +100,7 @@ export interface InitOutput {
     readonly compute_engine: () => [number, number];
     readonly default_project_json: () => [number, number];
     readonly default_tools_json: () => [number, number];
+    readonly export_anisotropic_svg_json: (a: number, b: number) => [number, number, number, number];
     readonly export_gcode_json: (a: number, b: number) => [number, number, number, number];
     readonly func_cancel: () => void;
     readonly func_check: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
