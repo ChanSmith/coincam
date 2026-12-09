@@ -5,7 +5,7 @@
 
 const WASM_MODULE_URL = new URL("./wasm/coincam_wasm.js", import.meta.url).href;
 const WASM_NOT_BUILT_MSG = "Web-only WASM engine not built yet — run wasm-pack build";
-const WASM_MAX_GRID_SIDE = 4205;
+const WASM_MAX_GRID_SIDE = 1001;
 
 const HAS_WEBGPU = typeof navigator !== "undefined" && Boolean(navigator.gpu);
 
@@ -1320,6 +1320,20 @@ async function handleRequest(id, type, payload) {
 
     case "generate-toolpaths": {
       cancelledRequests.delete(id);
+      self.postMessage({
+        id,
+        stream: true,
+        event: {
+          event: "preparing",
+          message: "Preparing relief, overlays & toolpaths…",
+        },
+      });
+      // Yield a macrotask so the main thread can paint the progress UI before heavy sync WASM work
+      await new Promise((r) => setTimeout(r, 0));
+      if (cancelledRequests.has(id)) {
+        cancelledRequests.delete(id);
+        throw new Error("Toolpath generation cancelled");
+      }
       const mod = await ensureWasmLoaded();
       const reqJson = JSON.stringify(payload || {});
       await ensureFuncRasters(mod, payload?.project, { rasterSize: FUNC_RASTER_DEFAULT });
@@ -1457,6 +1471,8 @@ async function handleRequest(id, type, payload) {
 // Serialize async WASM/WebGPU requests inside the worker so concurrent
 // func-preview + preview-relief calls never collide on WebGPU error scopes or WASM state.
 let workerRequestChain = Promise.resolve();
+const COALESCE_TYPES = new Set(["preview-relief", "compute-anisotropic-field"]);
+const latestRequestIdByType = new Map();
 
 self.onmessage = (ev) => {
   const msg = ev.data || {};
@@ -1471,8 +1487,16 @@ self.onmessage = (ev) => {
     return;
   }
 
+  if (COALESCE_TYPES.has(type)) {
+    latestRequestIdByType.set(type, id);
+  }
+
   workerRequestChain = workerRequestChain
     .then(async () => {
+      if (COALESCE_TYPES.has(type) && latestRequestIdByType.get(type) !== id) {
+        self.postMessage({ id, ok: true, result: { superseded: true } });
+        return;
+      }
       const result = await handleRequest(id, type, payload);
       const transfer = [];
       if (result && result.bytes instanceof Uint8Array && result.bytes.buffer instanceof ArrayBuffer) {

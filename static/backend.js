@@ -15,7 +15,7 @@ const KV_ASSET_META_KEY = "asset_meta";
 const KV_ACTIVE_PROJECT_ID_KEY = "active_project_id";
 
 const SERVER_MAX_GRID_SIDE = 16001;
-const WEB_MAX_GRID_SIDE = 4205;
+const WEB_MAX_GRID_SIDE = 1001;
 
 let _fflatePromise = null;
 async function loadFflate() {
@@ -1711,7 +1711,26 @@ export class WasmCamBackend {
     return this._worker;
   }
 
-  _callWorker(type, payload = {}, { onEvent = null, signal = null, transfer = [] } = {}) {
+  _terminateWorkerForCancel(reason = "Toolpath generation cancelled") {
+    try {
+      this._worker?.terminate?.();
+    } catch (_) {
+      // ignore
+    }
+    this._worker = null;
+    this._assetsHydrated = false;
+    const abortErr = new DOMException(reason, "AbortError");
+    for (const [, entry] of this._pending.entries()) {
+      entry.reject(abortErr);
+    }
+    this._pending.clear();
+  }
+
+  _callWorker(
+    type,
+    payload = {},
+    { onEvent = null, signal = null, transfer = [], terminateOnAbort = false } = {}
+  ) {
     const worker = this._ensureWorker();
     const id = ++this._workerReqId;
     return new Promise((resolve, reject) => {
@@ -1739,9 +1758,15 @@ export class WasmCamBackend {
           return;
         }
         onAbort = () => {
-          worker.postMessage({ type: "cancel", payload: { targetId: id } });
-          this._pending.delete(id);
-          reject(new DOMException("Aborted", "AbortError"));
+          if (terminateOnAbort) {
+            // Hard-terminate the worker so synchronous WASM compute stops immediately
+            // and cannot block subsequent preview/UI calls behind a zombie queue.
+            this._terminateWorkerForCancel("Toolpath generation cancelled");
+          } else {
+            worker.postMessage({ type: "cancel", payload: { targetId: id } });
+            this._pending.delete(id);
+            reject(new DOMException("Aborted", "AbortError"));
+          }
         };
         signal.addEventListener("abort", onAbort, { once: true });
       }
@@ -3724,7 +3749,11 @@ export class WasmCamBackend {
   async generateToolpathsStream(req, onEvent, signal) {
     if (req?.project) this._cachedProject = req.project;
     await this._ensureAssetsHydrated();
-    await this._callWorker("generate-toolpaths", req, { onEvent, signal });
+    await this._callWorker("generate-toolpaths", req, {
+      onEvent,
+      signal,
+      terminateOnAbort: true,
+    });
   }
 
   async inspectNcImport(_file, _side) {

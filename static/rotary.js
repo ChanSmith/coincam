@@ -1552,7 +1552,7 @@ function addNewRotaryOperation() {
   const preset = getToolCutPreset(fallbackTool, matKey);
   const newOp = {
     id: generateUniqueId("rotary_op", state.project.operations),
-    name: `Rotary Pass ${state.project.operations.length + 1}`,
+    name: "Additional Rotary Pass",
     enabled: true,
     strategy: "rotary_spiral",
     tool_id: fallbackTool ? fallbackTool.id : "t1_flat_3175",

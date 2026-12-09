@@ -28,7 +28,7 @@ use coincam_core::kernels::{
 };
 use coincam_core::models::{
     default_coin_project, default_makera_tools, AutoLevelConfig, BlankSetup, CoinProject,
-    OperationResult, OverlayLayer, ProbePointMeasurement, SideReliefSetup,
+    FinishSurfaceMode, OperationResult, OverlayLayer, ProbePointMeasurement, SideReliefSetup,
 };
 use coincam_core::toolpath::{
     generate_side_toolpaths_stream_async_with_extras, generate_side_toolpaths_stream_with_extras,
@@ -39,8 +39,8 @@ use coincam_gpu::GpuContext;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
-/// Maximum heightfield grid side on WASM32 to stay safely inside browser linear memory.
-pub const WASM_MAX_GRID_SIDE: usize = 4205;
+/// Maximum heightfield grid side on WASM32 to keep single-threaded browser compute fast & responsive.
+pub const WASM_MAX_GRID_SIDE: usize = 1001;
 const DISPLAY_GRID_MAX_DIM: usize = 385;
 const WEBGPU_MIN_CELLS: usize = 100_000;
 const WEBGPU_MIN_KERNEL_LEN: usize = 16;
@@ -1788,6 +1788,8 @@ pub async fn generate_toolpaths_stream(
 
     // Honor up_to_op_id by disabling enabled operations after the target op
     let mut run_project = req.project.clone();
+    // Web mode uses the fast, reliable Uniform heightmap core path
+    run_project.blank.finish_surface_mode = FinishSurfaceMode::Uniform;
     if let Some(ref target_id) = req.up_to_op_id {
         let ops = if side_key == "reverse" {
             &mut run_project.operations_reverse
@@ -1919,18 +1921,20 @@ pub fn export_gcode_json(req_json: &str) -> Result<String, JsValue> {
                 "No computed toolpaths in cache for this side. Generate toolpaths first.",
             ));
         }
-        // Compute on the fly if not cached yet
-        let grid = create_coin_grid(&req.project.blank, WASM_MAX_GRID_SIDE);
+        // Compute on the fly if not cached yet (fast core Uniform heightmap path)
+        let mut run_project = req.project.clone();
+        run_project.blank.finish_surface_mode = FinishSurfaceMode::Uniform;
+        let grid = create_coin_grid(&run_project.blank, WASM_MAX_GRID_SIDE);
         let side_setup = if side_key == "reverse" {
-            &req.project.reverse
+            &run_project.reverse
         } else {
-            &req.project.obverse
+            &run_project.obverse
         };
-        let norm_relief = build_norm_relief_for_side(&req.project, side_key, &grid);
+        let norm_relief = build_norm_relief_for_side(&run_project, side_key, &grid);
         let target_z = build_target_surface_z_for_side(&norm_relief, side_setup, side_key, &grid);
         let aniso_b_opt = sample_aniso_image_b_for_side(side_key, side_setup, &grid);
         let aniso_ov_layers_by_op =
-            build_aniso_overlay_layers_by_op_for_side(&req.project, side_key, &norm_relief, &grid);
+            build_aniso_overlay_layers_by_op_for_side(&run_project, side_key, &norm_relief, &grid);
         let extras = SideToolpathExtras {
             target_z_override: Some(&target_z),
             aniso_image_b: aniso_b_opt.as_deref(),
@@ -1943,7 +1947,7 @@ pub fn export_gcode_json(req_json: &str) -> Result<String, JsValue> {
         };
         let accel = CpuAccelerator;
         op_results = generate_side_toolpaths_stream_with_extras(
-            &req.project,
+            &run_project,
             side_key,
             &norm_relief,
             extras,

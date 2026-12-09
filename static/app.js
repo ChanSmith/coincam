@@ -387,8 +387,49 @@ function formatByteSize(bytes) {
 
 function setBusy(busy, msg = "Working...") {
   const el = document.getElementById("busyOverlay");
-  document.getElementById("busyMessage").textContent = msg;
-  el.style.display = busy ? "flex" : "none";
+  const msgEl = document.getElementById("busyMessage");
+  if (msgEl) msgEl.textContent = msg;
+  if (el) el.style.display = busy ? "flex" : "none";
+}
+
+const _viewportActivities = new Map();
+const _viewportActivityTimers = new Map();
+
+function _renderViewportBusyPill() {
+  const pill = document.getElementById("viewportBusyPill");
+  const textEl = document.getElementById("viewportBusyText");
+  if (!pill || !textEl) return;
+  if (_viewportActivities.size === 0) {
+    pill.style.display = "none";
+    return;
+  }
+  const latestMsg = Array.from(_viewportActivities.values()).pop() || "Updating preview…";
+  textEl.textContent = latestMsg;
+  pill.style.display = "inline-flex";
+}
+
+function setViewportActivity(key, active, msg = "Updating preview…", { delayMs = 0 } = {}) {
+  const existingTimer = _viewportActivityTimers.get(key);
+  if (existingTimer) {
+    clearTimeout(existingTimer);
+    _viewportActivityTimers.delete(key);
+  }
+  if (!active) {
+    _viewportActivities.delete(key);
+    _renderViewportBusyPill();
+    return;
+  }
+  if (delayMs > 0) {
+    const t = setTimeout(() => {
+      _viewportActivityTimers.delete(key);
+      _viewportActivities.set(key, msg);
+      _renderViewportBusyPill();
+    }, delayMs);
+    _viewportActivityTimers.set(key, t);
+  } else {
+    _viewportActivities.set(key, msg);
+    _renderViewportBusyPill();
+  }
 }
 
 function showToast(msg, level = "info") {
@@ -1888,9 +1929,11 @@ async function runCoalescedAnisotropicFieldRefresh() {
     return;
   }
   state.anisoFieldInFlight = true;
+  const activeBackend = typeof getActiveBackend === "function" ? getActiveBackend() : null;
+  const isWeb = activeBackend?.mode === "web";
+  setViewportActivity("aniso", true, "Computing anisotropic field…", { delayMs: isWeb ? 0 : 180 });
   try {
     readFormIntoProject();
-    const activeBackend = typeof getActiveBackend === "function" ? getActiveBackend() : null;
     const opId = getActiveAnisoPreviewOpId();
     let fieldData = null;
     if (activeBackend && typeof activeBackend.getAnisotropicField === "function") {
@@ -1904,7 +1947,7 @@ async function runCoalescedAnisotropicFieldRefresh() {
       }
       fieldData = await activeBackend.getAnisotropicField(state.activeSide, opId, state.project);
     }
-    if (fieldData && (fieldData.theta_b64 || fieldData.theta_u8)) {
+    if (fieldData && !fieldData.superseded && (fieldData.theta_b64 || fieldData.theta_u8)) {
       state.anisoField = {
         ...fieldData,
         requested_op_id: opId ?? null,
@@ -1917,6 +1960,7 @@ async function runCoalescedAnisotropicFieldRefresh() {
   } catch (_) {
     // Gracefully keep standard 3D view if backend endpoint is unavailable
   } finally {
+    setViewportActivity("aniso", false);
     state.anisoFieldInFlight = false;
     if (state.anisoFieldQueued) {
       state.anisoFieldQueued = false;
@@ -4669,6 +4713,9 @@ function setInputValueUnlessFocused(elOrId, val, { force = false } = {}) {
 
 const VALID_FINISH_SURFACE_MODES = new Set(["uniform", "adaptive_tiles", "bvh_mesh"]);
 function normalizeFinishSurfaceMode(val) {
+  if (typeof getActiveBackend === "function" && getActiveBackend()?.mode === "web") {
+    return "uniform";
+  }
   return VALID_FINISH_SURFACE_MODES.has(val) ? val : "uniform";
 }
 
@@ -4984,7 +5031,7 @@ function configureFlatAnisotropicOps() {
     ? JSON.parse(JSON.stringify(existingFace))
     : {
         id: `${prefix}_op_face`,
-        name: "1. Flat Facing Pass",
+        name: "Face Blank Top",
         enabled: (s.face_depth || 0) > 1e-4,
         tool_id: flatTool.id,
         strategy: "face_top",
@@ -5020,7 +5067,7 @@ function configureFlatAnisotropicOps() {
 
   const anisoOp = {
     id: `${prefix}_op_aniso`,
-    name: hasProudRim ? "3. Anisotropic Engrave" : "2. Anisotropic Engrave",
+    name: "Anisotropic Engrave",
     enabled: true,
     tool_id: dragTool.id,
     strategy: "anisotropic_engrave",
@@ -5065,7 +5112,7 @@ function configureFlatAnisotropicOps() {
   if (hasProudRim) {
     const pocketOp = {
       id: `${prefix}_op_pocket`,
-      name: "2. Inner Field Pocket",
+      name: "Inner Field Pocket",
       enabled: true,
       tool_id: flatTool.id,
       strategy: "waterline_rough",
@@ -8898,9 +8945,11 @@ async function runCoalescedReliefPreview() {
     return;
   }
   state.previewInFlight = true;
+  const activeBackend = typeof getActiveBackend === "function" ? getActiveBackend() : null;
+  const isWeb = activeBackend?.mode === "web";
+  setViewportActivity("relief", true, "Updating relief preview…", { delayMs: isWeb ? 0 : 180 });
   try {
     readFormIntoProject();
-    const activeBackend = typeof getActiveBackend === "function" ? getActiveBackend() : null;
     let previewData = null;
     if (activeBackend) {
       previewData = await activeBackend.previewRelief(state.project, state.activeSide);
@@ -8914,7 +8963,7 @@ async function runCoalescedReliefPreview() {
         previewData = await res.json();
       }
     }
-    if (previewData) {
+    if (previewData && !previewData.superseded) {
       state.reliefPreview = previewData;
       if (state.reliefPreview.asset_status) {
         state.assetStatus = state.reliefPreview.asset_status;
@@ -8931,12 +8980,15 @@ async function runCoalescedReliefPreview() {
       }
     }
   } catch (err) {
-    if (err?.code === "WASM_NOT_BUILT") {
+    if (err?.name === "AbortError") {
+      // Worker reset on cancel — ignore silently
+    } else if (err?.code === "WASM_NOT_BUILT") {
       showToast(`⚠ ${err.message}`, "error");
     } else if (err?.message) {
       showToast(`⚠ Preview error: ${err.message}`, "error");
     }
   } finally {
+    setViewportActivity("relief", false);
     state.previewInFlight = false;
     if (state.previewQueued) {
       state.previewQueued = false;
@@ -10127,6 +10179,11 @@ async function generateToolpathsAction(options = {}) {
       }
       if (kind === "error") {
         throw new Error(evt.detail || "Toolpath generation failed");
+      }
+      if (kind === "preparing") {
+        if (progressBar) progressBar.style.display = "block";
+        setGenProgress(evt.message || "Preparing relief, overlays & toolpaths…", 2, null);
+        return;
       }
       if (kind === "init") {
         state.camData[targetSide] = {
@@ -14860,7 +14917,30 @@ function applyBackendCapabilitiesUI(activeBackend) {
 
   const z1SendWrap = document.getElementById("z1SendTopbarWrap");
   if (z1SendWrap) {
-    z1SendWrap.style.display = !caps.hasMonitor ? "none" : "";
+    z1SendWrap.style.display = !caps.hasMonitor || isWeb ? "none" : "";
+  }
+
+  for (const z1BtnId of ["btnModalSendToZ1", "btnZCalSendToZ1"]) {
+    const z1Btn = document.getElementById(z1BtnId);
+    if (z1Btn) {
+      z1Btn.style.display = !caps.hasMonitor || isWeb ? "none" : "";
+    }
+  }
+
+  const finishSurfaceSel = document.getElementById("finishSurfaceMode");
+  if (finishSurfaceSel) {
+    for (const opt of Array.from(finishSurfaceSel.options || [])) {
+      if (opt.value === "adaptive_tiles" || opt.value === "bvh_mesh") {
+        opt.hidden = isWeb;
+        opt.disabled = isWeb;
+      }
+    }
+    if (isWeb && finishSurfaceSel.value !== "uniform") {
+      finishSurfaceSel.value = "uniform";
+    }
+    finishSurfaceSel.title = isWeb
+      ? "Web mode uses Uniform Heightmap (fast core subset; run Local Server Mode for Adaptive Sparse Tiles or Direct Mesh BVH)"
+      : "";
   }
 
   const btnOpenMonitor = document.getElementById("btnOpenMonitor");
@@ -14993,60 +15073,79 @@ async function init() {
   }
 
   const caps = backend.capabilities();
-  if (caps.hasLiveMachine) {
-    await refreshSerialPorts().catch(() => {});
+  const isWeb = backend?.mode === "web";
+  if (isWeb) {
+    setBusy(true, "Loading CoinCAM WebAssembly engine…");
   }
+  try {
+    if (caps.hasLiveMachine) {
+      await refreshSerialPorts().catch(() => {});
+    }
 
-  const [proj, assetStatus] = await Promise.all([
-    backend.getProject(),
-    backend.getAssetStatus().catch(() => null),
-  ]);
-  state.project = proj;
-  state.activeProjectId = state.project?.project_id || null;
-  state.hasUnsavedChanges = false;
-  if (!caps.hasLiveMachine && state.project?.autolevel?.mode === "live_z1_probe") {
-    state.project.autolevel.mode = "offline_circular";
+    if (isWeb) {
+      setBusy(true, "Loading project & assets…");
+    }
+    const [proj, assetStatus] = await Promise.all([
+      backend.getProject(),
+      backend.getAssetStatus().catch(() => null),
+    ]);
+    state.project = proj;
+    if (isWeb && state.project?.blank) {
+      state.project.blank.finish_surface_mode = "uniform";
+    }
+    state.activeProjectId = state.project?.project_id || null;
+    state.hasUnsavedChanges = false;
+    if (!caps.hasLiveMachine && state.project?.autolevel?.mode === "live_z1_probe") {
+      state.project.autolevel.mode = "offline_circular";
+    }
+    if (state.project.post && state.project.post.include_thumbnail === undefined) {
+      state.project.post.include_thumbnail = true;
+    }
+    if (state.project.post && state.project.post.include_coincam_tags === undefined) {
+      state.project.post.include_coincam_tags = true;
+    }
+    if (state.project.sync_operations === undefined) {
+      state.project.sync_operations = true;
+    }
+    for (const op of [
+      ...(state.project.operations_obverse || []),
+      ...(state.project.operations_reverse || []),
+    ]) {
+      normalizeOpEnabledFlag(op);
+    }
+    if (
+      state.project.sync_operations &&
+      (!Array.isArray(state.project.operations_reverse) || state.project.operations_reverse.length === 0)
+    ) {
+      state.project.operations_reverse = cloneOpsForSide(
+        state.project.operations_obverse,
+        "reverse"
+      );
+    }
+    if (assetStatus) {
+      state.assetStatus = assetStatus;
+    }
+    if (typeof normalizeFuncOverlayFields === "function") {
+      normalizeFuncOverlayFields(state.project.obverse);
+      normalizeFuncOverlayFields(state.project.reverse);
+    }
+    syncFormFromProject({ force: true });
+    updateProjectStatusBadges();
+    if (typeof syncZ1ProbeInputs === "function") {
+      syncZ1ProbeInputs();
+    }
+    if (backend?.mode !== "web" && typeof refreshZ1Status === "function") {
+      refreshZ1Status({ silent: true });
+    }
+    if (isWeb) {
+      setBusy(true, "Rendering initial 3D relief preview…");
+    }
+    await refreshReliefPreview();
+  } finally {
+    if (isWeb) {
+      setBusy(false);
+    }
   }
-  if (state.project.post && state.project.post.include_thumbnail === undefined) {
-    state.project.post.include_thumbnail = true;
-  }
-  if (state.project.post && state.project.post.include_coincam_tags === undefined) {
-    state.project.post.include_coincam_tags = true;
-  }
-  if (state.project.sync_operations === undefined) {
-    state.project.sync_operations = true;
-  }
-  for (const op of [
-    ...(state.project.operations_obverse || []),
-    ...(state.project.operations_reverse || []),
-  ]) {
-    normalizeOpEnabledFlag(op);
-  }
-  if (
-    state.project.sync_operations &&
-    (!Array.isArray(state.project.operations_reverse) || state.project.operations_reverse.length === 0)
-  ) {
-    state.project.operations_reverse = cloneOpsForSide(
-      state.project.operations_obverse,
-      "reverse"
-    );
-  }
-  if (assetStatus) {
-    state.assetStatus = assetStatus;
-  }
-  if (typeof normalizeFuncOverlayFields === "function") {
-    normalizeFuncOverlayFields(state.project.obverse);
-    normalizeFuncOverlayFields(state.project.reverse);
-  }
-  syncFormFromProject({ force: true });
-  updateProjectStatusBadges();
-  if (typeof syncZ1ProbeInputs === "function") {
-    syncZ1ProbeInputs();
-  }
-  if (backend?.mode !== "web" && typeof refreshZ1Status === "function") {
-    refreshZ1Status({ silent: true });
-  }
-  await refreshReliefPreview();
 }
 
 init();

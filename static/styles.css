@@ -1100,6 +1100,26 @@ a.btn {
 }
 
 /* Busy Overlay */
+.viewport-busy-pill {
+  position: absolute;
+  top: 56px;
+  right: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(15, 20, 29, 0.88);
+  border: 1px solid rgba(116, 178, 255, 0.35);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.42);
+  color: var(--text-primary, #e6edf3);
+  font-size: 12px;
+  font-weight: 500;
+  pointer-events: none;
+  z-index: 24;
+  backdrop-filter: blur(6px);
+}
+
 .busy-overlay {
   position: absolute;
   inset: 0;

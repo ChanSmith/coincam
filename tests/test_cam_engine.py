@@ -9205,11 +9205,18 @@ def test_default_op_names_timeline_isolation_speed_and_server_offload_ui():
     assert "const showAllOps = !syncStage && state.activeStage === \"target\";" in app_js
     assert "legacyBaseDurationSec * 16" in app_js, "Expected 16× slower base playback duration in stepTimelinePlayback"
 
-    # 4. Server Offload label and grid caps (16001 server, 4205 WASM)
+    # 4. Server Offload label and grid caps (16001 server, 1001 fast core WASM)
     assert 'modeBadge.textContent = "Server Offload"' in app_js
     assert "const MAX_CAM_GRID_SIDE = 16001;" in app_js
     assert "const SERVER_MAX_GRID_SIDE = 16001;" in backend_js
-    assert "const WEB_MAX_GRID_SIDE = 4205;" in backend_js
+    assert "const WEB_MAX_GRID_SIDE = 1001;" in backend_js
+    worker_js = (static_dir / "cam-worker.js").read_text(encoding="utf-8")
+    assert "const WASM_MAX_GRID_SIDE = 1001;" in worker_js
+    assert 'event: "preparing"' in worker_js
+    assert "terminateOnAbort: true" in backend_js
+    assert "viewportBusyPill" in app_js
+    assert '"btnModalSendToZ1", "btnZCalSendToZ1"' in app_js
+    assert not (static_dir / "wasm" / ".gitignore").exists()
 
     # 5. WASM artifacts exist and all JS ES modules pass `node --input-type=module --check`
     assert (static_dir / "wasm" / "coincam_wasm.js").is_file()
